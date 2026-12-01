@@ -1,10 +1,4 @@
 import warnings
-try:
-    from sklearn.exceptions import InconsistentVersionWarning
-    warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
-except ImportError:
-    pass
-
 import os
 from database import load_env
 # Forex App Engine - Production Ready (Z_ENTRY_THRESHOLD = 3.00, Risk Limits Enforced, Discord Signals Enabled)
@@ -17,7 +11,6 @@ import logging
 import json
 import threading
 import requests
-import joblib
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
 from data_ingestion import initialize_mt5, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
@@ -2504,10 +2497,16 @@ def main():
 
     load_config()
 
-    # Load local ML model if it exists
+    # Only load sklearn/joblib ML model if USE_ML_FILTER is explicitly enabled (avoids ~300MB Windows pagefile bloat in SMC mode)
     ML_MODEL = None
-    if os.path.exists("ml_model.joblib"):
+    if os.getenv("USE_ML_FILTER", "False").lower() in ("true", "1", "yes") and os.path.exists("ml_model.joblib"):
         try:
+            try:
+                from sklearn.exceptions import InconsistentVersionWarning
+                warnings.filterwarnings("ignore", category=InconsistentVersionWarning)
+            except ImportError:
+                pass
+            import joblib
             ML_MODEL = joblib.load("ml_model.joblib")
             logger.info("Successfully loaded local Machine Learning model: ml_model.joblib")
         except Exception as e:
