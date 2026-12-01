@@ -12,6 +12,7 @@ from logging.handlers import RotatingFileHandler
 import json
 import threading
 import gc
+import math
 import glob
 import shutil
 import tempfile
@@ -24,7 +25,7 @@ from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strat
 from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
 
 
-from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd
+from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd, register_split_tickets
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
@@ -188,7 +189,7 @@ def load_config():
             ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_enabled BOOLEAN DEFAULT TRUE;
             ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_start_hour DOUBLE PRECISION DEFAULT 18.0;
             ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_end_hour DOUBLE PRECISION DEFAULT 22.0;
-            ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT TRUE;
+            ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT FALSE;
         """)
         conn_mig.commit()
         cur_mig.close()
@@ -324,7 +325,7 @@ def fetch_db_config():
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_enabled BOOLEAN DEFAULT TRUE;
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_start_hour DOUBLE PRECISION DEFAULT 18.0;
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_end_hour DOUBLE PRECISION DEFAULT 22.0;
-                ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT FALSE;
             """)
             conn_fix.commit()
             cur_fix.close()
@@ -342,7 +343,7 @@ def fetch_db_config():
 
 
 PREV_TOGGLE_STATE = {}
-M1_LTF_ENABLED = True
+M1_LTF_ENABLED = False
 
 def update_live_toggles_from_db():
     """
@@ -1001,8 +1002,13 @@ def execute_mt5_smc_order(
     lots_tp1 = round(math.ceil((lots_a * 0.5) / vol_step - 1e-9) * vol_step, step_dec)
     lots_tp2 = round(lots_a - lots_tp1, step_dec)
     min_tp_sep = float(asset_prof.get("min_dist", 0.01))
+    acc_chk = mt5.account_info() if hasattr(mt5, "account_info") else None
+    netting_mode = getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_NETTING", 0)
+    is_hedging_acc = (acc_chk is None) or (int(getattr(acc_chk, "margin_mode", 2)) != int(netting_mode))
+
     can_split_dual = (
-        float(tp1_val or 0.0) > 0
+        is_hedging_acc
+        and float(tp1_val or 0.0) > 0
         and abs(float(tp_val) - float(tp1_val)) > min_tp_sep
         and ((is_long and float(tp1_val) > exec_entry) or ((not is_long) and float(tp1_val) < exec_entry))
         and lots_tp1 >= min_vol_a
@@ -1037,6 +1043,7 @@ def execute_mt5_smc_order(
                     px2 = float(getattr(res_2, "price", 0.0) or px1)
                     r2 = estimate_sl_loss_usd(symbol_resolved, trade_type, v2, px2, sl_val, info=info_a) or 0.0
                     log_trade_entry(res_2.order, symbol_resolved, side_str, v2, px2, utc_now_naive(), "JS_TP2", signal_id)
+                    register_split_tickets(res_1.order, res_2.order)
                     filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
         else:
             # Split failed on leg 1 -> clean fallback to single structural order at primary target
@@ -4067,17 +4074,27 @@ def main():
                             )
                     invalidate_trades_cache()
 
-            # ── PURE RISK-FREE BREAKEVEN PROTECTION (+$50.00 USD TRIGGER — NO TRAILING STOP, NO STAGNATION) ──
+            # ── POST-TP1 & HIGH-R PURE RISK-FREE BREAKEVEN PROTECTION (NO TRAILING STOP, NO STAGNATION) ──
             be_locked_active = False
-            if len(active_js_positions) > 0:
-                try:
+            try:
+                live_pos_now = mt5.positions_get()
+                if live_pos_now is not None:
+                    be_positions = [p for p in live_pos_now if (p.magic == MAGIC_NUMBER or "JS_" in str(p.comment).upper() or "JANE" in str(p.comment).upper())]
+                    if not be_positions and len(live_pos_now) > 0:
+                        be_positions = list(live_pos_now)
+                    floating_profit = sum(p.profit for p in be_positions)
+                    if floating_profit > peak_floating_profit:
+                        peak_floating_profit = floating_profit
+                else:
+                    be_positions = active_js_positions
+                if len(be_positions) > 0:
                     be_locked_active = apply_pure_breakeven_guard(
-                        active_js_positions,
+                        be_positions,
                         floating_profit=floating_profit,
                         peak_floating_profit=peak_floating_profit,
                     )
-                except Exception as ex_sl:
-                    logger.error(f"Error evaluating breakeven guard: {ex_sl}")
+            except Exception as ex_sl:
+                logger.error(f"Error evaluating breakeven guard: {ex_sl}")
 
             # Update dashboard status
             if is_news_halted or should_close_news:

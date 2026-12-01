@@ -499,15 +499,27 @@ def modify_position_sl(ticket, symbol, new_sl):
         pos_type = int(getattr(pos, "type", 0))
 
         eps = point * 0.5
+        tick_bid = float(getattr(tick, "bid", 0.0) or 0.0) if tick else 0.0
+        tick_ask = float(getattr(tick, "ask", 0.0) or 0.0) if tick else 0.0
+        entry_open = float(getattr(pos, "price_open", 0.0) or 0.0)
         if pos_type == mt5.ORDER_TYPE_BUY:
+            if tick_bid > 0 and rounded_sl > tick_bid - min_stop_dist:
+                # If price is just above entry + stops_level, clamp safely instead of skipping BE lock
+                clamped = round(tick_bid - min_stop_dist, digits)
+                if entry_open > 0 and clamped >= entry_open:
+                    rounded_sl = clamped
+                else:
+                    return False
             if curr_sl > 0.0 and rounded_sl <= curr_sl + eps:
                 return False
-            if tick and getattr(tick, "bid", 0.0) > 0 and rounded_sl > tick.bid - min_stop_dist:
-                return False
         else:
+            if tick_ask > 0 and rounded_sl < tick_ask + min_stop_dist:
+                clamped = round(tick_ask + min_stop_dist, digits)
+                if entry_open > 0 and clamped <= entry_open:
+                    rounded_sl = clamped
+                else:
+                    return False
             if curr_sl > 0.0 and rounded_sl >= curr_sl - eps:
-                return False
-            if tick and getattr(tick, "ask", 0.0) > 0 and rounded_sl < tick.ask + min_stop_dist:
                 return False
 
         request = {
@@ -532,13 +544,57 @@ def modify_position_sl(ticket, symbol, new_sl):
         return False
 
 
+_SPLIT_ROLE_BY_TICKET = {}
+
+
+def register_split_tickets(tp1_ticket=None, tp2_ticket=None):
+    """Remember TP1/TP2 ticket roles so BE triggers reliably even if the broker strips comments."""
+    global _SPLIT_ROLE_BY_TICKET
+    if len(_SPLIT_ROLE_BY_TICKET) > 200:
+        _SPLIT_ROLE_BY_TICKET = dict(list(_SPLIT_ROLE_BY_TICKET.items())[-100:])
+    if tp1_ticket:
+        _SPLIT_ROLE_BY_TICKET[int(tp1_ticket)] = "TP1"
+    if tp2_ticket:
+        _SPLIT_ROLE_BY_TICKET[int(tp2_ticket)] = "TP2"
+
+
+def _get_ticket_role(pos) -> str:
+    """Resolve position role ('TP1', 'TP2', or 'SINGLE') via MT5 comment, memory registry, or DB."""
+    cmt = str(getattr(pos, "comment", "") or "").upper()
+    if "TP1" in cmt:
+        return "TP1"
+    if "TP2" in cmt:
+        return "TP2"
+    ticket_raw = getattr(pos, "ticket", None)
+    if ticket_raw is None:
+        return "SINGLE"
+    tid = int(ticket_raw)
+    if tid in _SPLIT_ROLE_BY_TICKET:
+        return _SPLIT_ROLE_BY_TICKET[tid]
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT comment FROM trades WHERE ticket = %s LIMIT 1", (tid,))
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        if row and row[0]:
+            db_c = str(row[0]).upper()
+            role = "TP1" if "TP1" in db_c else ("TP2" if "TP2" in db_c else "SINGLE")
+            _SPLIT_ROLE_BY_TICKET[tid] = role
+            return role
+    except Exception:
+        pass
+    return "SINGLE"
+
+
 def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_floating_profit=0.0, modify_fn=None):
     """
     Post-TP1 & High-R Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation Guard):
-    1. For 2-part split trades (JS_TP1 + JS_TP2): waits until JS_TP1 has closed in profit (no longer open)
-       before shifting the remaining JS_TP2 runner SL to Entry +/- fee buffer.
-    2. For unsplit single trades (or pre-TP1 large runs): only moves SL at >= BREAKEVEN_TRIGGER_PROFIT_USD ($72+ / ~1.4R+),
-       never prematurely choking 1:1R ($50) pullbacks.
+    1. While JS_TP1 is still open on the same symbol, neither leg moves SL prematurely (TP1 hits cleanly).
+    2. The moment JS_TP1 closes in profit (no longer in active_positions), JS_TP2 runner SL moves IMMEDIATELY
+       to Entry +/- fee buffer cleanly (handling broker comment stripping & stops_level clamping).
+    3. Unsplit SINGLE fallback trades shift SL at >= BREAKEVEN_TRIGGER_PROFIT_USD ($72+ / ~1.4R+).
     Returns True if any position currently sits risk-free at/past Breakeven SL.
     """
     if not active_positions:
@@ -556,14 +612,14 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
     now_utc = utc_now_naive()
     any_be_active = False
 
-    # Symbols that still have an active open TP1 leg waiting to bank partial cash
+    roles_by_idx = [_get_ticket_role(pos) for pos in active_positions]
     open_tp1_syms = {
         str(getattr(pos, "symbol", "")).split('.')[0].upper()
-        for pos in active_positions
-        if "TP1" in str(getattr(pos, "comment", "")).upper()
+        for pos, role in zip(active_positions, roles_by_idx)
+        if role == "TP1"
     }
 
-    for p in active_positions:
+    for p, pos_role in zip(active_positions, roles_by_idx):
         sym = str(getattr(p, "symbol", ""))
         sym_up = sym.upper()
         base_sym = sym_up.split('.')[0]
@@ -591,7 +647,6 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
         curr_sl = float(getattr(p, "sl", 0.0) or 0.0)
         pos_profit = float(getattr(p, "profit", 0.0) or 0.0)
         pos_type = int(getattr(p, "type", 0))
-        pos_cmt = str(getattr(p, "comment", "")).upper()
         is_buy = (pos_type == getattr(mt5, "ORDER_TYPE_BUY", 0))
 
         # High-R (~1.40R+) threshold prevents 1:1R ($50) premature stopouts on normal structural retests
@@ -608,15 +663,20 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
             any_be_active = True
             continue
 
+        # Never prematurely move SL while TP1 split leg is still open trying to hit TP1
+        if pos_role == "TP1" or (pos_role == "TP2" and base_sym in open_tp1_syms):
+            continue
+
         # Split-trade TP2 runner becomes risk-free immediately once TP1 has closed in profit
         tp1_banked_runner_ok = (
             is_be_enabled
-            and ("TP2" in pos_cmt)
+            and (pos_role == "TP2")
             and (base_sym not in open_tp1_syms)
-            and pos_profit >= 3.0
+            and pos_profit >= 0.50
         )
 
-        profit_hit = is_be_enabled and (
+        # Unsplit single trades move to BE only at High-R ($72+ / ~1.40R+)
+        profit_hit = is_be_enabled and (pos_role == "SINGLE") and (
             pos_profit >= eff_be_trigger
             or floating_profit >= eff_be_trigger
             or peak_floating_profit >= eff_be_trigger

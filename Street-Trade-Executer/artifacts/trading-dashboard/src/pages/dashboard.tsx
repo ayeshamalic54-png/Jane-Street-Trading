@@ -899,7 +899,7 @@ export default function Dashboard() {
             </span>
             <span className="text-[10px] text-zinc-500 font-mono hidden sm:inline">
               {isBotActive
-                ? ((dashboard as any)?.m1LtfEnabled ?? true)
+                ? ((dashboard as any)?.m1LtfEnabled ?? false)
                   ? "Scanning M15/M5 + M1 LTF Indices structure & executing orders"
                   : "Scanning M15/M5 market structure (M1 LTF OFF) & executing orders"
                 : "No orders will be placed. Bot is paused safely."}
@@ -1351,7 +1351,7 @@ export default function Dashboard() {
               {(() => {
                 const symHdr = (selectedChartSymbol || "").toUpperCase();
                 const isIdxHdr = ["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => symHdr.includes(k));
-                const m1LtfOnHdr = Boolean((dashboard as any)?.m1LtfEnabled ?? true);
+                const m1LtfOnHdr = Boolean((dashboard as any)?.m1LtfEnabled ?? false);
                 const telHdr = activeSmcTel as any;
                 const isM1Hdr = m1LtfOnHdr && (isIdxHdr || Boolean(telHdr?.m1_active || telHdr?.execution_mode === "M1_LTF"));
                 return (
@@ -1438,7 +1438,7 @@ export default function Dashboard() {
                 const isNasSel = ["NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => symU.includes(k));
                 const isIdxSel = isUs30Sel || isNasSel;
                 const isMetalSel = ["XAU", "GOLD", "XAG", "SILVER"].some((k) => symU.includes(k));
-                const m1LtfOn = Boolean((dashboard as any)?.m1LtfEnabled ?? true);
+                const m1LtfOn = Boolean((dashboard as any)?.m1LtfEnabled ?? false);
                 const isM1CardMode = m1LtfOn && (isIdxSel || Boolean(tel?.m1_active || tel?.execution_mode === "M1_LTF"));
                 const pricePrefixSel = isMetalSel ? "$" : "";
                 const s8BufTxt = isIdxSel ? "6.50pt" : isMetalSel ? "$0.75" : "4p";
@@ -1694,7 +1694,7 @@ export default function Dashboard() {
                 currentPrice={Number(matchingAsset?.priceA || activeSmcTel?.sweep_price || 0)}
                 activePosition={matchingPosition}
                 activeZones={selectedAssetZones}
-                m1LtfEnabled={Boolean((dashboard as any)?.m1LtfEnabled ?? true)}
+                m1LtfEnabled={Boolean((dashboard as any)?.m1LtfEnabled ?? false)}
               />
               
               {/* Signals Timeline for selected symbol */}
@@ -1819,7 +1819,7 @@ export default function Dashboard() {
             <div>
               <CardTitle className="text-xs text-muted-foreground uppercase tracking-wider font-mono">Multi-Asset Pure SMC Live Scanner</CardTitle>
               <p className="text-xs text-muted-foreground mt-1">
-                {((dashboard as any)?.m1LtfEnabled ?? true)
+                {((dashboard as any)?.m1LtfEnabled ?? false)
                   ? "Click any asset row to load its M1/M5 candles, FVG, Sweep, CHoCH, SL, TP & C1–C6/C7 Pipeline"
                   : "Click any asset row to load its M5 candles, FVG, Sweep, CHoCH, SL, TP & C1–C7 Pipeline"}
               </p>
@@ -1857,7 +1857,7 @@ export default function Dashboard() {
                       const pPrefix = isMetalRow ? "$" : "";
                       const markPx = Number(asset?.priceA || 0);
                       const tpPx = Number(asset?.opposingTp || 0);
-                      const m1LtfOnRow = Boolean((dashboard as any)?.m1LtfEnabled ?? true);
+                      const m1LtfOnRow = Boolean((dashboard as any)?.m1LtfEnabled ?? false);
                       const totalSteps = Number(asset?.conditionsCount ?? ((m1LtfOnRow && (isIdxRow || asset?.m1Active)) ? 6 : 7));
                       const stepsPassed = Math.min(totalSteps, Number(asset?.stepsPassed ?? 0));
                       const targetRrr = Number(asset?.targetRrr ?? 0);

@@ -29,7 +29,7 @@ const configSchema = z.object({
   forexEnabled: z.boolean().optional().default(true),
   indicesEnabled: z.boolean().optional().default(true),
   stocksEnabled: z.boolean().optional().default(true),
-  m1LtfEnabled: z.boolean().optional().default(true),
+  m1LtfEnabled: z.boolean().optional().default(false),
   riskLimitsEnabled: z.boolean().optional().default(true),
   knifeProtectionEnabled: z.boolean().optional().default(true),
   obiEnabled: z.boolean().optional().default(true),
@@ -204,7 +204,7 @@ export default function Config() {
       forexEnabled: true,
       indicesEnabled: true,
       stocksEnabled: true,
-      m1LtfEnabled: true,
+      m1LtfEnabled: false,
       riskLimitsEnabled: true,
       knifeProtectionEnabled: true,
       obiEnabled: true,
@@ -227,7 +227,7 @@ export default function Config() {
           forexEnabled: config.forexEnabled,
           indicesEnabled: config.indicesEnabled,
           stocksEnabled: (config as any).stocksEnabled ?? true,
-          m1LtfEnabled: Boolean((config as any).m1LtfEnabled ?? (config as any).m1_ltf_enabled ?? true),
+          m1LtfEnabled: Boolean((config as any).m1LtfEnabled ?? (config as any).m1_ltf_enabled ?? false),
           riskLimitsEnabled: config.riskLimitsEnabled,
           knifeProtectionEnabled: (config as any).knifeProtectionEnabled ?? true,
           obiEnabled: (config as any).obiEnabled ?? true,
@@ -626,8 +626,8 @@ export default function Config() {
                                 </FormLabel>
                                 <FormDescription className="text-xs leading-relaxed">
                                   {field.value
-                                    ? "ON (Recommended): US30 & NAS100 execute 6-Condition M15 Bias -> M5 Sweep -> M1 LTF entries (min 38pt SL). Gold & Forex stay on M5."
-                                    : "OFF (Strict M5 Only): ALL instruments (including US30 & NAS100) execute strictly 7-Condition M5 SMC entries (no M1 live entries)."}
+                                    ? "ON: US30 & NAS100 execute 6-Condition M15 Bias -> M5 Sweep -> M1 LTF entries (min 38pt SL). Gold & Forex stay on M5."
+                                    : "OFF (Recommended — Strict M5 Only): ALL instruments (including US30 & NAS100) execute backtest-proven 7-Condition M5 SMC entries."}
                                 </FormDescription>
                               </div>
                               <FormControl>

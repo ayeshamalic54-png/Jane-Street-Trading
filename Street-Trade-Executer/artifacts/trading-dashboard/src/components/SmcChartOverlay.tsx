@@ -133,7 +133,7 @@ export function SmcChartOverlay({
   currentPrice,
   activePosition,
   activeZones = [],
-  m1LtfEnabled = true,
+  m1LtfEnabled = false,
 }: SmcChartOverlayProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState<number>(1000);
