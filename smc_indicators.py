@@ -558,10 +558,10 @@ def detect_choch_bos(df_m5, sweep_idx, is_bullish=True):
     return False, 0.0, -1
 
 
-def detect_order_blocks(df, min_disp=0.80, max_dist=18.0):
-    """Detects Order Blocks (OB) and Breaker Blocks."""
+def _detect_order_blocks_impl(df, min_disp=0.80, max_dist=18.0, min_idx=0):
+    """Internal Order Block & Breaker detector returning (bull_obs, bear_obs, bull_brks, bear_brks, bull_meta, bear_meta)."""
     if df is None or len(df) < 5:
-        return [], [], [], []
+        return [], [], [], [], [], []
 
     highs = df['high'].values
     lows = df['low'].values
@@ -572,57 +572,72 @@ def detect_order_blocks(df, min_disp=0.80, max_dist=18.0):
 
     raw_bull_obs = []
     raw_bear_obs = []
+    start_i = max(2, int(min_idx))
 
-    for i in range(2, n - 1):
+    # Exclude still-forming bar n-1 so unclosed candle noise never mints fake OBs
+    for i in range(start_i, n - 1):
         disp = abs(closes[i] - opens[i])
         if disp < min_disp:
             continue
 
-        if closes[i - 1] < opens[i - 1] and closes[i] > highs[i - 2]:
+        bull_engulf_break = (closes[i - 1] < opens[i - 1] and closes[i] > opens[i] and (closes[i] > highs[i - 2] or closes[i] > highs[i - 1]))
+        bear_engulf_break = (closes[i - 1] > opens[i - 1] and closes[i] < opens[i] and (closes[i] < lows[i - 2] or closes[i] < lows[i - 1]))
+
+        if bull_engulf_break:
             ob_low = float(lows[i - 1])
             ob_high = float(highs[i - 1])
             if abs(((ob_low + ob_high) / 2) - last_price) <= max_dist:
-                raw_bull_obs.append((ob_low, ob_high, i))
-        elif closes[i - 1] > opens[i - 1] and closes[i] < lows[i - 2]:
+                raw_bull_obs.append((ob_low, ob_high, i - 1))
+        elif bear_engulf_break:
             ob_low = float(lows[i - 1])
             ob_high = float(highs[i - 1])
             if abs(((ob_low + ob_high) / 2) - last_price) <= max_dist:
-                raw_bear_obs.append((ob_low, ob_high, i))
+                raw_bear_obs.append((ob_low, ob_high, i - 1))
 
     active_bull_obs = []
     active_bear_obs = []
     breaker_bull_obs = []
     breaker_bear_obs = []
+    active_bull_meta = []
+    active_bear_meta = []
 
-    for low_b, high_b, idx in raw_bull_obs:
+    for low_b, high_b, ob_idx in raw_bull_obs:
         mitigated = False
         broken_as_breaker = False
-        for j in range(idx + 1, n):
+        for j in range(ob_idx + 2, max(ob_idx + 2, n - 1)):
             if closes[j] < low_b:
                 mitigated = True
                 broken_as_breaker = True
                 break
         if not mitigated:
             active_bull_obs.append((low_b, high_b))
+            active_bull_meta.append((low_b, high_b, int(ob_idx)))
         elif broken_as_breaker:
             if closes[-1] >= low_b and abs(last_price - low_b) <= max_dist:
                 breaker_bear_obs.append((low_b, high_b))
 
-    for low_b, high_b, idx in raw_bear_obs:
+    for low_b, high_b, ob_idx in raw_bear_obs:
         mitigated = False
         broken_as_breaker = False
-        for j in range(idx + 1, n):
+        for j in range(ob_idx + 2, max(ob_idx + 2, n - 1)):
             if closes[j] > high_b:
                 mitigated = True
                 broken_as_breaker = True
                 break
         if not mitigated:
             active_bear_obs.append((low_b, high_b))
+            active_bear_meta.append((low_b, high_b, int(ob_idx)))
         elif broken_as_breaker:
             if closes[-1] <= high_b and abs(last_price - high_b) <= max_dist:
                 breaker_bull_obs.append((low_b, high_b))
 
-    return active_bull_obs[-2:], active_bear_obs[-2:], breaker_bull_obs[-2:], breaker_bear_obs[-2:]
+    return active_bull_obs[-2:], active_bear_obs[-2:], breaker_bull_obs[-2:], breaker_bear_obs[-2:], active_bull_meta[-2:], active_bear_meta[-2:]
+
+
+def detect_order_blocks(df, min_disp=0.80, max_dist=18.0, min_idx=0):
+    """Detects fresh unmitigated Order Blocks (OB) and Breaker Blocks from optional start index `min_idx`."""
+    b_ob, s_ob, b_brk, s_brk, _, _ = _detect_order_blocks_impl(df, min_disp=min_disp, max_dist=max_dist, min_idx=min_idx)
+    return b_ob, s_ob, b_brk, s_brk
 
 
 def detect_smc_zones(df, min_idx=0, sweep_low=None, sweep_high=None, symbol=None, category=None):
@@ -713,7 +728,10 @@ def detect_smc_zones(df, min_idx=0, sweep_low=None, sweep_high=None, symbol=None
         else:
             mitigated_bear_fvgs.append((float(low_b), float(high_b), idx))
 
-    bull_ob, bear_ob, bull_breaker, bear_breaker = detect_order_blocks(df, min_disp=min_ob_disp, max_dist=max_dist)
+    ob_start_idx = max(0, int(min_idx) - 1) if min_idx > 0 else 0
+    bull_ob, bear_ob, bull_breaker, bear_breaker, bull_ob_meta, bear_ob_meta = _detect_order_blocks_impl(
+        df, min_disp=min_ob_disp, max_dist=max_dist, min_idx=ob_start_idx
+    )
 
     bullish_ifvg = []
     bearish_ifvg = []
@@ -731,6 +749,8 @@ def detect_smc_zones(df, min_idx=0, sweep_low=None, sweep_high=None, symbol=None
         'bearish_fvg_meta': active_bear_meta[-2:],
         'bullish_ob': bull_ob[-2:],
         'bearish_ob': bear_ob[-2:],
+        'bullish_ob_meta': bull_ob_meta[-2:],
+        'bearish_ob_meta': bear_ob_meta[-2:],
         'bullish_breaker': bull_breaker[-2:],
         'bearish_breaker': bear_breaker[-2:],
         'bullish_ifvg': bullish_ifvg[-1:],
@@ -814,3 +834,105 @@ def check_fvg_retest(closed_open, closed_high, closed_low, closed_close, fvg_zon
             if direct_touch or two_bar_retest:
                 return True, (low_b, high_b)
     return False, None
+
+
+def compute_impulse_retracement(
+    df,
+    sweep_idx: int,
+    sweep_extreme: float,
+    closed_idx: int,
+    closed_high: float,
+    closed_low: float,
+    is_bullish: bool = True,
+    min_structural_depth: float = 0.0,
+    min_retrace_ratio: float = 0.45,
+):
+    """
+    Evaluate Fibonacci Discount/Premium (OTE >=45%-50%+) pullback depth on the post-sweep impulse swing.
+    Prevents chasing shallow 15%-35% pullbacks in expensive zones when structural swing is formed.
+    Returns (in_discount_premium: bool, retrace_ratio: float, fib_100: float, fib_0: float).
+    """
+    if df is None or sweep_idx < 0 or closed_idx <= sweep_idx + 1:
+        return True, 1.0, float(sweep_extreme), float(sweep_extreme)
+
+    highs = df['high'].values
+    lows = df['low'].values
+    end_slice = min(len(df), int(closed_idx))
+    if end_slice <= sweep_idx + 1:
+        return True, 1.0, float(sweep_extreme), float(sweep_extreme)
+
+    if is_bullish:
+        fib_100 = min(float(sweep_extreme), float(np.min(lows[sweep_idx:end_slice])))
+        fib_0 = float(np.max(highs[sweep_idx:end_slice]))
+        leg_range = fib_0 - fib_100
+        if leg_range < float(min_structural_depth or 0.0) or leg_range <= 1e-9:
+            return True, 1.0, fib_100, fib_0
+        retrace_ratio = max(0.0, (fib_0 - float(closed_low)) / leg_range)
+    else:
+        fib_100 = max(float(sweep_extreme), float(np.max(highs[sweep_idx:end_slice])))
+        fib_0 = float(np.min(lows[sweep_idx:end_slice]))
+        leg_range = fib_100 - fib_0
+        if leg_range < float(min_structural_depth or 0.0) or leg_range <= 1e-9:
+            return True, 1.0, fib_100, fib_0
+        retrace_ratio = max(0.0, (float(closed_high) - fib_0) / leg_range)
+
+    return (retrace_ratio >= min_retrace_ratio), round(retrace_ratio, 4), fib_100, fib_0
+
+
+def _zones_overlap(zone_a, ob_zones, tol: float = 0.0) -> bool:
+    """Return True if zone_a intersects or touches within tol of any OB zone in ob_zones."""
+    if not zone_a or not ob_zones:
+        return False
+    a_lo, a_hi = float(zone_a[0]), float(zone_a[1])
+    for item in ob_zones:
+        b_lo, b_hi = float(item[0]), float(item[1])
+        if a_lo <= (b_hi + tol) and b_lo <= (a_hi + tol):
+            return True
+    return False
+
+
+def check_poi_retest(
+    closed_open,
+    closed_high,
+    closed_low,
+    closed_close,
+    fvg_zones,
+    ob_zones,
+    is_bullish: bool = True,
+    max_wick_buf: float = 0.75,
+    prev_row=None,
+    closed_idx=None,
+    close_tol=None,
+    min_pen_gap=None,
+    ob_tol: float = None,
+    allow_ob_only: bool = True,
+):
+    """
+    Unified Institutional POI Retest Checker (FVG + Order Block Confluence OR Post-Sweep Order Block):
+    1. Checks active FVG zones first via check_fvg_retest and tags 'OB+FVG' when backed by an active OB.
+    2. When allow_ob_only=True (Metals), falls back to active post-sweep Order Blocks ('OB') cleanly.
+    Returns (matched: bool, matched_zone: tuple|None, poi_kind: str).
+    """
+    if ob_tol is None:
+        ob_tol = max_wick_buf
+
+    in_fvg, matched_fvg = check_fvg_retest(
+        closed_open, closed_high, closed_low, closed_close,
+        fvg_zones or [], is_bullish=is_bullish, max_wick_buf=max_wick_buf,
+        prev_row=prev_row, closed_idx=closed_idx, close_tol=close_tol, min_pen_gap=min_pen_gap,
+    )
+    if in_fvg and matched_fvg is not None:
+        kind = "OB+FVG" if _zones_overlap(matched_fvg, ob_zones, tol=ob_tol) else "FVG"
+        return True, matched_fvg, kind
+
+    if allow_ob_only and ob_zones:
+        # Order Blocks trigger at the outer OB boundary (equilibrium depth enforced via Discount/Premium OTE gate)
+        in_ob, matched_ob = check_fvg_retest(
+            closed_open, closed_high, closed_low, closed_close,
+            ob_zones, is_bullish=is_bullish, max_wick_buf=max_wick_buf,
+            prev_row=prev_row, closed_idx=closed_idx, close_tol=close_tol, min_pen_gap=1e12,
+        )
+        if in_ob and matched_ob is not None:
+            return True, matched_ob, "OB"
+
+    return False, None, "NONE"

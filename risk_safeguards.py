@@ -31,10 +31,10 @@ SESSION2_ENABLED = True
 SESSION2_START_HOUR = 18.0  # 06:00 PM PKT (NY Overlap Open)
 SESSION2_END_HOUR = 22.0    # 10:00 PM PKT (NY Overlap Close)
 
-# Smart Risk-Capped Lot Sizing & Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation)
+# Smart Risk-Capped Lot Sizing & Post-TP1 / 1.4R+ Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation)
 MAX_METALS_RISK_USD = 52.0           # Hard max USD risk per Metals trade ($10 SL -> 0.05 lot = $50; <=$7.42 SL -> 0.07 lot)
 BREAKEVEN_GUARD_ENABLED = True
-BREAKEVEN_TRIGGER_PROFIT_USD = 50.0  # Flat +$50.00 USD BE trigger (~1:1R on $50-$52 risk — avoids early $35-$37 pullback cuts)
+BREAKEVEN_TRIGGER_PROFIT_USD = 72.0  # ~1.40R+ fallback BE trigger (prevents 1:1R $50 pullback stopouts); split TP2 moves to BE right after TP1 fills
 BREAKEVEN_GOLD_BUFFER = 0.25         # $0.25 Gold buffer past Entry (covers spread/commission)
 BREAKEVEN_FX_BUFFER = 0.00020        # 2.0 pips Forex buffer past Entry
 

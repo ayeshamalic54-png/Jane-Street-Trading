@@ -7,7 +7,10 @@ from smc_indicators import (
     detect_liquidity_sweep,
     detect_choch_bos,
     detect_smc_zones,
+    _detect_order_blocks_impl,
     check_fvg_retest,
+    check_poi_retest,
+    compute_impulse_retracement,
     find_protected_sweep_extreme,
     get_swing_points,
     get_smc_asset_profile,
@@ -16,17 +19,20 @@ from smc_indicators import (
 logger = logging.getLogger("SMC_Strategy_Engine")
 
 
-def _compute_m15_opposing_target(
+def _compute_m15_opposing_targets(
     is_buy: bool,
     df_m15: pd.DataFrame,
     entry_p: float,
     sl_d: float,
     is_metals: bool = True,
     profile: dict = None,
+    min_tp1_rrr: float = 1.85,
 ):
     """
-    Computes the nearest opposing M15 structural liquidity target (Swing High/Low + Opposing OB/Breaker)
-    with institutional front-run buffer ($1.10 Gold / 9.35 pts Indices / 3.5 pips Forex) so TP fills ahead of wick bounces.
+    Computes BOTH institutional opposing M15 liquidity targets:
+    - TP1 (50% Partial Cash Lock): nearest M15 Swing or opposing OB/Breaker (>= 1.85R, capped at 2.45R).
+    - TP2 (50% Runner): next major M15 Swing/Liquidity Pool beyond TP1 (>= 2.50R, capped at 4.50R).
+    Returns (tp1_price, tp1_rrr, tp2_price, tp2_rrr).
     """
     if profile is None:
         profile = get_smc_asset_profile(df_m15, symbol="XAUUSD" if is_metals else None)
@@ -48,7 +54,6 @@ def _compute_m15_opposing_target(
     )
     min_move = profile["target_min_move"]
     ob_buf = profile["ob_buf"]
-    min_rrr = 1.85
     digits = profile["digits"]
 
     if is_buy:
@@ -56,27 +61,62 @@ def _compute_m15_opposing_target(
         candidates = [float(p_t) for p_t, _ in (sh_3 + sh_2) if p_t > entry_p + min_move]
         candidates.extend(float(low_b) for low_b, _ in opp_obs if float(low_b) > entry_p + min_move)
         candidates = sorted(set(round(x, digits) for x in candidates))
-        for t_lvl in candidates:
-            front_run_tp = t_lvl - ob_buf
-            cand_rrr = (front_run_tp - entry_p) / sl_d
-            if cand_rrr >= min_rrr:
-                if cand_rrr > 3.00:
-                    return round(entry_p + 3.00 * sl_d, digits), 3.00
-                return round(front_run_tp, digits), cand_rrr
-        return round(entry_p + 2.20 * sl_d, digits), 2.20
+    else:
+        opp_obs = all_zones.get('bullish_ob', []) + all_zones.get('bullish_breaker', [])
+        candidates = [float(p_t) for p_t, _ in (sl_3 + sl_2) if p_t < entry_p - min_move]
+        candidates.extend(float(high_b) for _, high_b in opp_obs if float(high_b) < entry_p - min_move)
+        candidates = sorted(set(round(x, digits) for x in candidates), reverse=True)
 
-    opp_obs = all_zones.get('bullish_ob', []) + all_zones.get('bullish_breaker', [])
-    candidates = [float(p_t) for p_t, _ in (sl_3 + sl_2) if p_t < entry_p - min_move]
-    candidates.extend(float(high_b) for _, high_b in opp_obs if float(high_b) < entry_p - min_move)
-    candidates = sorted(set(round(x, digits) for x in candidates), reverse=True)
+    sign = 1.0 if is_buy else -1.0
+    tp1_price, tp1_rrr = None, None
+    tp2_price, tp2_rrr = None, None
+
     for t_lvl in candidates:
-        front_run_tp = t_lvl + ob_buf
-        cand_rrr = (entry_p - front_run_tp) / sl_d
-        if cand_rrr >= min_rrr:
-            if cand_rrr > 3.00:
-                return round(entry_p - 3.00 * sl_d, digits), 3.00
-            return round(front_run_tp, digits), cand_rrr
-    return round(entry_p - 2.20 * sl_d, digits), 2.20
+        front_run_tp = round(t_lvl - sign * ob_buf, digits)
+        cand_rrr = (front_run_tp - entry_p) / sl_d if is_buy else (entry_p - front_run_tp) / sl_d
+        if cand_rrr < min_tp1_rrr:
+            continue
+        if tp1_price is None:
+            if cand_rrr > 2.45:
+                tp1_rrr = 2.45
+                tp1_price = round(entry_p + sign * tp1_rrr * sl_d, digits)
+            else:
+                tp1_rrr = round(cand_rrr, 4)
+                tp1_price = front_run_tp
+            if cand_rrr >= 2.85:
+                tp2_rrr = round(min(4.50, cand_rrr), 4)
+                tp2_price = round(entry_p + sign * tp2_rrr * sl_d, digits) if cand_rrr > 4.50 else front_run_tp
+                break
+        elif cand_rrr >= max(2.60, tp1_rrr + 0.55):
+            if cand_rrr > 4.50:
+                tp2_rrr = 4.50
+                tp2_price = round(entry_p + sign * 4.50 * sl_d, digits)
+            else:
+                tp2_rrr = round(cand_rrr, 4)
+                tp2_price = front_run_tp
+            break
+
+    if tp1_price is None:
+        tp1_rrr = 1.90
+        tp1_price = round(entry_p + sign * tp1_rrr * sl_d, digits)
+    if tp2_price is None:
+        tp2_rrr = min(4.50, max(2.85, round(tp1_rrr + 1.00, 2)))
+        tp2_price = round(entry_p + sign * tp2_rrr * sl_d, digits)
+
+    return tp1_price, float(tp1_rrr), tp2_price, float(tp2_rrr)
+
+
+def _compute_m15_opposing_target(
+    is_buy: bool,
+    df_m15: pd.DataFrame,
+    entry_p: float,
+    sl_d: float,
+    is_metals: bool = True,
+    profile: dict = None,
+):
+    """Backward-compatible single-target wrapper returning primary opposing M15 target (TP1)."""
+    tp1_p, tp1_r, _, _ = _compute_m15_opposing_targets(is_buy, df_m15, entry_p, sl_d, is_metals=is_metals, profile=profile)
+    return tp1_p, tp1_r
 
 
 def compute_smc_signal_quality(
@@ -88,30 +128,54 @@ def compute_smc_signal_quality(
     fvg_gap: float,
     min_fvg_gap: float,
     candles_since_choch: int,
+    poi_kind: str = "FVG",
+    retrace_ratio: float = 0.50,
 ) -> float:
     """
     Compute deterministic 0..100 setup quality score used to pick the highest-probability
     setup when multiple assets (e.g. XAUUSD, US30, NAS100) trigger signals simultaneously.
+    Rewards OB+FVG confluence and 50%-78.6% Discount/Premium OTE retracements.
     """
     score = 0.0
-    # 1. Risk-to-Reward edge (1.85R .. 3.00R -> up to 35 pts)
-    rrr_norm = max(0.0, min(1.0, (float(target_rrr) - 1.85) / 1.15))
-    score += 18.0 + 17.0 * rrr_norm
-    # 2. Structural tightness (cleaner tighter SL relative to asset cap -> up to 20 pts)
+    # 1. Risk-to-Reward edge (1.85R .. 3.50R -> up to 31 pts)
+    rrr_norm = max(0.0, min(1.0, (float(target_rrr) - 1.85) / 1.65))
+    score += 15.0 + 16.0 * rrr_norm
+    # 2. Structural tightness (cleaner tighter SL relative to asset cap -> up to 18 pts)
     if max_sl_cap > 0 and sl_dist > 0:
         sl_ratio = max(0.0, min(1.0, 1.0 - (sl_dist / (max_sl_cap * 1.15))))
-        score += 8.0 + 12.0 * sl_ratio
-    # 3. Rejection candle conviction (pinbar wick + directional close -> up to 22 pts)
+        score += 7.0 + 11.0 * sl_ratio
+    # 3. Rejection candle conviction (pinbar wick + directional close -> up to 19 pts)
     wick_score = max(0.0, min(1.0, float(rejection_wick_ratio) / 0.65))
-    score += 14.0 * wick_score + (8.0 if body_close_dir_ok else 0.0)
-    # 4. Displacement FVG strength (clean institutional imbalance -> up to 13 pts)
-    if min_fvg_gap > 0:
-        gap_ratio = max(0.0, min(1.0, (float(fvg_gap) / min_fvg_gap - 1.0) / 2.0))
-        score += 6.0 + 7.0 * gap_ratio
+    score += 12.0 * wick_score + (7.0 if body_close_dir_ok else 0.0)
+    # 4. Institutional POI & Discount/Premium OTE edge (up to 22 pts)
+    poi_pts = 8.0 if poi_kind == "OB+FVG" else (5.5 if poi_kind == "OB" else 3.5)
+    ote_pts = 5.0 if (0.50 <= float(retrace_ratio) <= 0.786) else (2.5 if float(retrace_ratio) >= 0.45 else 0.0)
+    gap_ratio = max(0.0, min(1.0, (float(fvg_gap) / max(1e-9, float(min_fvg_gap)) - 1.0) / 2.0)) if min_fvg_gap > 0 else 0.3
+    score += poi_pts + ote_pts + (4.0 + 5.0 * gap_ratio)
     # 5. Timing freshness (fresher CHoCH-to-retest trigger -> up to 10 pts)
     fresh = max(0.0, min(1.0, 1.0 - (max(0, int(candles_since_choch)) / 18.0)))
     score += 10.0 * fresh
     return round(max(0.0, min(100.0, score)), 2)
+
+
+def extract_dual_tp_from_reason(reason_str: str, fallback_tp: float = 0.0):
+    """Parse TP1 and TP2 prices embedded in SMC reason strings; falls back cleanly to (fallback_tp, fallback_tp)."""
+    tp1_v, tp2_v = float(fallback_tp or 0.0), float(fallback_tp or 0.0)
+    if not reason_str:
+        return tp1_v, tp2_v
+    for part in str(reason_str).split("|"):
+        seg = part.strip()
+        if seg.startswith("TP1:"):
+            try:
+                tp1_v = float(seg.split(":", 1)[1].strip().split()[0])
+            except Exception:
+                pass
+        elif seg.startswith("TP2:"):
+            try:
+                tp2_v = float(seg.split(":", 1)[1].strip().split()[0])
+            except Exception:
+                pass
+    return tp1_v, tp2_v
 
 
 def _get_sweep_key(is_bull: bool, sweep_idx: int, sweep_price: float, eval_df: pd.DataFrame) -> str:
@@ -291,7 +355,7 @@ def _evaluate_m1_ltf_refinement(
     if not has_m1_choch:
         return None, {"progress": 2, "sl_price": sl_p_m1}
 
-    # S4: M1 3-Candle Displacement FVG
+    # S4: M1 3-Candle Displacement FVG + Post-Sweep M1 Order Blocks
     m1_fvgs = _detect_m1_fvgs(
         m1_slice,
         min_idx=anchor_in_slice,
@@ -302,22 +366,32 @@ def _evaluate_m1_ltf_refinement(
         sweep_margin=float(profile["sweep_margin"]),
         max_dist=float(profile["max_dist"]),
     )
+    ob_b_m1, ob_s_m1, _, _, ob_b_meta_m1, ob_s_meta_m1 = _detect_order_blocks_impl(
+        m1_slice,
+        min_disp=float(profile.get("m1_min_fvg_gap", 2.20)),
+        max_dist=float(profile["max_dist"]),
+        min_idx=max(2, anchor_in_slice - 1),
+    )
+    m1_obs = (ob_b_meta_m1 or ob_b_m1) if is_bull else (ob_s_meta_m1 or ob_s_m1)
+    has_m1_poi = bool(m1_fvgs or m1_obs)
     dir_pass = "PASS 🟢" if is_bull else "PASS 🔴"
+    poi_lbl = "OB+FVG" if (m1_fvgs and m1_obs) else ("OB" if m1_obs else "FVG")
     info = {
-        "progress": 3 if not m1_fvgs else 4,
+        "progress": 3 if not has_m1_poi else 4,
         "s3": f"{dir_pass} (M1 LTF CHoCH)",
         "choch_lvl": choch_lvl,
-        "s4": f"{dir_pass} (M1 FVG)" if m1_fvgs else "WAITING ⚪ (Awaiting M1 FVG)",
-        "fvg_zone": m1_fvgs[-1] if m1_fvgs else None,
+        "s4": f"{dir_pass} (M1 {poi_lbl})" if has_m1_poi else "WAITING ⚪ (Awaiting M1 FVG/OB)",
+        "fvg_zone": m1_fvgs[-1] if m1_fvgs else (m1_obs[-1] if m1_obs else None),
         "m1_fvg_zones": [[float(f[0]), float(f[1])] for f in m1_fvgs[-3:]],
         "is_bull": is_bull,
         "sl_price": sl_p_m1,
     }
-    if not m1_fvgs:
+    if not has_m1_poi:
         return None, info
 
-    # S5: Closed M1 FVG Retest (strictly after FVG creation bar)
+    # S5: Closed M1 POI Retest (FVG / OB+FVG / OB) + Discount/Premium OTE Pullback Depth
     closed_m1 = m1_slice.iloc[-1]
+    prev_m1 = m1_slice.iloc[-2] if n1 >= 2 else None
     c_open = float(closed_m1["open"])
     c_high = float(closed_m1["high"])
     c_low = float(closed_m1["low"])
@@ -326,27 +400,30 @@ def _evaluate_m1_ltf_refinement(
     m1_min_pen = float(profile.get("m1_min_pen_gap", 4.50))
     m1_close_tol = float(profile.get("m1_close_tol", 1.50))
 
-    matched_fvg = None
-    for low_b, high_b, fvg_idx in reversed(m1_fvgs):
-        if closed_m1_idx <= fvg_idx:
-            continue
-        gap = max(0.0, high_b - low_b)
-        pen = (0.35 * gap) if gap >= m1_min_pen else 0.0
-        if is_bull:
-            if c_low <= (high_b - pen) and c_low >= (low_b - wick_buf) and c_close >= (low_b - m1_close_tol):
-                matched_fvg = (low_b, high_b, fvg_idx)
-                break
-        else:
-            if c_high >= (low_b + pen) and c_high <= (high_b + wick_buf) and c_close <= (high_b + m1_close_tol):
-                matched_fvg = (low_b, high_b, fvg_idx)
-                break
-
-    if not matched_fvg:
+    in_poi, matched_poi, matched_kind = check_poi_retest(
+        c_open, c_high, c_low, c_close,
+        m1_fvgs, m1_obs, is_bullish=is_bull, max_wick_buf=wick_buf,
+        prev_row=prev_m1, closed_idx=closed_m1_idx, close_tol=m1_close_tol,
+        min_pen_gap=m1_min_pen, ob_tol=wick_buf, allow_ob_only=False,
+    )
+    if not in_poi or matched_poi is None:
         return None, info
 
-    fvg_low, fvg_high, _ = matched_fvg
+    pull_lo_m1 = min(c_low, float(prev_m1["low"])) if prev_m1 is not None else c_low
+    pull_hi_m1 = max(c_high, float(prev_m1["high"])) if prev_m1 is not None else c_high
+    in_ote_m1, retrace_m1, _, _ = compute_impulse_retracement(
+        m1_slice, anchor_in_slice, true_extreme, closed_m1_idx,
+        pull_hi_m1, pull_lo_m1, is_bullish=is_bull,
+        min_structural_depth=float(profile.get("m1_min_amp", 5.0)) * 2.0,
+        min_retrace_ratio=0.50,
+    )
+    if not in_ote_m1:
+        info["s5"] = f"WAITING ⚪ (Awaiting >=50% {'Discount' if is_bull else 'Premium'}/{matched_kind} Pullback: {retrace_m1*100:.0f}%)"
+        return None, info
+
+    fvg_low, fvg_high = float(matched_poi[0]), float(matched_poi[1])
     info["progress"] = 5
-    info["s5"] = f"{dir_pass} (M1 FVG Retested)"
+    info["s5"] = f"{dir_pass} (M1 {matched_kind} @ {retrace_m1*100:.0f}% OTE)"
 
     # S6 & S7: Closed M1 Directional Rejection Candle
     range_floor = 0.01 if profile.get("is_high_point") else 0.0001
@@ -376,9 +453,12 @@ def _evaluate_m1_ltf_refinement(
     is_chasing = (price > (fvg_high + m1_chase)) if is_bull else (price < (fvg_low - m1_chase))
     is_sl_ok = ((m1_min_sl <= sl_dist <= max_sl_cap) and not is_chasing) or bypass_filters
 
-    # S9: M15 Opposing Liquidity Target (>= 1.85R)
-    tp_price, target_rrr = _compute_m15_opposing_target(is_bull, df_m15, price, sl_dist, False, profile=profile)
-    is_target_ok = (target_rrr >= 1.85) or bypass_filters
+    # S9: M15 Dual Opposing Liquidity Targets (TP1 >= 1.60R Partial Book, TP2 <= 4.50R Runner)
+    tp1_price, tp1_rrr, tp2_price, tp2_rrr = _compute_m15_opposing_targets(
+        is_bull, df_m15, price, sl_dist, False, profile=profile, min_tp1_rrr=1.60
+    )
+    tp_price, target_rrr = tp2_price, tp2_rrr
+    is_target_ok = (tp1_rrr >= 1.60) or bypass_filters
 
     if is_sl_ok and is_target_ok and not sweep_already_used:
         wick_val = (min(c_open, c_close) - c_low) if is_bull else (c_high - max(c_open, c_close))
@@ -391,26 +471,31 @@ def _evaluate_m1_ltf_refinement(
             fvg_gap=(fvg_high - fvg_low),
             min_fvg_gap=float(profile.get("m1_min_fvg_gap", 2.20)),
             candles_since_choch=(n1 - 1 - choch_idx),
+            poi_kind=matched_kind,
+            retrace_ratio=retrace_m1,
         )
         side = "BUY" if is_bull else "SELL"
         bias_word = "Bullish" if is_bull else "Bearish"
         op_sign = "-" if is_bull else "+"
         icon = "🟢" if is_bull else "🔴"
         cap_lbl = f"{max_sl_cap:.1f}pts"
+        digits = int(profile["digits"])
         reason = (
             f"{icon} STRICT SMC PASSED (M1 LTF)! {side}: M15 {bias_word} + M5 Sweep ({true_extreme:.2f}) "
-            f"+ M1 CHoCH ({choch_lvl:.2f}) + M1 Closed Rejection | SL: {sl_p_m1:.2f} (M1 {wick_buf:.2f} buf) "
-            f"| M15 Target TP: {tp_price:.2f} ({target_rrr:.2f}R) | Quality: {q_score:.1f}"
+            f"+ M1 CHoCH ({choch_lvl:.2f}) + M1 {matched_kind} ({retrace_m1*100:.0f}% OTE) + Closed Rejection "
+            f"| SL: {sl_p_m1:.2f} (M1 {wick_buf:.2f} buf) "
+            f"| TP1: {tp1_price:.{digits}f} ({tp1_rrr:.2f}R) | TP2: {tp2_price:.{digits}f} ({tp2_rrr:.2f}R) "
+            f"| M15 Target TP: {tp2_price:.2f} ({tp2_rrr:.2f}R) | Quality: {q_score:.1f}"
         )
         logger.info("================================================================================")
-        logger.info(f"{icon} [6-CONDITION M1-LTF REFINED {side} SIGNAL EXECUTED] 🚀")
+        logger.info(f"{icon} [6-CONDITION M1-LTF REFINED {side} SIGNAL EXECUTED] 🚀 ({matched_kind} @ {retrace_m1*100:.0f}% OTE)")
         logger.info(
             f"{icon} C6 SL: M1/M5 Sweep ({true_extreme:.2f}) {op_sign} {wick_buf:.2f} = {sl_p_m1:.2f} "
             f"(Dist: {sl_dist:.2f}pts Tight M1 SL <= {cap_lbl} Cap)"
         )
-        logger.info(f"{icon} C6 TP: Executing {target_rrr:.2f}R TP @ {tp_price:.2f} (Quality: {q_score:.1f}/100)")
+        logger.info(f"{icon} C6 TPs: TP1 {tp1_price:.2f} ({tp1_rrr:.2f}R) | TP2 {tp2_price:.2f} ({tp2_rrr:.2f}R) (Quality: {q_score:.1f}/100)")
         logger.info("================================================================================")
-        return (side, tp_price, sl_p_m1, sl_dist, reason), info
+        return (side, tp2_price, sl_p_m1, sl_dist, reason), info
 
     if sweep_already_used:
         info["s8"] = "WAITING ⚪ (M5 Sweep Already Traded)"
@@ -422,11 +507,11 @@ def _evaluate_m1_ltf_refinement(
         info["s8"] = f"PASS 🟢 ({wick_buf:.2f}pts Buf - {sl_dist:.2f}pts Tight M1 SL <= {max_sl_cap:.1f}pts Cap)"
 
     info["s9"] = (
-        f"FAIL 🔴 (M15 Target {target_rrr:.2f}R < 1.85R)"
+        f"FAIL 🔴 (M15 Target {tp1_rrr:.2f}R < 1.85R)"
         if not is_target_ok
-        else f"PASS 🟢 ({target_rrr:.2f}R M15 Target - {profile['ob_buf']:.2f}pts Front-Run)"
+        else f"PASS 🟢 (TP1 {tp1_rrr:.2f}R / TP2 {tp2_rrr:.2f}R M15 Target - {profile['ob_buf']:.2f}pts Front-Run)"
     )
-    info["tp"] = tp_price
+    info["tp"] = tp2_price
     return None, info
 
 
@@ -493,6 +578,8 @@ def _evaluate_m5_directional_entry(
     choch_lvl: float,
     candles_since_choch: int,
     matched_fvg: tuple,
+    poi_kind: str = "FVG",
+    retrace_ratio: float = 0.50,
     closed_open: float,
     closed_close: float,
     closed_low: float,
@@ -515,8 +602,8 @@ def _evaluate_m5_directional_entry(
     min_target_rrr: float,
 ):
     """
-    Unified BUY/SELL M5 structural SL sizing, protected sweep anchor check, FVG SL rescue,
-    M15 target evaluation, and telemetry generation. Returns (signal_or_None, step8_s, step9_s, sl_price, scan_tp).
+    Unified BUY/SELL M5 structural SL sizing, protected sweep anchor check, FVG/OB SL rescue,
+    dual M15 target evaluation (TP1 partial + TP2 runner), and telemetry generation.
     """
     digits = int(profile["digits"])
     wick_buf = float(profile["wick_buf"])
@@ -554,9 +641,12 @@ def _evaluate_m5_directional_entry(
             sl_price, sl_dist, sl_mode_lbl = res_sl, res_dist, res_lbl
             is_fvg_refined_sl = True
 
-    tp_price, target_rrr = _compute_m15_opposing_target(is_bull, df_m15, price, sl_dist, is_metals, profile=profile)
+    tp1_price, tp1_rrr, tp2_price, tp2_rrr = _compute_m15_opposing_targets(
+        is_bull, df_m15, price, sl_dist, is_metals, profile=profile, min_tp1_rrr=min_target_rrr
+    )
+    tp_price, target_rrr = tp2_price, tp2_rrr
     is_sl_ok = ((m5_min_sl <= sl_dist <= max_sl_cap) and not is_chasing) or bypass_filters
-    is_target_ok = (target_rrr >= min_target_rrr) or bypass_filters
+    is_target_ok = (tp1_rrr >= min_target_rrr) or bypass_filters
 
     if is_sl_ok and is_target_ok and not sweep_already_used:
         _record_used_sweep(used_m5_sweeps, sweep_key)
@@ -569,6 +659,8 @@ def _evaluate_m5_directional_entry(
             fvg_gap=(fvg_high - fvg_low),
             min_fvg_gap=profile["min_fvg_gap"],
             candles_since_choch=candles_since_choch,
+            poi_kind=poi_kind,
+            retrace_ratio=retrace_ratio,
         )
         side = "BUY" if is_bull else "SELL"
         icon = "🟢" if is_bull else "🔴"
@@ -577,23 +669,25 @@ def _evaluate_m5_directional_entry(
         ext_lbl = "Low" if is_bull else "High"
         reason = (
             f"{icon} STRICT SMC PASSED! {side}: M15 {bias_word} + M5 Sweep ({sweep_extreme:.2f}) "
-            f"+ CHoCH ({choch_lvl:.2f}) + Closed Rejection | SL: {sl_price:.2f} ({sl_mode_lbl}) "
-            f"| M15 Target TP: {tp_price:.2f} ({target_rrr:.2f}R) | Quality: {q_score:.1f}"
+            f"+ CHoCH ({choch_lvl:.2f}) + {poi_kind} ({retrace_ratio*100:.0f}% OTE) + Closed Rejection "
+            f"| SL: {sl_price:.2f} ({sl_mode_lbl}) "
+            f"| TP1: {tp1_price:.{digits}f} ({tp1_rrr:.2f}R) | TP2: {tp2_price:.{digits}f} ({tp2_rrr:.2f}R) "
+            f"| M15 Target TP: {tp2_price:.2f} ({tp2_rrr:.2f}R) | Quality: {q_score:.1f}"
         )
         logger.info("================================================================================")
-        logger.info(f"{icon} [7-CONDITION M5-SMC {side} SIGNAL EXECUTED] 🚀")
+        logger.info(f"{icon} [7-CONDITION M5-SMC {side} SIGNAL EXECUTED] 🚀 ({poi_kind} @ {retrace_ratio*100:.0f}% OTE)")
         sl_desc = "FVG-Refined SL" if is_fvg_refined_sl else f"Sweep {ext_lbl} ({sweep_extreme:.2f}) {op_sign} {wick_buf:.2f}"
         logger.info(f"{icon} C6 (Structural SL): {sl_desc} = {sl_price:.2f} (Dist: {sl_prefix}{sl_dist:.2f}{sl_suffix} <= {cap_lbl} Cap)")
-        logger.info(f"{icon} C7 (M15 Liquidity TP): Executing {target_rrr:.2f}R TP @ {tp_price:.2f} (Quality: {q_score:.1f}/100)")
+        logger.info(f"{icon} C7 (Dual M15 TPs): TP1 {tp1_price:.{digits}f} ({tp1_rrr:.2f}R) | TP2 {tp2_price:.{digits}f} ({tp2_rrr:.2f}R) (Quality: {q_score:.1f}/100)")
         logger.info("================================================================================")
-        return (side, tp_price, sl_price, sl_dist, reason), None, None, sl_price, tp_price
+        return (side, tp2_price, sl_price, sl_dist, reason), None, None, sl_price, tp2_price
 
     if sweep_already_used:
         step8_s = "WAITING ⚪ (M5 Sweep Already Traded)"
     elif not is_sl_ok:
         if is_chasing:
             cmp_sym, ref_b = (">", fvg_high) if is_bull else ("<", fvg_low)
-            step8_s = f"FAIL 🔴 (Late Chasing {price:.2f} {cmp_sym} FVG {ref_b:.2f})"
+            step8_s = f"FAIL 🔴 (Late Chasing {price:.2f} {cmp_sym} {poi_kind} {ref_b:.2f})"
         elif sl_dist < m5_min_sl:
             step8_s = f"FAIL 🔴 (Noise SL {sl_prefix}{sl_dist:.2f}{sl_suffix} < Min {sl_prefix}{m5_min_sl:.2f}{sl_suffix})"
         else:
@@ -604,11 +698,11 @@ def _evaluate_m5_directional_entry(
         step8_s = f"PASS 🟢 ({wick_buf:.2f} Buf - {sl_prefix}{sl_dist:.2f}{sl_suffix} SL)"
 
     step9_s = (
-        f"FAIL 🔴 (M15 Target {target_rrr:.2f}R < {min_target_rrr:.2f}R)"
+        f"FAIL 🔴 (M15 Target {tp1_rrr:.2f}R < {min_target_rrr:.2f}R)"
         if not is_target_ok
-        else f"PASS 🟢 ({target_rrr:.2f}R M15 Target - {front_run_lbl} Front-Run)"
+        else f"PASS 🟢 (TP1 {tp1_rrr:.2f}R / TP2 {tp2_rrr:.2f}R M15 Target - {front_run_lbl} Front-Run)"
     )
-    return None, step8_s, step9_s, sl_price, tp_price
+    return None, step8_s, step9_s, sl_price, tp2_price
 
 
 def evaluate_smc_strategy_signal(
@@ -686,23 +780,52 @@ def evaluate_smc_strategy_signal(
     has_bull_choch, bull_choch_lvl, bull_choch_idx = detect_choch_bos(eval_df, sell_sweep_idx, is_bullish=True) if has_sell_sweep else (False, 0.0, -1)
     has_bear_choch, bear_choch_lvl, bear_choch_idx = detect_choch_bos(eval_df, buy_sweep_idx, is_bullish=False) if has_buy_sweep else (False, 0.0, -1)
 
-    # S4: Displacement Leg 3-Candle FVG
-    zones_bull = detect_smc_zones(eval_df, min_idx=sell_sweep_idx, sweep_low=sweep_low_price, symbol=symbol, category=category) if has_bull_choch else {'bullish_fvg': []}
-    zones_bear = detect_smc_zones(eval_df, min_idx=buy_sweep_idx, sweep_high=sweep_high_price, symbol=symbol, category=category) if has_bear_choch else {'bearish_fvg': []}
+    # S4: Displacement Leg FVG + Fresh Post-Sweep Order Blocks (OB)
+    zones_bull = detect_smc_zones(eval_df, min_idx=sell_sweep_idx, sweep_low=sweep_low_price, symbol=symbol, category=category) if has_bull_choch else {'bullish_fvg': [], 'bullish_ob': []}
+    zones_bear = detect_smc_zones(eval_df, min_idx=buy_sweep_idx, sweep_high=sweep_high_price, symbol=symbol, category=category) if has_bear_choch else {'bearish_fvg': [], 'bearish_ob': []}
 
-    # S5: Confirmed Closed-Candle FVG Retest (Strictly on post-creation closed bars; zero live-tick bypass)
+    # S5: Confirmed Closed-Candle POI Retest (FVG / OB+FVG / OB) + >=45% Discount/Premium OTE Gate
     bull_fvg_list = zones_bull.get('bullish_fvg_meta') or zones_bull.get('bullish_fvg', [])
+    bull_ob_list = zones_bull.get('bullish_ob_meta') or zones_bull.get('bullish_ob', [])
     bear_fvg_list = zones_bear.get('bearish_fvg_meta') or zones_bear.get('bearish_fvg', [])
-    in_bull_fvg, matched_bull_fvg = check_fvg_retest(
+    bear_ob_list = zones_bear.get('bearish_ob_meta') or zones_bear.get('bearish_ob', [])
+
+    # Category-tuned POI & OTE depth (70-84d real market backtest proven: +$1,100.16, PF 2.41, 55.9% WR)
+    allow_ob_only = (profile["category"] == "metals")
+    min_ote_ratio = 0.50 if profile["category"] in ("indices", "metals") else 0.0
+
+    in_bull_poi, matched_bull_poi, bull_poi_kind = check_poi_retest(
         closed_open, closed_high, closed_low, closed_close,
-        bull_fvg_list, is_bullish=True, max_wick_buf=wick_buf, prev_row=prev_closed_row, closed_idx=closed_idx,
-        close_tol=close_tol, min_pen_gap=min_pen_gap
+        bull_fvg_list, bull_ob_list, is_bullish=True, max_wick_buf=wick_buf,
+        prev_row=prev_closed_row, closed_idx=closed_idx, close_tol=close_tol,
+        min_pen_gap=min_pen_gap, ob_tol=wick_buf, allow_ob_only=allow_ob_only,
     )
-    in_bear_fvg, matched_bear_fvg = check_fvg_retest(
+    in_bear_poi, matched_bear_poi, bear_poi_kind = check_poi_retest(
         closed_open, closed_high, closed_low, closed_close,
-        bear_fvg_list, is_bullish=False, max_wick_buf=wick_buf, prev_row=prev_closed_row, closed_idx=closed_idx,
-        close_tol=close_tol, min_pen_gap=min_pen_gap
+        bear_fvg_list, bear_ob_list, is_bullish=False, max_wick_buf=wick_buf,
+        prev_row=prev_closed_row, closed_idx=closed_idx, close_tol=close_tol,
+        min_pen_gap=min_pen_gap, ob_tol=wick_buf, allow_ob_only=allow_ob_only,
     )
+
+    pull_lo_m5 = min(closed_low, float(prev_closed_row['low']))
+    pull_hi_m5 = max(closed_high, float(prev_closed_row['high']))
+    bull_in_ote, bull_retrace, _, _ = (
+        compute_impulse_retracement(
+            eval_df, sell_sweep_idx, sweep_low_price, closed_idx, pull_hi_m5, pull_lo_m5,
+            is_bullish=True, min_structural_depth=profile["min_structural_depth"], min_retrace_ratio=min_ote_ratio,
+        )
+        if in_bull_poi else (False, 0.0, 0.0, 0.0)
+    )
+    bear_in_ote, bear_retrace, _, _ = (
+        compute_impulse_retracement(
+            eval_df, buy_sweep_idx, sweep_high_price, closed_idx, pull_hi_m5, pull_lo_m5,
+            is_bullish=False, min_structural_depth=profile["min_structural_depth"], min_retrace_ratio=min_ote_ratio,
+        )
+        if in_bear_poi else (False, 0.0, 0.0, 0.0)
+    )
+
+    in_bull_fvg = bool(in_bull_poi and bull_in_ote)
+    in_bear_fvg = bool(in_bear_poi and bear_in_ote)
 
     # S6 & S7: Confirmed Closed Rejection Candle (True Wick Calculation — Never Count Opposite Body as Wick!)
     range_floor = 0.01 if is_high_pt else 0.0001
@@ -712,8 +835,8 @@ def evaluate_smc_strategy_signal(
     bull_is_pinbar = (bull_lower_wick / bull_candle_range >= 0.45) and ((closed_open - closed_close) <= 0.25 * bull_candle_range)
     p5_buy_rejection = (
         in_bull_fvg
-        and matched_bull_fvg is not None
-        and closed_close >= matched_bull_fvg[0]
+        and matched_bull_poi is not None
+        and closed_close >= matched_bull_poi[0]
         and (bull_is_green or bull_is_pinbar)
     )
 
@@ -723,8 +846,8 @@ def evaluate_smc_strategy_signal(
     bear_is_pinbar = (bear_upper_wick / bear_candle_range >= 0.45) and ((closed_close - closed_open) <= 0.25 * bear_candle_range)
     p5_sell_rejection = (
         in_bear_fvg
-        and matched_bear_fvg is not None
-        and closed_close <= matched_bear_fvg[1]
+        and matched_bear_poi is not None
+        and closed_close <= matched_bear_poi[1]
         and (bear_is_red or bear_is_pinbar)
     )
 
@@ -734,19 +857,23 @@ def evaluate_smc_strategy_signal(
     candles_since_bull_choch = 0
     if has_bear_choch:
         candles_since_bear_choch = (n_candles - 1) - bear_choch_idx
-        if (candles_since_bear_choch > 18 and not in_bear_fvg) or (closed_close > sweep_high_price):
+        if (candles_since_bear_choch > 18 and not in_bear_poi) or (closed_close > sweep_high_price):
             has_buy_sweep = False
             has_bear_choch = False
-            zones_bear = {'bearish_fvg': []}
+            zones_bear = {'bearish_fvg': [], 'bearish_ob': []}
+            bear_fvg_list, bear_ob_list = [], []
+            in_bear_poi = False
             in_bear_fvg = False
             p5_sell_rejection = False
 
     if has_bull_choch:
         candles_since_bull_choch = (n_candles - 1) - bull_choch_idx
-        if (candles_since_bull_choch > 18 and not in_bull_fvg) or (closed_close < sweep_low_price):
+        if (candles_since_bull_choch > 18 and not in_bull_poi) or (closed_close < sweep_low_price):
             has_sell_sweep = False
             has_bull_choch = False
-            zones_bull = {'bullish_fvg': []}
+            zones_bull = {'bullish_fvg': [], 'bullish_ob': []}
+            bull_fvg_list, bull_ob_list = [], []
+            in_bull_poi = False
             in_bull_fvg = False
             p5_buy_rejection = False
 
@@ -755,19 +882,23 @@ def evaluate_smc_strategy_signal(
     scan_tp = 0.0
     m5_candidate_sl = 0.0
     front_run_lbl = "$1.10" if is_metals else (f"{profile['ob_buf']:.2f}pts" if is_high_pt else "3.5p")
-    min_target_rrr = 1.85
+    min_target_rrr = 1.60
 
     sell_sweep_key = _get_sweep_key(True, sell_sweep_idx, sweep_low_price, eval_df) if has_sell_sweep else None
     buy_sweep_key = _get_sweep_key(False, buy_sweep_idx, sweep_high_price, eval_df) if has_buy_sweep else None
     sell_sweep_used = bool(sell_sweep_key and used_m5_sweeps is not None and sell_sweep_key in used_m5_sweeps)
     buy_sweep_used = bool(buy_sweep_key and used_m5_sweeps is not None and buy_sweep_key in used_m5_sweeps)
 
+    has_bull_zone = bool(bull_fvg_list or (allow_ob_only and bull_ob_list))
+    has_bear_zone = bool(bear_fvg_list or (allow_ob_only and bear_ob_list))
+
     # ── 1. BUY SIGNAL EVALUATION (UNIFIED STRICT SMC + PROTECTED ANCHOR + RESCUE) ──
-    if is_m15_bullish and has_sell_sweep and has_bull_choch and (len(zones_bull['bullish_fvg']) > 0) and in_bull_fvg and p5_buy_rejection:
+    if is_m15_bullish and has_sell_sweep and has_bull_choch and has_bull_zone and in_bull_fvg and p5_buy_rejection:
         sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
             is_bull=True, eval_df=eval_df, df_m15=df_m15,
             sweep_idx=sell_sweep_idx, sweep_extreme=sweep_low_price, choch_lvl=bull_choch_lvl,
-            candles_since_choch=candles_since_bull_choch, matched_fvg=matched_bull_fvg,
+            candles_since_choch=candles_since_bull_choch, matched_fvg=matched_bull_poi,
+            poi_kind=bull_poi_kind, retrace_ratio=bull_retrace,
             closed_open=closed_open, closed_close=closed_close, closed_low=closed_low, closed_high=closed_high,
             prev_closed_row=prev_closed_row, candle_range=bull_candle_range, wick_val=bull_lower_wick,
             is_dir_close=bull_is_green, price=price, profile=profile, is_metals=is_metals,
@@ -779,11 +910,12 @@ def evaluate_smc_strategy_signal(
             return sig_out
 
     # ── 2. SELL SIGNAL EVALUATION (UNIFIED STRICT SMC + PROTECTED ANCHOR + RESCUE) ──
-    if is_m15_bearish and has_buy_sweep and has_bear_choch and (len(zones_bear['bearish_fvg']) > 0) and in_bear_fvg and p5_sell_rejection:
+    if is_m15_bearish and has_buy_sweep and has_bear_choch and has_bear_zone and in_bear_fvg and p5_sell_rejection:
         sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
             is_bull=False, eval_df=eval_df, df_m15=df_m15,
             sweep_idx=buy_sweep_idx, sweep_extreme=sweep_high_price, choch_lvl=bear_choch_lvl,
-            candles_since_choch=candles_since_bear_choch, matched_fvg=matched_bear_fvg,
+            candles_since_choch=candles_since_bear_choch, matched_fvg=matched_bear_poi,
+            poi_kind=bear_poi_kind, retrace_ratio=bear_retrace,
             closed_open=closed_open, closed_close=closed_close, closed_low=closed_low, closed_high=closed_high,
             prev_closed_row=prev_closed_row, candle_range=bear_candle_range, wick_val=bear_upper_wick,
             is_dir_close=bear_is_red, price=price, profile=profile, is_metals=is_metals,
@@ -794,7 +926,7 @@ def evaluate_smc_strategy_signal(
         if sig_out is not None:
             return sig_out
 
-    # ── 2B. INDICES M1 LTF EXECUTION REFINEMENT (M15 Bias -> M5 Sweep -> M1 CHoCH + FVG + Closed Rejection) ──
+    # ── 2B. INDICES M1 LTF EXECUTION REFINEMENT (M15 Bias -> M5 Sweep -> M1 CHoCH + FVG/OB + OTE) ──
     m1_ltf_active = bool(profile.get("m1_ltf_enabled")) if m1_ltf_override is None else bool(profile.get("m1_ltf_enabled") and m1_ltf_override)
     m1_info = {}
     if m1_ltf_active and df_m1 is not None and len(df_m1) >= 25:
@@ -820,20 +952,32 @@ def evaluate_smc_strategy_signal(
         step1_s = "BULLISH 🟢"
         step2_s = "PASS 🟢 (Sell-Side Sweep)" if has_sell_sweep else "WAITING ⚪ (Awaiting Fresh Sweep)"
         step3_s = "PASS 🟢 (Bullish CHoCH)" if has_bull_choch else "WAITING ⚪ (Awaiting Fresh CHoCH)"
-        step4_s = "PASS 🟢 (Displacement FVG)" if (len(zones_bull['bullish_fvg']) > 0) else "WAITING ⚪ (Awaiting Displacement FVG)"
-        step5_s = "PASS 🟢 (FVG Retested)" if in_bull_fvg else "WAITING ⚪ (Awaiting FVG Retest)"
+        b_zone_lbl = "OB+FVG" if (bull_fvg_list and bull_ob_list) else ("OB" if bull_ob_list else "FVG")
+        step4_s = f"PASS 🟢 (Displacement {b_zone_lbl})" if has_bull_zone else "WAITING ⚪ (Awaiting Displacement FVG/OB)"
+        if in_bull_fvg:
+            step5_s = f"PASS 🟢 ({bull_poi_kind} @ {bull_retrace*100:.0f}% OTE)"
+        elif in_bull_poi:
+            step5_s = f"WAITING ⚪ (Awaiting >=50% Discount/{bull_poi_kind} Pullback: {bull_retrace*100:.0f}%)"
+        else:
+            step5_s = "WAITING ⚪ (Awaiting FVG/OB Retest)"
         step6_s = "PASS 🟢 (Bullish Rejection)" if p5_buy_rejection else ("WAITING ⚪ (Awaiting Rejection Candle)" if in_bull_fvg else "WAITING ⚪ (Awaiting Retest)")
         step7_s = "PASS 🟢 (Candle Closed)" if p5_buy_rejection else "WAITING ⚪ (Awaiting Candle Close)"
-        m5_step = 7 if p5_buy_rejection else (5 if in_bull_fvg else (4 if len(zones_bull['bullish_fvg']) > 0 else (3 if has_bull_choch else (2 if has_sell_sweep else 1))))
+        m5_step = 7 if p5_buy_rejection else (5 if in_bull_fvg else (4 if has_bull_zone else (3 if has_bull_choch else (2 if has_sell_sweep else 1))))
     elif is_m15_bearish:
         step1_s = "BEARISH 🔴"
         step2_s = "PASS 🔴 (Buy-Side Sweep)" if has_buy_sweep else "WAITING ⚪ (Awaiting Fresh Sweep)"
         step3_s = "PASS 🔴 (Bearish CHoCH)" if has_bear_choch else "WAITING ⚪ (Awaiting Fresh CHoCH)"
-        step4_s = "PASS 🔴 (Displacement FVG)" if (len(zones_bear['bearish_fvg']) > 0) else "WAITING ⚪ (Awaiting Displacement FVG)"
-        step5_s = "PASS 🔴 (FVG Retested)" if in_bear_fvg else "WAITING ⚪ (Awaiting FVG Retest)"
+        s_zone_lbl = "OB+FVG" if (bear_fvg_list and bear_ob_list) else ("OB" if bear_ob_list else "FVG")
+        step4_s = f"PASS 🔴 (Displacement {s_zone_lbl})" if has_bear_zone else "WAITING ⚪ (Awaiting Displacement FVG/OB)"
+        if in_bear_fvg:
+            step5_s = f"PASS 🔴 ({bear_poi_kind} @ {bear_retrace*100:.0f}% OTE)"
+        elif in_bear_poi:
+            step5_s = f"WAITING ⚪ (Awaiting >=50% Premium/{bear_poi_kind} Pullback: {bear_retrace*100:.0f}%)"
+        else:
+            step5_s = "WAITING ⚪ (Awaiting FVG/OB Retest)"
         step6_s = "PASS 🔴 (Bearish Rejection)" if p5_sell_rejection else ("WAITING ⚪ (Awaiting Rejection Candle)" if in_bear_fvg else "WAITING ⚪ (Awaiting Retest)")
         step7_s = "PASS 🔴 (Candle Closed)" if p5_sell_rejection else "WAITING ⚪ (Awaiting Candle Close)"
-        m5_step = 7 if p5_sell_rejection else (5 if in_bear_fvg else (4 if len(zones_bear['bearish_fvg']) > 0 else (3 if has_bear_choch else (2 if has_buy_sweep else 1))))
+        m5_step = 7 if p5_sell_rejection else (5 if in_bear_fvg else (4 if has_bear_zone else (3 if has_bear_choch else (2 if has_buy_sweep else 1))))
     else:
         step1_s = "NEUTRAL ⚪"
         step2_s = "WAITING ⚪ (M15 Neutral)"

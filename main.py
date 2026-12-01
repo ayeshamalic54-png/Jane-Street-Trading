@@ -21,7 +21,7 @@ from math_models import KalmanFilterRegression, calculate_obi, test_cointegratio
 from data_ingestion import initialize_mt5, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
 from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES
 from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strategy_signal
-from smc_strategy_engine import evaluate_smc_strategy_signal
+from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
 
 
 from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd
@@ -995,27 +995,83 @@ def execute_mt5_smc_order(
             logger.error(f"🛑 [MAX ${max_risk_usd:.0f} RISK GUARD] Aborted {side_str} on {symbol_resolved}: estimated SL loss ({est_loss}) exceeds ${max_risk_usd:.2f}!")
             return None
 
-    res_order = send_order(
-        symbol_resolved, trade_type, exec_entry, lots_a, sl_val, tp_val, "JS_SMC_STRUCTURE",
-        max_risk_usd=(max_risk_usd if category_a in ("metals", "indices") else None),
+    vol_step = float(getattr(info_a, "volume_step", 0.01) or 0.01) if info_a else 0.01
+    step_s = f"{vol_step:.8f}".rstrip("0")
+    step_dec = len(step_s.split(".")[1]) if "." in step_s else 0
+    lots_tp1 = round(math.ceil((lots_a * 0.5) / vol_step - 1e-9) * vol_step, step_dec)
+    lots_tp2 = round(lots_a - lots_tp1, step_dec)
+    min_tp_sep = float(asset_prof.get("min_dist", 0.01))
+    can_split_dual = (
+        float(tp1_val or 0.0) > 0
+        and abs(float(tp_val) - float(tp1_val)) > min_tp_sep
+        and ((is_long and float(tp1_val) > exec_entry) or ((not is_long) and float(tp1_val) < exec_entry))
+        and lots_tp1 >= min_vol_a
+        and lots_tp2 >= min_vol_a
     )
-    if res_order and is_retcode_success(res_order):
-        filled_vol = float(getattr(res_order, "volume", 0.0) or lots_a)
-        filled_px = float(getattr(res_order, "price", 0.0) or exec_entry)
-        verified_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, filled_vol, filled_px, sl_val, info=info_a)
-        log_trade_entry(res_order.order, symbol_resolved, side_str, filled_vol, filled_px, utc_now_naive(), "JS_SMC_STRUCTURE", signal_id)
+
+    risk_arg = max_risk_usd if category_a in ("metals", "indices") else None
+    filled_legs = []
+
+    if can_split_dual:
+        budget_1 = round(float(max_risk_usd) * (lots_tp1 / max(lots_a, 1e-9)), 2) if risk_arg is not None else None
+        res_1 = send_order(
+            symbol_resolved, trade_type, exec_entry, lots_tp1, sl_val, tp1_val, "JS_TP1",
+            max_risk_usd=budget_1,
+        )
+        if res_1 and is_retcode_success(res_1):
+            v1 = float(getattr(res_1, "volume", 0.0) or lots_tp1)
+            px1 = float(getattr(res_1, "price", 0.0) or exec_entry)
+            r1 = estimate_sl_loss_usd(symbol_resolved, trade_type, v1, px1, sl_val, info=info_a) or 0.0
+            log_trade_entry(res_1.order, symbol_resolved, side_str, v1, px1, utc_now_naive(), "JS_TP1", signal_id)
+            filled_legs.append(("TP1", res_1, v1, px1, float(tp1_val), r1))
+
+            rem_risk = round(max(0.0, float(max_risk_usd) - r1), 2) if risk_arg is not None else None
+            min_lot_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, min_vol_a, px1, sl_val, info=info_a)
+            if rem_risk is None or (min_lot_risk is not None and min_lot_risk <= rem_risk + 1e-6):
+                res_2 = send_order(
+                    symbol_resolved, trade_type, px1, lots_tp2, sl_val, tp_val, "JS_TP2",
+                    max_risk_usd=rem_risk,
+                )
+                if res_2 and is_retcode_success(res_2):
+                    v2 = float(getattr(res_2, "volume", 0.0) or lots_tp2)
+                    px2 = float(getattr(res_2, "price", 0.0) or px1)
+                    r2 = estimate_sl_loss_usd(symbol_resolved, trade_type, v2, px2, sl_val, info=info_a) or 0.0
+                    log_trade_entry(res_2.order, symbol_resolved, side_str, v2, px2, utc_now_naive(), "JS_TP2", signal_id)
+                    filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
+        else:
+            # Split failed on leg 1 -> clean fallback to single structural order at primary target
+            can_split_dual = False
+
+    if not can_split_dual:
+        res_order = send_order(
+            symbol_resolved, trade_type, exec_entry, lots_a, sl_val, tp_val, "JS_SMC_STRUCTURE",
+            max_risk_usd=risk_arg,
+        )
+        if res_order and is_retcode_success(res_order):
+            filled_vol = float(getattr(res_order, "volume", 0.0) or lots_a)
+            filled_px = float(getattr(res_order, "price", 0.0) or exec_entry)
+            verified_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, filled_vol, filled_px, sl_val, info=info_a) or 0.0
+            log_trade_entry(res_order.order, symbol_resolved, side_str, filled_vol, filled_px, utc_now_naive(), "JS_SMC_STRUCTURE", signal_id)
+            filled_legs.append(("SINGLE", res_order, filled_vol, filled_px, float(tp_val), verified_risk))
+    else:
+        res_order = filled_legs[0][1] if filled_legs else None
+
+    if filled_legs:
+        tot_vol = round(sum(leg[2] for leg in filled_legs), step_dec)
+        avg_px = sum(leg[2] * leg[3] for leg in filled_legs) / max(tot_vol, 1e-9)
+        tot_risk = sum(leg[5] for leg in filled_legs)
         try:
             send_discord_signal_notification(
                 action=side_str,
                 symbol_a=symbol_resolved,
                 symbol_b=symbol_b_resolved,
                 z_score=best_sig["z_score"],
-                entry_a=filled_px,
+                entry_a=avg_px,
                 sl_a=sl_val,
                 tp1=tp1_val,
                 tp2=tp_val,
                 tp3=tp3_val,
-                lots_a=filled_vol,
+                lots_a=tot_vol,
                 entry_b=0.0,
                 sl_b=0.0,
                 lots_b=0.0,
@@ -1025,10 +1081,10 @@ def execute_mt5_smc_order(
         except Exception as ex_open_notify:
             logger.error(f"Error sending Discord OPEN notification: {ex_open_notify}")
         dot_emoji = "🟢" if is_long else "🔴"
-        risk_lbl = f"${verified_risk:.2f}" if verified_risk is not None else "N/A"
+        tickets_lbl = ", ".join(f"#{leg[1].order}({leg[0]}:{leg[2]:.2f})" for leg in filled_legs)
         logger.info("================================================================================")
         logger.info("🎉 [ALL REQUIREMENTS FILLED — ORDER EXECUTED!] 🚀")
-        logger.info(f"{dot_emoji} Symbol: {symbol_resolved} | Action: {side_str} | Lots: {filled_vol:.2f} | Price: {filled_px:.5f} | SL: {sl_val:.5f} (Dist: {exec_sl_dist:.2f}, Risk: {risk_lbl} <= ${max_risk_usd:.2f}) | TP: {tp_val:.5f} | Ticket #{res_order.order}")
+        logger.info(f"{dot_emoji} Symbol: {symbol_resolved} | Action: {side_str} | Lots: {tot_vol:.2f} | Avg Price: {avg_px:.5f} | SL: {sl_val:.5f} (Dist: {exec_sl_dist:.2f}, Risk: ${tot_risk:.2f} <= ${max_risk_usd:.2f}) | TP1: {tp1_val:.5f} | TP2: {tp_val:.5f} | {tickets_lbl}")
         logger.info("================================================================================")
     return res_order
 
@@ -1617,6 +1673,16 @@ def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_
         
         rrr_val = (abs(tp2 - entry_a) / abs(entry_a - sl_a)) if abs(entry_a - sl_a) > 0 else 1.85
         
+        sl_d_abs = abs(entry_a - sl_a)
+        rrr1_val = (abs(tp1 - entry_a) / sl_d_abs) if (sl_d_abs > 0 and tp1 and abs(tp2 - tp1) > 1e-6) else None
+        if rrr1_val is not None:
+            tp_lines = (
+                f"🎯 **TP1 (50% Partial Book):** `{tp1:.{digits_a}f}` *({rrr1_val:.2f}R Nearest Structural Target)*\n"
+                f"🚀 **TP2 (50% Final Runner):** `{tp2:.{digits_a}f}` *({rrr_val:.2f}R Opposing Structural Liquidity)*\n"
+            )
+        else:
+            tp_lines = f"🎯 **TAKE PROFIT (TP):** `{tp2:.{digits_a}f}` *({rrr_val:.2f}R Opposing Structural Liquidity Target)*\n"
+
         if execution_mode is None and prof_a["category"] == "indices" and M1_LTF_ENABLED:
             execution_mode = "M1_LTF"
         engine_title, strat_line = _get_discord_condition_labels(execution_mode)
@@ -1630,7 +1696,7 @@ def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_
             f"📊 **STRATEGY:** `{strat_line}`\n\n"
             f"📥 **ENTRY PRICE:** `{entry_a:.{digits_a}f}`\n"
             f"⛔ **STOP LOSS (SL):** `{sl_a:.{digits_a}f}` *({sl_pips:.1f} {unit_lbl} | Sweep {'-' if 'BUY' in act_str else '+'} {buf_str} Buffer)*\n"
-            f"🎯 **TAKE PROFIT (TP):** `{tp2:.{digits_a}f}` *({rrr_val:.2f}R Opposing Structural Liquidity Target)*\n"
+            f"{tp_lines}"
             f"📦 **LOT SIZE:** `{lots_a:.2f} Lots`\n"
         )
         
@@ -3504,6 +3570,15 @@ def main():
                                     pass
 
                     zone_dict = dict(SMC_ZONES_CACHE.get(s_a_resolved, {}))
+                    if df_m5 is not None and not df_m5.empty:
+                        try:
+                            live_zones = detect_smc_zones(df_m5, symbol=s_a_resolved, category=cat_a)
+                            for zk in ("bullish_fvg", "bearish_fvg", "bullish_ob", "bearish_ob", "bullish_breaker", "bearish_breaker", "bullish_ifvg", "bearish_ifvg"):
+                                if live_zones.get(zk) is not None:
+                                    zone_dict[zk] = live_zones[zk]
+                        except Exception:
+                            pass
+
                     c_digits = int(asset_prof.get("digits", 2 if asset_prof.get("is_high_point") else 5))
                     marker_tol = 17.0 if asset_prof.get("category") == "indices" else (2.0 if asset_prof.get("is_high_point") else 0.005)
                     zone_dict["candles"] = _build_chart_candle_records(df_m5, 45, c_digits, marker_tol, m15_b, sweep_p_val, choch_p_val)
@@ -3511,11 +3586,31 @@ def main():
                     zone_dict["m1_active"] = bool(m1_ltf_now)
                     zone_dict["execution_mode"] = exec_mode_str
                     zone_dict["conditions_count"] = 6 if m1_ltf_now else 7
-                    if opposing_tp_val > 0:
-                        zone_dict["opposing_tp"] = opposing_tp_val
-                        zone_dict["tp_price"] = opposing_tp_val
+
+                    sig_tp1_v, sig_tp2_v = extract_dual_tp_from_reason(vid_reason, opposing_tp_val)
+                    eff_tp2 = float(sig_tp2_v if sig_tp2_v > 0 else opposing_tp_val)
+                    eff_tp1 = float(sig_tp1_v if sig_tp1_v > 0 else 0.0)
+                    if eff_tp2 > 0:
+                        zone_dict["opposing_tp"] = round(eff_tp2, c_digits)
+                        zone_dict["tp_price"] = round(eff_tp2, c_digits)
+                        zone_dict["tp2_price"] = round(eff_tp2, c_digits)
+                    if eff_tp1 > 0:
+                        zone_dict["tp1_price"] = round(eff_tp1, c_digits)
                     if sweep_p_val > 0:
                         zone_dict["sweep_price"] = sweep_p_val
+                        try:
+                            src_df = df_m1 if (m1_ltf_now and df_m1 is not None and len(df_m1) >= 12) else df_m5
+                            if src_df is not None and len(src_df) >= 6:
+                                recent_sub = src_df.iloc[-30:-1] if len(src_df) > 30 else src_df.iloc[:-1]
+                                is_b_bias = "BULLISH" in str(m15_b).upper()
+                                fib_0_v = float(recent_sub["high"].max()) if is_b_bias else float(recent_sub["low"].min())
+                                zone_dict["fib_swing"] = {
+                                    "fib_100": round(float(sweep_p_val), c_digits),
+                                    "fib_0": round(fib_0_v, c_digits),
+                                    "is_bull": is_b_bias,
+                                }
+                        except Exception:
+                            pass
                     if smc_sl is not None:
                         zone_dict["sl_price"] = float(smc_sl)
                     elif scan_sl_val > 0:
@@ -3792,20 +3887,23 @@ def main():
                         else:
                             sl_a = entry_a - sl_dist if is_long else entry_a + sl_dist
 
-                        # Condition 9: Pure SMC/ICT M15 Structural Take Profit Target
+                        # Condition 9: Pure SMC/ICT M15 Dual Structural Take Profit Targets (TP1 Partial + TP2 Runner)
                         if best_sig.get("smc_tp") and best_sig["smc_tp"] is not None:
                             tp2_val = float(best_sig["smc_tp"])
+                            smc_tp1, smc_tp2 = extract_dual_tp_from_reason(best_sig.get("reason", ""), tp2_val)
+                            tp2_val = smc_tp2 if smc_tp2 > 0 else tp2_val
+                            tp1_val = smc_tp1 if smc_tp1 > 0 else (entry_a + (abs(tp2_val - entry_a) * 0.60) if is_long else entry_a - (abs(tp2_val - entry_a) * 0.60))
                             tp_dist = abs(tp2_val - entry_a)
                         else:
-                            tp_dist = 2.0 * sl_dist
+                            tp_dist = 2.5 * sl_dist
+                            tp1_val = entry_a + (1.85 * sl_dist) if is_long else entry_a - (1.85 * sl_dist)
                             tp2_val = entry_a + tp_dist if is_long else entry_a - tp_dist
 
                         info_pip_a = mt5.symbol_info(S_A_resolved)
                         pt_a = info_pip_a.point if info_pip_a else 0.0001
                         pip_sz_a = (pt_a * 10.0) if (info_pip_a and info_pip_a.digits in (3, 5)) else pt_a
 
-                        # Target Price Levels
-                        tp1_val = entry_a + (tp_dist * 0.5) if is_long else entry_a - (tp_dist * 0.5)
+                        # Extended TP3 reference level
                         tp3_val = entry_a + (tp_dist * 1.5) if is_long else entry_a - (tp_dist * 1.5)
 
                         mt5_dir_type = getattr(mt5, "ORDER_TYPE_BUY", 0) if is_long else getattr(mt5, "ORDER_TYPE_SELL", 1)

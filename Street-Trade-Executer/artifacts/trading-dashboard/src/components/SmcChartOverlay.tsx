@@ -373,9 +373,36 @@ export function SmcChartOverlay({
     const minFallbackSl = isIndices ? 21.25 : isMetals ? 2.5 : (isJpy ? 0.12 : 0.0012);
     const slDist = Math.max(minFallbackSl, Math.abs(effectiveEntryPrice - effectiveSlPrice));
     return isBearishSetup
-      ? roundPx(effectiveEntryPrice - 1.85 * slDist)
-      : roundPx(effectiveEntryPrice + 1.85 * slDist);
+      ? roundPx(effectiveEntryPrice - 2.60 * slDist)
+      : roundPx(effectiveEntryPrice + 2.60 * slDist);
   }, [hasActivePosition, activePosition, effectiveEntryPrice, effectiveSlPrice, isBearishSetup, isBullishSetup, isMetals, isIndices, isJpy, priceDecimals, telemetry]);
+
+  // Dual Target 1 (50% Partial Cash Book @ ~1.85R+ before Extended TP2 Runner)
+  const effectiveTp1Price = useMemo(() => {
+    let telTp1: number | null = null;
+    if (telemetry?.tp1_price && Number(telemetry.tp1_price) > 0) {
+      telTp1 = Number(telemetry.tp1_price);
+    } else {
+      const rawJson = telemetry?.fvg_bounds_json ?? telemetry?.fvgBoundsJson;
+      if (rawJson) {
+        try {
+          const parsed = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+          if (parsed?.tp1_price && Number(parsed.tp1_price) > 0) telTp1 = Number(parsed.tp1_price);
+        } catch {}
+      }
+    }
+    if (telTp1 && telTp1 > 0) {
+      return roundPx(telTp1);
+    }
+    if (effectiveTpPrice > 0 && effectiveEntryPrice > 0) {
+      const fullMove = effectiveTpPrice - effectiveEntryPrice;
+      const sepTol = isIndices ? 4.0 : isMetals ? 0.5 : (isJpy ? 0.05 : 0.0005);
+      if (Math.abs(fullMove) > sepTol * 2) {
+        return roundPx(effectiveEntryPrice + fullMove * 0.60);
+      }
+    }
+    return 0;
+  }, [telemetry, effectiveTpPrice, effectiveEntryPrice, isIndices, isMetals, isJpy, priceDecimals]);
 
   const effectiveRrr = useMemo(() => {
     const slDist = Math.abs(effectiveEntryPrice - effectiveSlPrice);
@@ -383,6 +410,13 @@ export function SmcChartOverlay({
     const tpDist = Math.abs(effectiveTpPrice - effectiveEntryPrice);
     return Number((tpDist / slDist).toFixed(2));
   }, [effectiveEntryPrice, effectiveSlPrice, effectiveTpPrice]);
+
+  const effectiveRrr1 = useMemo(() => {
+    if (!(effectiveTp1Price > 0)) return 0;
+    const slDist = Math.abs(effectiveEntryPrice - effectiveSlPrice);
+    if (slDist <= 0.00001) return 1.85;
+    return Number((Math.abs(effectiveTp1Price - effectiveEntryPrice) / slDist).toFixed(2));
+  }, [effectiveEntryPrice, effectiveSlPrice, effectiveTp1Price]);
 
   const entryPrice = effectiveEntryPrice;
   const slPrice = effectiveSlPrice;
@@ -686,9 +720,56 @@ export function SmcChartOverlay({
 
   const shouldShowTradeLevels = isTradeActive || s7Pass;
 
-  // Parsed Active SMC Zones (FVG, OB, Breaker, iFVG) from live bot scanner — Strictly Filtered with Category Diversity
+  // Parsed Active SMC Zones (FVG, OB, Breaker, iFVG) from telemetry + activeZones + local candle OB detector
   const parsedActiveZones = useMemo(() => {
-    if (!activeZones || activeZones.length === 0) return [];
+    const rawInputs: Array<{ type: string; label: string; range: string }> = [...(activeZones || [])];
+    try {
+      const rawJson = telemetry?.fvg_bounds_json ?? telemetry?.fvgBoundsJson;
+      if (rawJson) {
+        const parsed = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+        if (parsed && typeof parsed === "object") {
+          const mapTel = (arr: any[], type: string, label: string) => {
+            if (!Array.isArray(arr)) return;
+            for (const pair of arr) {
+              if (Array.isArray(pair) && pair.length >= 2) {
+                rawInputs.push({ type, label, range: `${pair[0]}-${pair[1]}` });
+              }
+            }
+          };
+          mapTel(parsed.bullish_ob, "BULLISH_OB", "🟢 BULLISH ORDER BLOCK");
+          mapTel(parsed.bearish_ob, "BEARISH_OB", "🔴 BEARISH ORDER BLOCK");
+          mapTel(parsed.bullish_breaker, "BULLISH_BREAKER", "🟠 BULLISH BREAKER");
+          mapTel(parsed.bearish_breaker, "BEARISH_BREAKER", "🟠 BEARISH BREAKER");
+          mapTel(parsed.bullish_ifvg, "BULLISH_IFVG", "🟣 BULLISH iFVG");
+          mapTel(parsed.bearish_ifvg, "BEARISH_IFVG", "🟣 BEARISH iFVG");
+          mapTel(parsed.bullish_fvg, "BULLISH_FVG", "🟢 BULLISH FVG");
+          mapTel(parsed.bearish_fvg, "BEARISH_FVG", "🔴 BEARISH FVG");
+        }
+      }
+    } catch {}
+
+    // Local Order Block detection on visible candlesticks if telemetry lacked OB bounds
+    const hasObInRaw = rawInputs.some((z) => String(z.type).toUpperCase().includes("OB"));
+    if (!hasObInRaw && candles && candles.length >= 6) {
+      const minDisp = isIndices ? 6.8 : isMetals ? 0.8 : (isJpy ? 0.025 : 0.0004);
+      let foundBull: [number, number] | null = null;
+      let foundBear: [number, number] | null = null;
+      for (let i = candles.length - 2; i >= 2; i--) {
+        const disp = Math.abs(candles[i].close - candles[i].open);
+        if (disp < minDisp) continue;
+        if (!foundBull && candles[i - 1].close < candles[i - 1].open && candles[i].close > candles[i].open && candles[i].close > candles[i - 2].high) {
+          foundBull = [candles[i - 1].low, candles[i - 1].high];
+        }
+        if (!foundBear && candles[i - 1].close > candles[i - 1].open && candles[i].close < candles[i].open && candles[i].close < candles[i - 2].low) {
+          foundBear = [candles[i - 1].low, candles[i - 1].high];
+        }
+        if (foundBull && foundBear) break;
+      }
+      if (foundBull) rawInputs.push({ type: "BULLISH_OB", label: "🟢 BULLISH ORDER BLOCK", range: `${foundBull[0]}-${foundBull[1]}` });
+      if (foundBear) rawInputs.push({ type: "BEARISH_OB", label: "🔴 BEARISH ORDER BLOCK", range: `${foundBear[0]}-${foundBear[1]}` });
+    }
+
+    if (rawInputs.length === 0) return [];
     const list: Array<{
       type: string;
       name: string;
@@ -697,7 +778,7 @@ export function SmcChartOverlay({
       high: number;
       label: string;
     }> = [];
-    const maxDist = isIndices ? 153.0 : isMetals ? 18.0 : (isJpy ? 1.50 : 0.0150);
+    const maxDist = isIndices ? 185.0 : isMetals ? 22.0 : (isJpy ? 1.80 : 0.0180);
     const dupTol = isIndices ? 3.0 : isMetals ? 0.35 : (isJpy ? 0.03 : 0.0003);
     const seenRanges: string[] = [];
 
@@ -709,18 +790,16 @@ export function SmcChartOverlay({
       return "FVG";
     };
 
-    for (const z of activeZones) {
+    for (const z of rawInputs) {
       if (!z.range || (z.label && z.label.toUpperCase().includes("USDT")) || (z.type && z.type.toUpperCase().includes("USDT"))) continue;
       const parts = z.range.split(/[\u2013\-]/);
       if (parts.length >= 2) {
         const low = parseFloat(parts[0].trim());
         const high = parseFloat(parts[1].trim());
         if (!isNaN(low) && !isNaN(high) && high > low) {
-          // 1. Proximity check: Must be within realistic trading range of livePrice
           const mid = (low + high) / 2;
           if (Math.abs(mid - livePrice) > maxDist) continue;
 
-          // 2. Category-scoped deduplication check so BREAKER / iFVG aren't dropped by an overlapping FVG/OB
           const cat = getCategory(z.type || "", z.label || "");
           const isDuplicate = seenRanges.some((r) => {
             const [rCat, rL, rH] = r.split(":");
@@ -743,27 +822,28 @@ export function SmcChartOverlay({
       }
     }
 
-    // Guarantee visibility for iFVG, BREAKER, OB, and FVG before filling extra slots (max 5 zones on chart)
+    // Guarantee visibility for BOTH Bullish/Bearish OB, BREAKER, iFVG & FVG (max 6 zones cleanly)
     const picked: typeof list = [];
     const pickedKeys = new Set<string>();
-    for (const cat of ["IFVG", "BREAKER", "OB", "FVG"]) {
-      const match = list.find((item) => getCategory(item.type, item.label) === cat);
-      if (match) {
-        const key = `${match.type}:${match.low.toFixed(4)}:${match.high.toFixed(4)}`;
+    const pushItem = (match: (typeof list)[0] | undefined) => {
+      if (!match) return;
+      const key = `${match.type}:${match.low.toFixed(4)}:${match.high.toFixed(4)}`;
+      if (!pickedKeys.has(key)) {
         picked.push(match);
         pickedKeys.add(key);
       }
+    };
+    pushItem(list.find((item) => getCategory(item.type, item.label) === "OB" && item.isBullish));
+    pushItem(list.find((item) => getCategory(item.type, item.label) === "OB" && !item.isBullish));
+    for (const cat of ["IFVG", "BREAKER", "FVG"]) {
+      pushItem(list.find((item) => getCategory(item.type, item.label) === cat));
     }
     for (const item of list) {
-      if (picked.length >= 5) break;
-      const key = `${item.type}:${item.low.toFixed(4)}:${item.high.toFixed(4)}`;
-      if (!pickedKeys.has(key)) {
-        picked.push(item);
-        pickedKeys.add(key);
-      }
+      if (picked.length >= 6) break;
+      pushItem(item);
     }
     return picked;
-  }, [activeZones, livePrice, isMetals]);
+  }, [activeZones, telemetry, candles, livePrice, isMetals, isIndices, isJpy]);
 
   // FVG Bounds: When M1 LTF active check M1 candles first, then bot telemetry M5 zones; never fabricate fake FVG before CHoCH
   const fvgBounds = useMemo(() => {
@@ -938,7 +1018,15 @@ export function SmcChartOverlay({
 
   // Market Structure Zigzag Path & Fractal Swing Points
   const marketStructure = useMemo(() => {
-    if (!candles || candles.length < 5) return { swings: [], path: "" };
+    if (!candles || candles.length < 5) {
+      return {
+        swings: [] as Array<{ idx: number; price: number; type: "HH" | "HL" | "LH" | "LL"; x: number; y: number; label: string; isHigh: boolean }>,
+        path: "",
+        bosMarkers: [] as Array<{ x1: number; x2: number; y: number; price: number; isBull: boolean }>,
+        hasEqh: false,
+        hasEql: false,
+      };
+    }
 
     const swings: Array<{
       idx: number;
@@ -1039,14 +1127,81 @@ export function SmcChartOverlay({
       }
     }
 
-    // Polyline path connecting the structural swings
+    // Polyline path connecting the structural swings + BOS levels + Equal Highs/Lows
     let path = "";
     if (swings.length >= 2) {
       path = swings.map((s, idx) => `${idx === 0 ? "M" : "L"} ${s.x.toFixed(1)} ${s.y.toFixed(1)}`).join(" ");
     }
 
-    return { swings, path };
-  }, [candles, candleSpacing, chartLeft, isBullishSetup, minPrice, maxPrice, priceRange, plotHeight, chartBottom]);
+    const bosMarkers: Array<{ x1: number; x2: number; y: number; price: number; isBull: boolean }> = [];
+    const hiSwings = swings.filter((s) => s.isHigh);
+    const loSwings = swings.filter((s) => !s.isHigh);
+    for (let i = 1; i < hiSwings.length; i++) {
+      if (hiSwings[i].type === "HH" && hiSwings[i].price > hiSwings[i - 1].price) {
+        bosMarkers.push({
+          x1: hiSwings[i - 1].x,
+          x2: hiSwings[i].x,
+          y: getY(hiSwings[i - 1].price),
+          price: hiSwings[i - 1].price,
+          isBull: true,
+        });
+      }
+    }
+    for (let i = 1; i < loSwings.length; i++) {
+      if (loSwings[i].type === "LL" && loSwings[i].price < loSwings[i - 1].price) {
+        bosMarkers.push({
+          x1: loSwings[i - 1].x,
+          x2: loSwings[i].x,
+          y: getY(loSwings[i - 1].price),
+          price: loSwings[i - 1].price,
+          isBull: false,
+        });
+      }
+    }
+
+    const eqTol = isIndices ? 8.5 : isMetals ? 0.9 : (isJpy ? 0.04 : 0.0004);
+    const hasEqh = hiSwings.length >= 2 && Math.abs(hiSwings[hiSwings.length - 1].price - hiSwings[hiSwings.length - 2].price) <= eqTol;
+    const hasEql = loSwings.length >= 2 && Math.abs(loSwings[loSwings.length - 1].price - loSwings[loSwings.length - 2].price) <= eqTol;
+
+    return { swings, path, bosMarkers: bosMarkers.slice(-3), hasEqh, hasEql };
+  }, [candles, candleSpacing, chartLeft, isBullishSetup, minPrice, maxPrice, priceRange, plotHeight, chartBottom, isIndices, isMetals, isJpy]);
+
+  // Fibonacci OTE Retracement Levels (50.0% EQ -> 61.8% -> 70.2% -> 78.6% Discount/Premium)
+  const fibOverlay = useMemo(() => {
+    let fib100 = 0;
+    let fib0 = 0;
+    let isBull = isBullishSetup;
+    try {
+      const rawJson = telemetry?.fvg_bounds_json ?? telemetry?.fvgBoundsJson;
+      const parsed = rawJson ? (typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson) : null;
+      if (parsed?.fib_swing && Number(parsed.fib_swing.fib_100) > 0 && Number(parsed.fib_swing.fib_0) > 0) {
+        fib100 = Number(parsed.fib_swing.fib_100);
+        fib0 = Number(parsed.fib_swing.fib_0);
+        isBull = Boolean(parsed.fib_swing.is_bull);
+      }
+    } catch {}
+
+    if (!(fib100 > 0 && fib0 > 0) && swingStructure.swingHigh > swingStructure.swingLow) {
+      fib100 = isBull ? swingStructure.swingLow : swingStructure.swingHigh;
+      fib0 = isBull ? swingStructure.swingHigh : swingStructure.swingLow;
+    }
+
+    const minSpan = isIndices ? 12.0 : isMetals ? 1.5 : (isJpy ? 0.08 : 0.0008);
+    if (!(fib100 > 0 && fib0 > 0) || Math.abs(fib0 - fib100) < minSpan) {
+      return null;
+    }
+
+    const levelAt = (ratio: number) => roundPx(fib0 + (fib100 - fib0) * ratio);
+    return {
+      isBull,
+      fib0: roundPx(fib0),
+      fib100: roundPx(fib100),
+      p50: levelAt(0.5),
+      p618: levelAt(0.618),
+      p702: levelAt(0.702),
+      p786: levelAt(0.786),
+    };
+  }, [telemetry, swingStructure, isBullishSetup, isIndices, isMetals, isJpy, priceDecimals]);
 
   // Key milestone candle indices across the 9-step SMC sequence
   const candleMilestones = useMemo(() => {
@@ -1263,7 +1418,13 @@ export function SmcChartOverlay({
         strokeDash = "3 3";
       }
 
-      const shortName = isOB ? "OB" : isBreaker ? "BREAKER" : isIFVG ? "iFVG" : "FVG";
+      const shortName = isOB
+        ? (isMobile ? (z.isBullish ? "BULL OB" : "BEAR OB") : (z.isBullish ? "BULLISH ORDER BLOCK" : "BEARISH ORDER BLOCK"))
+        : isBreaker
+        ? "BREAKER BLOCK"
+        : isIFVG
+        ? "INVERSION FVG"
+        : (z.isBullish ? "BULLISH FVG" : "BEARISH FVG");
 
       list.push({
         id: `parsed-zone-${idx}`,
@@ -1279,9 +1440,9 @@ export function SmcChartOverlay({
         botY,
         boxHeight,
         boxWidth,
-        badgeX: Math.min(chartRight - (isMobile ? 116 : 144), originX + 6),
+        badgeX: Math.min(chartRight - (isMobile ? 132 : 196), originX + 6),
         badgeY: Math.min(chartBottom - 24, Math.max(chartTop + 4, topY + 2)),
-        badgeWidth: isMobile ? 112 : 138,
+        badgeWidth: isMobile ? 128 : 192,
         badgeHeight: 16,
         badgeBg,
         badgeStroke,
@@ -1431,8 +1592,23 @@ export function SmcChartOverlay({
       });
     }
 
-    // 5. Take Profit (TP)
+    // 5. Dual Take Profits (TP1 Partial Book + TP2 Structural Runner)
     if (showTpLevel && effectiveTpPrice > 0) {
+      const hasDistinctTp1 = effectiveTp1Price > 0 && Math.abs(effectiveTpPrice - effectiveTp1Price) >= entrySepTol * 2;
+      if (hasDistinctTp1) {
+        list.push({
+          id: "tp1",
+          price: effectiveTp1Price,
+          targetY: getY(effectiveTp1Price),
+          renderedY: getY(effectiveTp1Price),
+          bgFill: "#047857",
+          borderStroke: "#34d399",
+          textColor: "#ffffff",
+          fontSize: isMobile ? "8" : "9.5",
+          label: `TP1 ${pricePrefix}${fmtPx(effectiveTp1Price)}`,
+          priority: 85,
+        });
+      }
       list.push({
         id: "tp",
         price: effectiveTpPrice,
@@ -1442,7 +1618,7 @@ export function SmcChartOverlay({
         borderStroke: isTradeActive ? "#6ee7b7" : "#059669",
         textColor: "#ffffff",
         fontSize: isMobile ? "8.5" : "10",
-        label: `TP ${pricePrefix}${fmtPx(effectiveTpPrice)}`,
+        label: hasDistinctTp1 ? `TP2 ${pricePrefix}${fmtPx(effectiveTpPrice)}` : `TP ${pricePrefix}${fmtPx(effectiveTpPrice)}`,
         priority: 86,
       });
     }
@@ -1563,6 +1739,7 @@ export function SmcChartOverlay({
     effectiveSlPrice,
     showTpLevel,
     effectiveTpPrice,
+    effectiveTp1Price,
     swingStructure,
     s2Pass,
     s3Pass,
@@ -2178,6 +2355,75 @@ export function SmcChartOverlay({
                 </g>
               ))}
 
+              {/* FIBONACCI 50.0% - 78.6% OTE DISCOUNT/PREMIUM RETRACEMENT OVERLAY */}
+              {fibOverlay && (() => {
+                const y50 = getY(fibOverlay.p50);
+                const y786 = getY(fibOverlay.p786);
+                const yTopOte = Math.min(y50, y786);
+                const hOte = Math.max(4, Math.abs(y786 - y50));
+                const fibX1 = chartLeft + (candleMilestones.sweep + 0.5) * candleSpacing;
+                const fibLevelsList = [
+                  { r: "50.0% EQ", p: fibOverlay.p50, col: "#c084fc", dash: "4 3" },
+                  { r: "61.8%", p: fibOverlay.p618, col: "#a855f7", dash: "2 3" },
+                  { r: "70.2% OTE", p: fibOverlay.p702, col: "#f59e0b", dash: "4 3" },
+                  { r: "78.6%", p: fibOverlay.p786, col: "#a855f7", dash: "2 3" },
+                ];
+                return (
+                  <g pointerEvents="none">
+                    <rect
+                      x={fibX1}
+                      y={yTopOte}
+                      width={Math.max(candleSpacing * 2, chartRight - fibX1)}
+                      height={hOte}
+                      fill="rgba(168, 85, 247, 0.08)"
+                      stroke="rgba(168, 85, 247, 0.28)"
+                      strokeWidth="0.8"
+                      strokeDasharray="3 3"
+                    />
+                    <line
+                      x1={fibX1}
+                      y1={getY(fibOverlay.fib100)}
+                      x2={Math.min(chartRight - 20, fibX1 + candleSpacing * 10)}
+                      y2={getY(fibOverlay.fib0)}
+                      stroke="#94a3b8"
+                      strokeWidth="1"
+                      strokeDasharray="3 4"
+                      opacity="0.55"
+                    />
+                    {fibLevelsList.map((lvl) => {
+                      const ly = getY(lvl.p);
+                      if (ly < chartTop + 4 || ly > chartBottom - 4) return null;
+                      return (
+                        <g key={lvl.r}>
+                          <line
+                            x1={fibX1}
+                            y1={ly}
+                            x2={chartRight}
+                            y2={ly}
+                            stroke={lvl.col}
+                            strokeWidth="1"
+                            strokeDasharray={lvl.dash}
+                            opacity="0.58"
+                          />
+                          <text
+                            x={chartRight - 6}
+                            y={ly - 3}
+                            fill={lvl.col}
+                            fontSize={isMobile ? "7.5" : "8.5"}
+                            fontFamily="monospace"
+                            fontWeight="800"
+                            textAnchor="end"
+                            opacity="0.9"
+                          >
+                            {lvl.r} ({pricePrefix}{fmtPx(lvl.p)})
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })()}
+
               {/* Institutional SMC Zones (FVG, Order Blocks, Breakers, iFVG) with Exact Origin Candlestick Anchoring & Anti-Collision Badges */}
               {renderedSmcZones.map((zone) => {
                 const originCandle = candles[zone.originIdx];
@@ -2257,35 +2503,118 @@ export function SmcChartOverlay({
                 );
               })}
 
-              {/* Step 2A: Swing High (Buy-Side Liquidity Level Line) */}
+              {/* Step 2A: Swing High (Buy-Side Liquidity Pool Line + Label) */}
               {swingStructure.swingHigh > 0 && (
-                <line
-                  x1={chartLeft}
-                  y1={getY(swingStructure.swingHigh)}
-                  x2={chartRight}
-                  y2={getY(swingStructure.swingHigh)}
-                  stroke={(s2Pass && isBearishSetup) ? "#06b6d4" : "#0891b2"}
-                  strokeWidth={(s2Pass && isBearishSetup) ? 2.5 : 1.5}
-                  strokeDasharray={(s2Pass && isBearishSetup) ? "none" : "6 4"}
-                  opacity={(s2Pass && isBearishSetup) ? 1 : 0.75}
-                  filter={(s2Pass && isBearishSetup) ? "url(#glowCyan)" : undefined}
-                />
+                <g>
+                  <line
+                    x1={chartLeft}
+                    y1={getY(swingStructure.swingHigh)}
+                    x2={chartRight}
+                    y2={getY(swingStructure.swingHigh)}
+                    stroke={(s2Pass && isBearishSetup) ? "#06b6d4" : "#0891b2"}
+                    strokeWidth={(s2Pass && isBearishSetup) ? 2.5 : 1.5}
+                    strokeDasharray={(s2Pass && isBearishSetup) ? "none" : "6 4"}
+                    opacity={(s2Pass && isBearishSetup) ? 1 : 0.75}
+                    filter={(s2Pass && isBearishSetup) ? "url(#glowCyan)" : undefined}
+                  />
+                  <rect
+                    x={chartLeft + 6}
+                    y={Math.max(chartTop + 2, getY(swingStructure.swingHigh) - 16)}
+                    width={marketStructure.hasEqh ? (isMobile ? 130 : 178) : (isMobile ? 116 : 156)}
+                    height="14"
+                    rx="3"
+                    fill="#083344"
+                    stroke="#06b6d4"
+                    strokeWidth="0.9"
+                    opacity="0.92"
+                  />
+                  <text
+                    x={chartLeft + 11}
+                    y={Math.max(chartTop + 2, getY(swingStructure.swingHigh) - 16) + 10}
+                    fill="#67e8f9"
+                    fontSize={isMobile ? "7.5" : "8.5"}
+                    fontFamily="monospace"
+                    fontWeight="800"
+                  >
+                    {marketStructure.hasEqh ? "⚖️ EQUAL HIGHS (LIQ POOL)" : "💧 BUY-SIDE LIQUIDITY"}
+                  </text>
+                </g>
               )}
 
-              {/* Step 2B: Swing Low (Sell-Side Liquidity Level Line) */}
+              {/* Step 2B: Swing Low (Sell-Side Liquidity Pool Line + Label) */}
               {swingStructure.swingLow > 0 && (
-                <line
-                  x1={chartLeft}
-                  y1={getY(swingStructure.swingLow)}
-                  x2={chartRight}
-                  y2={getY(swingStructure.swingLow)}
-                  stroke={(s2Pass && isBullishSetup) ? "#06b6d4" : "#0891b2"}
-                  strokeWidth={(s2Pass && isBullishSetup) ? 2.5 : 1.5}
-                  strokeDasharray={(s2Pass && isBullishSetup) ? "none" : "6 4"}
-                  opacity={(s2Pass && isBullishSetup) ? 1 : 0.75}
-                  filter={(s2Pass && isBullishSetup) ? "url(#glowCyan)" : undefined}
-                />
+                <g>
+                  <line
+                    x1={chartLeft}
+                    y1={getY(swingStructure.swingLow)}
+                    x2={chartRight}
+                    y2={getY(swingStructure.swingLow)}
+                    stroke={(s2Pass && isBullishSetup) ? "#06b6d4" : "#0891b2"}
+                    strokeWidth={(s2Pass && isBullishSetup) ? 2.5 : 1.5}
+                    strokeDasharray={(s2Pass && isBullishSetup) ? "none" : "6 4"}
+                    opacity={(s2Pass && isBullishSetup) ? 1 : 0.75}
+                    filter={(s2Pass && isBullishSetup) ? "url(#glowCyan)" : undefined}
+                  />
+                  <rect
+                    x={chartLeft + 6}
+                    y={Math.min(chartBottom - 16, getY(swingStructure.swingLow) + 3)}
+                    width={marketStructure.hasEql ? (isMobile ? 130 : 178) : (isMobile ? 118 : 160)}
+                    height="14"
+                    rx="3"
+                    fill="#083344"
+                    stroke="#06b6d4"
+                    strokeWidth="0.9"
+                    opacity="0.92"
+                  />
+                  <text
+                    x={chartLeft + 11}
+                    y={Math.min(chartBottom - 16, getY(swingStructure.swingLow) + 3) + 10}
+                    fill="#67e8f9"
+                    fontSize={isMobile ? "7.5" : "8.5"}
+                    fontFamily="monospace"
+                    fontWeight="800"
+                  >
+                    {marketStructure.hasEql ? "⚖️ EQUAL LOWS (LIQ POOL)" : "💧 SELL-SIDE LIQUIDITY"}
+                  </text>
+                </g>
               )}
+
+              {/* Break of Structure (BOS) Horizontal Lines & Tags */}
+              {marketStructure.bosMarkers.map((bos, bIdx) => (
+                <g key={`bos-${bIdx}`} pointerEvents="none">
+                  <line
+                    x1={bos.x1}
+                    y1={bos.y}
+                    x2={bos.x2}
+                    y2={bos.y}
+                    stroke={bos.isBull ? "#60a5fa" : "#f472b6"}
+                    strokeWidth="1.4"
+                    strokeDasharray="3 3"
+                    opacity="0.88"
+                  />
+                  <rect
+                    x={(bos.x1 + bos.x2) / 2 - 14}
+                    y={bos.y - 14}
+                    width="28"
+                    height="12"
+                    rx="3"
+                    fill={bos.isBull ? "#1e3a8a" : "#831843"}
+                    stroke={bos.isBull ? "#60a5fa" : "#f472b6"}
+                    strokeWidth="0.9"
+                  />
+                  <text
+                    x={(bos.x1 + bos.x2) / 2}
+                    y={bos.y - 5}
+                    fill="#ffffff"
+                    fontSize="8"
+                    fontFamily="monospace"
+                    fontWeight="900"
+                    textAnchor="middle"
+                  >
+                    BOS
+                  </text>
+                </g>
+              ))}
 
               {/* Step 3: CHoCH Level Line */}
               {swingStructure.chochLvl > 0 && (
@@ -2467,7 +2796,42 @@ export function SmcChartOverlay({
                       </g>
                     )}
 
-                    {/* D. Take Profit (TP) Level Ray (Originating at Step 4 FVG / CHoCH expansion) */}
+                    {/* D. Dual Take Profit Rays (TARGET 1 50% Partial + TARGET 2 Final Liquidity Runner) */}
+                    {showTpLevel && effectiveTp1Price > 0 && Math.abs(effectiveTpPrice - effectiveTp1Price) >= (isIndices ? 4.0 : isMetals ? 0.4 : (isJpy ? 0.04 : 0.0004)) && (
+                      <g>
+                        <line
+                          x1={s4Pass ? chochX : chartLeft}
+                          y1={getY(effectiveTp1Price)}
+                          x2={chartRight}
+                          y2={getY(effectiveTp1Price)}
+                          stroke="#34d399"
+                          strokeWidth="1.6"
+                          strokeDasharray="6 4"
+                          opacity="0.9"
+                        />
+                        <rect
+                          x={Math.min(chartRight - (isMobile ? 130 : 172), (s4Pass ? chochX : chartLeft) + 6)}
+                          y={getY(effectiveTp1Price) + 20 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTp1Price) - 18) : getY(effectiveTp1Price) + 3}
+                          width={isMobile ? 126 : 168}
+                          height="16"
+                          rx="3"
+                          fill="#065f46"
+                          stroke="#34d399"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={Math.min(chartRight - (isMobile ? 130 : 172), (s4Pass ? chochX : chartLeft) + 6) + 5}
+                          y={(getY(effectiveTp1Price) + 20 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTp1Price) - 18) : getY(effectiveTp1Price) + 3) + 11.5}
+                          fill="#a7f3d0"
+                          fontSize={isMobile ? "7.5" : "8.5"}
+                          fontFamily="monospace"
+                          fontWeight="900"
+                        >
+                          🎯 TARGET 1 (50% BOOK · {effectiveRrr1}R)
+                        </text>
+                      </g>
+                    )}
+
                     {showTpLevel && effectiveTpPrice > 0 && (
                       <g>
                         <line
@@ -2476,12 +2840,12 @@ export function SmcChartOverlay({
                           x2={chartRight}
                           y2={getY(effectiveTpPrice)}
                           stroke="#10b981"
-                          strokeWidth={isTradeActive ? 3 : 1.8}
+                          strokeWidth={isTradeActive ? 3 : 2}
                           strokeDasharray={isTradeActive ? "none" : "5 5"}
-                          opacity={isTradeActive ? 1 : 0.85}
+                          opacity={isTradeActive ? 1 : 0.9}
                           filter={isTradeActive ? "url(#glowGreen)" : undefined}
                         />
-                        {/* TP Target Anchor Badge */}
+                        {/* TP2 Runner Target Anchor Badge */}
                         {s4Pass && (
                           <>
                             <circle
@@ -2493,9 +2857,9 @@ export function SmcChartOverlay({
                               strokeWidth="1"
                             />
                             <rect
-                              x={Math.min(chartRight - (isMobile ? 124 : 158), chochX + 6)}
+                              x={Math.min(chartRight - (isMobile ? 134 : 184), chochX + 6)}
                               y={getY(effectiveTpPrice) + 22 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTpPrice) - 20) : getY(effectiveTpPrice) + 3}
-                              width={isMobile ? 120 : 155}
+                              width={isMobile ? 130 : 180}
                               height="17"
                               rx="3"
                               fill="#064e3b"
@@ -2503,14 +2867,14 @@ export function SmcChartOverlay({
                               strokeWidth="1"
                             />
                             <text
-                              x={Math.min(chartRight - (isMobile ? 124 : 158), chochX + 6) + 4}
+                              x={Math.min(chartRight - (isMobile ? 134 : 184), chochX + 6) + 5}
                               y={(getY(effectiveTpPrice) + 22 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTpPrice) - 20) : getY(effectiveTpPrice) + 3) + 12}
                               fill="#6ee7b7"
                               fontSize={isMobile ? "8" : "9"}
                               fontFamily="monospace"
                               fontWeight="900"
                             >
-                              🎯 OPPOSING LIQUIDITY TP
+                              🚀 TARGET 2 (RUNNER · {effectiveRrr}R)
                             </text>
                           </>
                         )}
@@ -3048,7 +3412,7 @@ export function SmcChartOverlay({
                 ) : (
                   <Clock className="w-4 h-4 text-zinc-500" />
                 )}
-                {showM1Mode ? "C4: M1 Displacement FVG" : "C4: M5 Displacement FVG"}
+                {showM1Mode ? "C4: M1 Displacement FVG / OB" : "C4: M5 Displacement FVG / OB"}
               </span>
               <Badge
                 variant="outline"
@@ -3064,12 +3428,12 @@ export function SmcChartOverlay({
             </div>
             <p className="text-[11px] text-zinc-300 leading-snug">
               {s4Pass
-                ? `Imbalance gap formed on Sweep-to-CHoCH leg (${String(fvgStatus).includes("M1") ? "M1 LTF FVG" : "M5 FVG"}).`
-                : `Waiting for ${showM1Mode ? "M1" : "M5"} 3-candle displacement Fair Value Gap.`}
+                ? `Institutional POI (${String(fvgStatus).includes("M1") ? "M1 FVG/OB" : "M5 FVG/OB"}) formed on Sweep-to-CHoCH leg.`
+                : `Waiting for ${showM1Mode ? "M1" : "M5"} displacement Fair Value Gap or Order Block.`}
             </p>
           </div>
 
-          {/* C5: Unified Closed FVG Retest + Rejection + Candle Close */}
+          {/* C5: Unified Closed FVG/OB + 50% OTE Retest + Rejection + Candle Close */}
           <div
             className={cn(
               "p-3 rounded-lg border transition-all",
@@ -3087,7 +3451,7 @@ export function SmcChartOverlay({
                 ) : (
                   <Clock className="w-4 h-4 text-zinc-500" />
                 )}
-                {showM1Mode ? "C5: Closed M1 Rejection" : "C5: Closed M5 Rejection"}
+                {showM1Mode ? "C5: M1 POI (50%+ OTE) Reject" : "C5: M5 POI (50%+ OTE) Reject"}
               </span>
               <Badge
                 variant="outline"
@@ -3109,10 +3473,10 @@ export function SmcChartOverlay({
             </div>
             <p className="text-[11px] text-zinc-300 leading-snug">
               {closedRejectPass
-                ? `Closed ${String(s7Status).includes("M1") || showM1Mode ? "M1 LTF" : "M5"} candle tapped FVG & closed cleanly with rejection.`
+                ? `Closed ${String(s7Status).includes("M1") || showM1Mode ? "M1 LTF" : "M5"} candle tapped FVG/OB inside Discount/Premium (OTE) & rejected.`
                 : closedRejectFail
-                ? (String(s7Status).includes("FAIL") ? s7Status : s6Status || "Closed FVG rejection check failed — awaiting fresh setup.")
-                : `Waits for closed ${showM1Mode ? "M1 LTF" : "M5"} candle to retest FVG, reject & close cleanly.`}
+                ? (String(s7Status).includes("FAIL") ? s7Status : s6Status || "Closed POI rejection check failed — awaiting fresh setup.")
+                : `Waits for pullback into FVG/OB (50%+ Fib Discount/Premium) + closed rejection.`}
             </p>
           </div>
 

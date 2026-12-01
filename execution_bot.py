@@ -534,10 +534,11 @@ def modify_position_sl(ticket, symbol, new_sl):
 
 def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_floating_profit=0.0, modify_fn=None):
     """
-    Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation Guard):
-    1. When position or basket profit hits BREAKEVEN_TRIGGER_PROFIT_USD (+$50.00), shifts SL ONCE to Entry +/- fee buffer.
-    2. Time-based Stagnation Breakeven is disabled (time never prematurely shifts SL or closes trades).
-    Never chases price or eats structural TP; leaves user's tighter manual SL untouched.
+    Post-TP1 & High-R Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation Guard):
+    1. For 2-part split trades (JS_TP1 + JS_TP2): waits until JS_TP1 has closed in profit (no longer open)
+       before shifting the remaining JS_TP2 runner SL to Entry +/- fee buffer.
+    2. For unsplit single trades (or pre-TP1 large runs): only moves SL at >= BREAKEVEN_TRIGGER_PROFIT_USD ($72+ / ~1.4R+),
+       never prematurely choking 1:1R ($50) pullbacks.
     Returns True if any position currently sits risk-free at/past Breakeven SL.
     """
     if not active_positions:
@@ -545,7 +546,7 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
 
     import risk_safeguards
     is_be_enabled = getattr(risk_safeguards, "BREAKEVEN_GUARD_ENABLED", True)
-    be_trigger_usd = float(getattr(risk_safeguards, "BREAKEVEN_TRIGGER_PROFIT_USD", 50.0))
+    be_trigger_usd = float(getattr(risk_safeguards, "BREAKEVEN_TRIGGER_PROFIT_USD", 72.0))
     gold_buf = float(getattr(risk_safeguards, "BREAKEVEN_GOLD_BUFFER", 0.25))
     fx_buf = float(getattr(risk_safeguards, "BREAKEVEN_FX_BUFFER", 0.00020))
     is_stag_enabled = bool(getattr(risk_safeguards, "STAGNATION_GUARD_ENABLED", False))
@@ -555,9 +556,17 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
     now_utc = utc_now_naive()
     any_be_active = False
 
+    # Symbols that still have an active open TP1 leg waiting to bank partial cash
+    open_tp1_syms = {
+        str(getattr(pos, "symbol", "")).split('.')[0].upper()
+        for pos in active_positions
+        if "TP1" in str(getattr(pos, "comment", "")).upper()
+    }
+
     for p in active_positions:
         sym = str(getattr(p, "symbol", ""))
         sym_up = sym.upper()
+        base_sym = sym_up.split('.')[0]
         if any(c in sym_up for c in ("BTC", "ETH", "SOL", "BNB", "XRP", "USDT")):
             continue
 
@@ -581,12 +590,12 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
 
         curr_sl = float(getattr(p, "sl", 0.0) or 0.0)
         pos_profit = float(getattr(p, "profit", 0.0) or 0.0)
-        pos_vol = float(getattr(p, "volume", 0.0) or 0.0)
         pos_type = int(getattr(p, "type", 0))
+        pos_cmt = str(getattr(p, "comment", "")).upper()
         is_buy = (pos_type == getattr(mt5, "ORDER_TYPE_BUY", 0))
 
-        # Unified +$50.00 USD BE threshold across Gold & Indices (avoids early $35-$37 pullback cuts on 0.05/0.06 lots)
-        eff_be_trigger = max(be_trigger_usd, 50.0) if (is_metals or is_indices) else be_trigger_usd
+        # High-R (~1.40R+) threshold prevents 1:1R ($50) premature stopouts on normal structural retests
+        eff_be_trigger = max(be_trigger_usd, 72.0) if (is_metals or is_indices) else be_trigger_usd
 
         if is_buy:
             target_sl = round(entry_p + be_buf, digits)
@@ -598,6 +607,14 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
         if already_be:
             any_be_active = True
             continue
+
+        # Split-trade TP2 runner becomes risk-free immediately once TP1 has closed in profit
+        tp1_banked_runner_ok = (
+            is_be_enabled
+            and ("TP2" in pos_cmt)
+            and (base_sym not in open_tp1_syms)
+            and pos_profit >= 3.0
+        )
 
         profit_hit = is_be_enabled and (
             pos_profit >= eff_be_trigger
@@ -614,12 +631,13 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
                 elapsed_min = max(0.0, (now_utc - open_utc).total_seconds() / 60.0)
             stag_hit = elapsed_min >= stag_mins and pos_profit >= 5.0
 
-        if profit_hit or stag_hit:
-            reason = (
-                f"Profit ${pos_profit:.2f} (Peak ${peak_floating_profit:.2f}) >= ${eff_be_trigger:.2f}"
-                if profit_hit
-                else f"Stagnation ({pos_profit:.2f})"
-            )
+        if tp1_banked_runner_ok or profit_hit or stag_hit:
+            if tp1_banked_runner_ok:
+                reason = f"TP1 Closed & Banked | TP2 Runner Profit ${pos_profit:.2f}"
+            elif profit_hit:
+                reason = f"High-R Profit ${pos_profit:.2f} (Peak ${peak_floating_profit:.2f}) >= ${eff_be_trigger:.2f}"
+            else:
+                reason = f"Stagnation ({pos_profit:.2f})"
             if sl_modifier(p.ticket, sym, target_sl):
                 any_be_active = True
                 logger.info(
