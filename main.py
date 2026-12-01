@@ -8,8 +8,13 @@ import MetaTrader5 as mt5
 import time
 import datetime
 import logging
+from logging.handlers import RotatingFileHandler
 import json
 import threading
+import gc
+import glob
+import shutil
+import tempfile
 import requests
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
@@ -52,6 +57,77 @@ except ImportError:
     def close_binance_partial(*a, **k): pass
     def get_symbol_filters(*a, **k): return {}
 
+def _trim_oversized_log(log_path: str, max_bytes: int = 10 * 1024 * 1024, keep_bytes: int = 1024 * 1024) -> int:
+    """Keep only the tail of a legacy multi-GB log file before RotatingFileHandler opens it."""
+    try:
+        if not os.path.isfile(log_path):
+            return 0
+        size = os.path.getsize(log_path)
+        if size <= max_bytes:
+            return 0
+        with open(log_path, "rb") as f:
+            f.seek(max(0, size - keep_bytes))
+            tail = f.read()
+        with open(log_path, "wb") as f:
+            f.write(tail)
+        return max(0, size - len(tail))
+    except OSError:
+        return 0
+
+
+def _prune_files_older_than(paths, cutoff_ts: float):
+    """Remove regular files older than cutoff_ts, skipping locked or inaccessible files."""
+    removed, freed = 0, 0
+    for fp in paths:
+        try:
+            if not os.path.isfile(fp):
+                continue
+            st = os.stat(fp)
+            if st.st_mtime < cutoff_ts:
+                os.remove(fp)
+                removed += 1
+                freed += st.st_size
+        except OSError:
+            continue
+    return removed, freed
+
+
+def cleanup_vps_disk_bloat(retention_days: int = 2) -> None:
+    """Prune old MT5 logs, stale temp files, and legacy log backups so VPS C: drive stays healthy."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    cutoff_ts = time.time() - (max(1, retention_days) * 86400)
+    appdata = os.getenv("APPDATA", "")
+
+    candidates = []
+    if appdata:
+        mq_root = os.path.join(appdata, "MetaQuotes", "Terminal")
+        candidates.extend(glob.glob(os.path.join(mq_root, "*", "logs", "*.log")))
+        candidates.extend(glob.glob(os.path.join(mq_root, "*", "MQL5", "Logs", "*.log")))
+        candidates.extend(glob.glob(os.path.join(mq_root, "*", "Tester", "logs", "*.log")))
+
+    # Excess legacy log backups beyond RotatingFileHandler backupCount=2
+    candidates.extend(glob.glob(os.path.join(base_dir, "trading_system.log.[3-9]*")))
+
+    tmp_dir = tempfile.gettempdir()
+    if tmp_dir and os.path.isdir(tmp_dir):
+        candidates.extend(glob.glob(os.path.join(tmp_dir, "*.log")))
+        candidates.extend(glob.glob(os.path.join(tmp_dir, "*.tmp")))
+
+    removed, freed_bytes = _prune_files_older_than(candidates, cutoff_ts)
+    try:
+        free_gb = shutil.disk_usage(base_dir).free / (1024 ** 3)
+        total_gb = shutil.disk_usage(base_dir).total / (1024 ** 3)
+        freed_mb = freed_bytes / (1024 ** 2)
+        if removed > 0:
+            logger.info(f"🧹 [VPS DISK CLEAN] Removed {removed} stale log/temp files ({freed_mb:.1f} MB freed) | Free Disk: {free_gb:.2f} GB / {total_gb:.2f} GB")
+        else:
+            logger.info(f"💾 [VPS DISK CHECK] Free Disk: {free_gb:.2f} GB / {total_gb:.2f} GB")
+        if free_gb < 1.5:
+            logger.warning(f"⚠️ [LOW VPS DISK SPACE] Only {free_gb:.2f} GB free on drive! Pagefile/_psycopg may fail below ~1.5 GB.")
+    except OSError:
+        pass
+
+
 # Setup Logging (Console + FileHandler)
 logger = logging.getLogger("SMC_Forex_Bot")
 logger.setLevel(logging.INFO)
@@ -64,9 +140,10 @@ if not logger.handlers:
     ch.setFormatter(formatter)
     logger.addHandler(ch)
     
-    # File Handler (trading_system.log)
+    # Rotating File Handler (trading_system.log capped at 10MB x 2 backups so VPS disk never fills)
     log_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_system.log")
-    fh = logging.FileHandler(log_file_path, encoding='utf-8')
+    _trim_oversized_log(log_file_path)
+    fh = RotatingFileHandler(log_file_path, maxBytes=10 * 1024 * 1024, backupCount=2, encoding='utf-8')
     fh.setLevel(logging.INFO)
     fh.setFormatter(formatter)
     logger.addHandler(fh)
@@ -2495,6 +2572,7 @@ def main():
     global SL_PIPS, TP_PIPS, REQUIRE_SMC_CONFLUENCE, AUTO_EXECUTE, RISK_LIMITS_ENABLED, Z_ENTRY_THRESHOLD, DEFAULT_LOTS, MAX_TRADES
     global KNIFE_PROTECTION_ENABLED, OBI_ENABLED, VOLATILITY_FILTER_ENABLED
 
+    cleanup_vps_disk_bloat(retention_days=2)
     load_config()
 
     # Only load sklearn/joblib ML model if USE_ML_FILTER is explicitly enabled (avoids ~300MB Windows pagefile bloat in SMC mode)
@@ -2597,6 +2675,8 @@ def main():
 
     win_rate_loop_counter = 0
     loop_log_counter = 0
+    gc_tick = 0
+    last_disk_clean_ts = time.monotonic()
     SMC_ZONES_CACHE = {}
     _USED_M5_SWEEP_KEYS = {}
     smc_counter_cache = {}
@@ -4015,6 +4095,13 @@ def main():
 
         except Exception as loop_err:
             logger.error(f"Error in main run loop: {loop_err}")
+        finally:
+            gc_tick += 1
+            if gc_tick % 30 == 0:
+                gc.collect()
+            if time.monotonic() - last_disk_clean_ts >= 21600:
+                last_disk_clean_ts = time.monotonic()
+                cleanup_vps_disk_bloat(retention_days=2)
 
         time.sleep(LOOP_INTERVAL)
 
