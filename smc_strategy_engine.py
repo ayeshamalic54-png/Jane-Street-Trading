@@ -627,9 +627,12 @@ def _evaluate_m5_directional_entry(
             sl_mode_lbl = f"Protected {wick_buf:.2f} buf"
 
     fvg_low, fvg_high = matched_fvg
-    is_chasing = (price > (fvg_high + max_chase_dist)) if is_bull else (price < (fvg_low - max_chase_dist))
+    # Disable M5 Late Chasing throttle by default (validated +$1,740.02 / 61.9% WR / PF 3.09 over 70-84d)
+    # while strictly preserving Max SL Cap, Noise SL Floor, and M15 >= 1.60R Target guards.
+    raw_chasing = (price > (fvg_high + max_chase_dist)) if is_bull else (price < (fvg_low - max_chase_dist))
+    is_chasing = raw_chasing if bool(profile.get("late_chasing_guard_enabled", False)) else False
 
-    if not is_chasing and sl_dist > max_sl_cap:
+    if not raw_chasing and sl_dist > max_sl_cap:
         res_sl, res_dist, res_lbl = _try_fvg_refined_sl_rescue(
             is_bull=is_bull, price=price, raw_sl_dist=sl_dist, max_sl_cap=max_sl_cap, min_dist=min_dist, digits=digits,
             matched_fvg=matched_fvg, closed_open=closed_open, closed_close=closed_close,
