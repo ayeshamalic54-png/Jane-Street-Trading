@@ -1318,7 +1318,10 @@ def cleanup_disabled_scanned_assets(crypto_on, metals_on, forex_on, indices_on, 
         scope_sql = " AND mt5_login = %s" if login_val > 0 else ""
         scope_arg = (login_val,) if login_val > 0 else ()
         if not crypto_on:
-            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%USDT%'" + scope_sql, scope_arg)
+            cur.execute(
+                "DELETE FROM scanned_assets WHERE symbol_pair LIKE '%%USDT%%'" + scope_sql if scope_arg else "DELETE FROM scanned_assets WHERE symbol_pair LIKE '%USDT%'",
+                scope_arg,
+            )
         if not metals_on:
             for s_a, s_b in CANDIDATE_PAIRS["metals"]:
                 cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
@@ -2985,7 +2988,7 @@ def main():
                     startup_mismatch = True
                 
                 cur_purge = conn.cursor()
-                cur_purge.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%XPTUSD%' OR symbol_pair LIKE '%XPDUSD%')", (current_login,))
+                cur_purge.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%XPTUSD%%' OR symbol_pair LIKE '%%XPDUSD%%')", (current_login,))
                 conn.commit()
                 cur_purge.close()
                 
@@ -3226,7 +3229,7 @@ def main():
                 try:
                     conn_sb = get_connection()
                     cur_sb = conn_sb.cursor()
-                    cur_sb.execute("UPDATE bot_state SET system_status = CASE WHEN auto_execute THEN 'RUNNING (Active)' ELSE 'RUNNING (Signals Only)' END, last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s AND system_status LIKE '%STOPPED%'", (current_login,))
+                    cur_sb.execute("UPDATE bot_state SET system_status = CASE WHEN auto_execute THEN 'RUNNING (Active)' ELSE 'RUNNING (Signals Only)' END, last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s AND system_status LIKE '%%STOPPED%%'", (current_login,))
                     conn_sb.commit()
                     cur_sb.close()
                     conn_sb.close()
