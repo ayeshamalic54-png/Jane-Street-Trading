@@ -26,9 +26,9 @@ export function Layout({ children }: LayoutProps) {
   const { selectedLogin, accounts, selectAccount } = useAccount();
 
   const quickAccounts = accounts.length > 0
-    ? accounts.filter((a) => Number(a.login) === 530316 || Number(a.login) === 649570 || a.is_bot_online)
+    ? accounts.filter((a) => [530316, 649570, 5055596269, 5059973150].includes(Number(a.login)) || a.is_bot_online)
     : [];
-  const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 2);
+  const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 4);
 
   const navItems = [
     { href: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -61,7 +61,8 @@ export function Layout({ children }: LayoutProps) {
           <div className="flex items-center gap-1 overflow-x-auto">
             {switcherAccounts.map((acc) => {
               const isSel = Number(acc.login) === Number(selectedLogin);
-              const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570;
+              const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
+              const isDemo = String(acc.account_type || "").toUpperCase() === "DEMO";
               return (
                 <button
                   key={acc.login}
@@ -77,6 +78,9 @@ export function Layout({ children }: LayoutProps) {
                 >
                   <span className={cn("h-1.5 w-1.5 rounded-full", acc.is_bot_online ? "bg-emerald-400" : "bg-zinc-600")} />
                   {acc.account_label || `#${acc.login}`}
+                  <span className={cn("text-[8px] px-1 rounded", isDemo ? "bg-blue-500/20 text-blue-300" : "bg-emerald-500/20 text-emerald-300")}>
+                    {isDemo ? "DEMO" : "REAL"}
+                  </span>
                 </button>
               );
             })}
@@ -161,7 +165,8 @@ export function Layout({ children }: LayoutProps) {
               {switcherAccounts.map((acc) => {
                 const isSel = Number(acc.login) === Number(selectedLogin);
                 const cap = Number(acc.capital_usd || 10000);
-                const isTitan = cap >= 20000 || Number(acc.login) === 649570;
+                const isTitan = cap >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
+                const isDemo = String(acc.account_type || "").toUpperCase() === "DEMO";
                 return (
                   <button
                     key={acc.login}
@@ -175,9 +180,14 @@ export function Layout({ children }: LayoutProps) {
                         : "bg-zinc-900/50 border-zinc-800/80 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
                     )}
                   >
-                    <div className="flex items-center justify-between text-[11px] font-bold">
+                    <div className="flex items-center justify-between text-[11px] font-bold gap-1">
                       <span className="truncate">{isTitan ? "💎" : "🔷"} {acc.account_label || `MT5 #${acc.login}`}</span>
-                      <span className={cn("h-2 w-2 rounded-full shrink-0", acc.is_bot_online ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" : "bg-zinc-600")} />
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className={cn("text-[8px] px-1 rounded", isDemo ? "bg-blue-500/20 text-blue-300" : "bg-emerald-500/20 text-emerald-300")}>
+                          {isDemo ? "DEMO" : "REAL"}
+                        </span>
+                        <span className={cn("h-2 w-2 rounded-full shrink-0", acc.is_bot_online ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" : "bg-zinc-600")} />
+                      </div>
                     </div>
                     <div className="flex items-center justify-between text-[10px] text-zinc-400 mt-0.5">
                       <span>#{acc.login}</span>

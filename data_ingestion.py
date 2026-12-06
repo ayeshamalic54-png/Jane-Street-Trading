@@ -27,10 +27,135 @@ def load_env():
                         os.environ[key] = val
 
 
+_REAL_MT5_INIT = getattr(mt5, "_orig_initialize", mt5.initialize)
+_PINNED_MT5_CFG = {
+    "path": None,
+    "login": None,
+    "password": None,
+    "server": None,
+}
+
+
+def _get_raw_mt5_initialize():
+    cur = mt5.initialize
+    if not hasattr(cur, "assert_called") and getattr(cur, "_is_pinned_wrapper", None) is True:
+        return getattr(mt5, "_orig_initialize", _REAL_MT5_INIT)
+    return cur
+
+
+def _install_mt5_initialize_pin():
+    """Ensures any bare mt5.initialize() call stays bound to this worker's pinned terminal."""
+    cur = mt5.initialize
+    if hasattr(cur, "assert_called") or getattr(cur, "_is_pinned_wrapper", None) is True:
+        return
+    mt5._orig_initialize = cur
+
+    def _pinned_mt5_initialize(*args, **kwargs):
+        orig_fn = getattr(mt5, "_orig_initialize", _REAL_MT5_INIT)
+        if not args and not kwargs and _PINNED_MT5_CFG.get("path"):
+            return ensure_mt5_connected()
+        return orig_fn(*args, **kwargs)
+
+    _pinned_mt5_initialize._is_pinned_wrapper = True
+    mt5.initialize = _pinned_mt5_initialize
+
+
+def ensure_mt5_connected():
+    """
+    Verifies the active MT5 IPC connection belongs to this worker's pinned terminal/login.
+    Safe against multi-terminal Windows IPC hijacking caused by bare mt5.initialize() calls.
+    """
+    pinned_path = _PINNED_MT5_CFG.get("path") or os.getenv("BOT_MT5_TERMINAL_PATH")
+    pinned_login_raw = _PINNED_MT5_CFG.get("login") or os.getenv("BOT_MT5_LOGIN")
+    pinned_login = None
+    if pinned_login_raw:
+        try:
+            pinned_login = int(pinned_login_raw)
+        except Exception:
+            pinned_login = None
+
+    try:
+        acc = mt5.account_info()
+    except Exception:
+        acc = None
+
+    if acc is not None:
+        if pinned_login is None or int(acc.login) == pinned_login:
+            return True
+        logger.warning(
+            f"⚠️ [MT5 IPC DRIFT] Connected to #{acc.login} instead of pinned #{pinned_login}. "
+            f"Resetting IPC to {pinned_path}..."
+        )
+        try:
+            mt5.shutdown()
+        except Exception:
+            pass
+
+    raw_init = _get_raw_mt5_initialize()
+    pinned_password = _PINNED_MT5_CFG.get("password") or os.getenv("BOT_MT5_PASSWORD")
+    pinned_server = _PINNED_MT5_CFG.get("server") or os.getenv("BOT_MT5_SERVER")
+
+    ok = False
+    try:
+        if pinned_path and pinned_login and pinned_password and pinned_server:
+            ok = bool(raw_init(
+                path=pinned_path,
+                login=pinned_login,
+                password=pinned_password,
+                server=pinned_server,
+                timeout=60000,
+            ))
+        elif pinned_path:
+            ok = bool(raw_init(path=pinned_path, timeout=60000))
+        else:
+            ok = bool(raw_init())
+    except Exception as e:
+        logger.error(f"ensure_mt5_connected() exception: {e}")
+        return False
+
+    if not ok:
+        return False
+
+    if pinned_login is not None:
+        try:
+            acc_after = mt5.account_info()
+            if acc_after is None or int(acc_after.login) != pinned_login:
+                actual_l = getattr(acc_after, "login", None)
+                logger.error(
+                    f"🛑 [TERMINAL ISOLATION BLOCK] Expected MT5 #{pinned_login} via {pinned_path}, "
+                    f"got #{actual_l}. Shutting down mismatched IPC handle."
+                )
+                try:
+                    mt5.shutdown()
+                except Exception:
+                    pass
+                return False
+        except Exception:
+            return False
+
+    return True
+
+
+def rebind_pinned_login(new_login, new_password=None, new_server=None, new_label=None):
+    """Updates pinned worker login cleanly when switching accounts within the same terminal."""
+    try:
+        login_int = int(new_login)
+    except Exception:
+        return
+    _PINNED_MT5_CFG["login"] = login_int
+    if new_password is not None:
+        _PINNED_MT5_CFG["password"] = str(new_password) if new_password else None
+    if new_server is not None:
+        _PINNED_MT5_CFG["server"] = str(new_server).strip() if new_server else None
+    os.environ["BOT_MT5_LOGIN"] = str(login_int)
+    if new_label:
+        os.environ["BOT_MT5_LABEL"] = str(new_label).strip()
+
+
 def initialize_mt5(login_override=None, password_override=None, server_override=None, terminal_path_override=None):
     """
     Initializes MetaTrader 5 terminal and connection for one specific worker login & terminal path.
-    Priority: explicit args -> BOT_MT5_* env vars -> DB mt5_accounts credentials -> .env MT5_* defaults.
+    Priority: explicit args -> BOT_MT5_* env vars -> DB mt5_accounts credentials -> matching .env MT5_* defaults.
     """
     load_env()
     default_terminal = r"C:\Program Files\MetaTrader 5\terminal64.exe"
@@ -46,8 +171,21 @@ def initialize_mt5(login_override=None, password_override=None, server_override=
         or os.getenv("BOT_MT5_LOGIN")
         or os.getenv("MT5_LOGIN")
     )
-    password = password_override or os.getenv("BOT_MT5_PASSWORD") or os.getenv("MT5_PASSWORD")
-    server = server_override or os.getenv("BOT_MT5_SERVER") or os.getenv("MT5_SERVER")
+    env_mt5_login = (os.getenv("MT5_LOGIN") or "").strip()
+    env_matches_target = (not login) or (env_mt5_login and str(login).strip() == env_mt5_login)
+
+    password = (
+        password_override
+        or os.getenv("BOT_MT5_PASSWORD")
+        or (os.getenv(f"MT5_PASSWORD_{login}") if login else None)
+        or (os.getenv("MT5_PASSWORD") if env_matches_target else None)
+    )
+    server = (
+        server_override
+        or os.getenv("BOT_MT5_SERVER")
+        or (os.getenv(f"MT5_SERVER_{login}") if login else None)
+        or (os.getenv("MT5_SERVER") if env_matches_target else None)
+    )
 
     # Fetch stored server / terminal_path / password from DB mt5_accounts when booting a secondary login worker
     if login:
@@ -82,20 +220,30 @@ def initialize_mt5(login_override=None, password_override=None, server_override=
         if os.path.exists(default_terminal) and not os.getenv("BOT_MT5_TERMINAL_PATH"):
             terminal_path = default_terminal
 
-    if login and password and server:
-        logger.info(f"Attempting programmatic login to Server: {server} Account: {login}...")
+    login_int = None
+    if login:
         try:
             login_int = int(login)
-            if not mt5.initialize(path=terminal_path, login=login_int, password=password, server=server, timeout=60000):
-                logger.error(f"MT5 initialization and login failed for {login}. Error code: {mt5.last_error()}")
-                sys.exit(1)
-            logger.info(f"Programmatic login successful for MT5 #{login_int}!")
         except ValueError:
             logger.error("MT5_LOGIN must be an integer account number.")
             sys.exit(1)
+
+    _PINNED_MT5_CFG["path"] = terminal_path
+    _PINNED_MT5_CFG["login"] = login_int
+    _PINNED_MT5_CFG["password"] = password
+    _PINNED_MT5_CFG["server"] = server
+    _install_mt5_initialize_pin()
+
+    raw_init = _get_raw_mt5_initialize()
+    if login_int and password and server:
+        logger.info(f"Attempting programmatic login to Server: {server} Account: {login_int}...")
+        if not raw_init(path=terminal_path, login=login_int, password=password, server=server, timeout=60000):
+            logger.error(f"MT5 initialization and login failed for {login_int}. Error code: {mt5.last_error()}")
+            sys.exit(1)
+        logger.info(f"Programmatic login successful for MT5 #{login_int}!")
     else:
         logger.info(f"Initializing MT5 using running terminal instance at {terminal_path}")
-        if not mt5.initialize(path=terminal_path, timeout=60000):
+        if not raw_init(path=terminal_path, timeout=60000):
             logger.error(f"MT5 initialization failed. Error code: {mt5.last_error()}")
             sys.exit(1)
 
@@ -104,18 +252,13 @@ def initialize_mt5(login_override=None, password_override=None, server_override=
         logger.error("Failed to retrieve account info. Ensure MT5 terminal is open and logged in.")
         sys.exit(1)
 
-    if login:
-        try:
-            expected_login = int(login)
-            if int(acc_info.login) != expected_login:
-                logger.error(
-                    f"❌ [TERMINAL ISOLATION MISMATCH] Worker requested MT5 #{expected_login}, "
-                    f"but terminal {terminal_path} is logged into #{acc_info.login}! "
-                    f"Use a separate portable MT5 folder (e.g. C:\\MT5_25K_Guardian\\terminal64.exe) for simultaneous dual accounts."
-                )
-                sys.exit(1)
-        except ValueError:
-            pass
+    if login_int is not None and int(acc_info.login) != login_int:
+        logger.error(
+            f"❌ [TERMINAL ISOLATION MISMATCH] Worker requested MT5 #{login_int}, "
+            f"but terminal {terminal_path} is logged into #{acc_info.login}! "
+            f"Use a separate portable MT5 folder (e.g. C:\\MT5_25K_Guardian\\terminal64.exe) for simultaneous dual accounts."
+        )
+        sys.exit(1)
 
     logger.info("Successfully connected to MetaTrader 5 Terminal!")
     logger.info(f"Login: {acc_info.login} | Server: {acc_info.server} | Balance: ${acc_info.balance:.2f} | Equity: ${acc_info.equity:.2f}")

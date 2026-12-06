@@ -617,13 +617,15 @@ export default function Dashboard() {
     }
   };
 
-  const handleSwitchAccount = async (targetLogin: number, accountName: string) => {
+  const handleSwitchAccount = async (targetLogin: number, accountName: string, switchTerminal = false) => {
     setIsSwitchingAccount(true);
     try {
-      await selectAccount(targetLogin, false);
+      await selectAccount(targetLogin, switchTerminal);
       toast({
-        title: `✅ Switched to ${accountName}`,
-        description: `Viewing isolated Dashboard, Trades, Signals & Controls for #${targetLogin}.`,
+        title: switchTerminal ? `🔄 MT5 Terminal Switched -> ${accountName}` : `✅ Switched View -> ${accountName}`,
+        description: switchTerminal
+          ? `Matching capital tier MT5 terminal queued to log into #${targetLogin} (other tier stays running).`
+          : `Viewing isolated Dashboard, Trades, Signals & Controls for #${targetLogin}. Both bots keep running.`,
       });
       setIsAccountModalOpen(false);
     } catch (e) {
@@ -970,7 +972,9 @@ export default function Dashboard() {
             ) : (
               safeAccountsList.map((acc: any) => {
                 const isThisActive = Number(acc.login) === Number(selectedLogin);
-                const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570;
+                const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
+                const acctLabel = acc.account_label || acc.account_name || `Account #${acc.login}`;
+                const canTerminalSwitch = !acc.is_bot_online && (Boolean(acc.has_password) || Number(acc.login) === 530316);
                 return (
                   <div
                     key={acc.login}
@@ -986,7 +990,7 @@ export default function Dashboard() {
                     <div className="flex flex-col min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-xs text-white truncate">
-                          {isTitan ? "💎" : "🔷"} {acc.account_label || acc.account_name || "MT5 Account"}
+                          {isTitan ? "💎" : "🔷"} {acctLabel}
                         </span>
                         <Badge
                           variant="outline"
@@ -1004,7 +1008,7 @@ export default function Dashboard() {
                         )}
                       </div>
                       <div className="text-[10px] text-zinc-400 font-mono mt-0.5">
-                        Login: <span className="text-zinc-200 font-bold">#{acc.login}</span> · {acc.server || "Server"}
+                        Login: <span className="text-zinc-200 font-bold">#{acc.login}</span> · {acc.server || "Server"} · ${Number(acc.capital_usd || 10000).toLocaleString("en-US", { maximumFractionDigits: 0 })}
                       </div>
                       {acc.equity > 0 && (
                         <div className="text-[10px] text-emerald-400 font-mono font-bold mt-0.5">
@@ -1013,20 +1017,37 @@ export default function Dashboard() {
                       )}
                     </div>
 
-                    <div>
+                    <div className="flex items-center gap-1.5 shrink-0">
                       {isThisActive ? (
                         <Badge className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 text-[10px] font-bold px-2 py-1">
-                          ACTIVE 🟢
+                          VIEWING 🟢
                         </Badge>
                       ) : (
                         <Button
                           size="sm"
                           variant="outline"
                           disabled={isSwitchingAccount || isReadOnly}
-                          onClick={() => handleSwitchAccount(Number(acc.login), acc.account_name || `Account #${acc.login}`)}
+                          onClick={() => handleSwitchAccount(Number(acc.login), acctLabel, false)}
                           className="h-7 text-[10px] font-bold font-mono px-2.5 bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200"
                         >
-                          Switch 🔄
+                          View 📊
+                        </Button>
+                      )}
+                      {canTerminalSwitch && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          title={`Switch ${isTitan ? "25K" : "10K"} MT5 terminal login to #${acc.login}`}
+                          disabled={isSwitchingAccount || isReadOnly}
+                          onClick={() => handleSwitchAccount(Number(acc.login), acctLabel, true)}
+                          className={cn(
+                            "h-7 text-[10px] font-bold font-mono px-2",
+                            acc.account_type === "DEMO"
+                              ? "bg-blue-950/40 hover:bg-blue-900/50 border-blue-500/40 text-blue-300"
+                              : "bg-amber-950/40 hover:bg-amber-900/50 border-amber-500/40 text-amber-300"
+                          )}
+                        >
+                          MT5 🔄
                         </Button>
                       )}
                     </div>

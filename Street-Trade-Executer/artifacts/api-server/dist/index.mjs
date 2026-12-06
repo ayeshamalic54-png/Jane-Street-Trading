@@ -45664,8 +45664,8 @@ async function resolveScopedBotState(requestedLogin) {
     }
     const accRows = await db.select().from(mt5AccountsTable).where(eq(mt5AccountsTable.login, requestedLogin)).limit(1);
     if (accRows[0]) {
-      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? (requestedLogin === 649570 ? 25e3 : 1e4));
-      const lbl = accRows[0].accountLabel || (requestedLogin === 649570 ? "BG-25K TITAN" : requestedLogin === 530316 ? "BG-10K CORE" : `MT5 #${requestedLogin}`);
+      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? ([649570, 5059973150].includes(requestedLogin) ? 25e3 : 1e4));
+      const lbl = accRows[0].accountLabel || (requestedLogin === 649570 ? "BG-25K TITAN" : requestedLogin === 5059973150 ? "DEMO-25K TITAN" : requestedLogin === 530316 ? "BG-10K CORE" : requestedLogin === 5055596269 ? "DEMO-10K CORE" : `MT5 #${requestedLogin}`);
       await db.execute(sql`
         INSERT INTO bot_state (
           mt5_login, account_label, active_pair, system_status,
@@ -45710,9 +45710,9 @@ async function getAccountBrandingMeta(effectiveLogin, botState) {
     balance: mt5AccountsTable.balance
   }).from(mt5AccountsTable).where(eq(mt5AccountsTable.login, effectiveLogin)).limit(1) : [];
   const acc = accRows[0];
-  const label = acc?.accountLabel || botState?.accountLabel || (effectiveLogin === 649570 ? "BG-25K TITAN" : effectiveLogin === 530316 ? "BG-10K CORE" : acc?.accountName || `MT5 #${effectiveLogin}`);
+  const label = acc?.accountLabel || botState?.accountLabel || (effectiveLogin === 649570 ? "BG-25K TITAN" : effectiveLogin === 5059973150 ? "DEMO-25K TITAN" : effectiveLogin === 530316 ? "BG-10K CORE" : effectiveLogin === 5055596269 ? "DEMO-10K CORE" : acc?.accountName || `MT5 #${effectiveLogin}`);
   const capitalUsd = Number(
-    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? (effectiveLogin === 649570 ? 25e3 : 1e4)
+    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? ([649570, 5059973150].includes(effectiveLogin) ? 25e3 : 1e4)
   ) || 1e4;
   const scale = Number((capitalUsd / 1e4).toFixed(4));
   return {
@@ -45739,6 +45739,7 @@ async function listManagedAccountsSummary() {
            ma.company,
            COALESCE(bs.account_label, ma.account_label, ma.account_name) AS account_label,
            COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) AS capital_usd,
+           (NULLIF(ma.password, '') IS NOT NULL) AS has_password,
            bs.auto_execute,
            bs.system_status,
            bs.last_heartbeat,
@@ -45746,7 +45747,14 @@ async function listManagedAccountsSummary() {
     FROM mt5_accounts ma
     LEFT JOIN bot_state bs ON bs.mt5_login = ma.login
     ORDER BY
-      CASE WHEN ma.login = 530316 THEN 0 WHEN ma.login = 649570 THEN 1 ELSE 2 END,
+      CASE
+        WHEN ma.login = 530316 THEN 0
+        WHEN ma.login = 649570 THEN 1
+        WHEN ma.login = 5055596269 THEN 2
+        WHEN ma.login = 5059973150 THEN 3
+        WHEN ma.login = 5056986261 THEN 4
+        ELSE 5
+      END,
       ma.is_active DESC,
       ma.updated_at DESC
   `);
@@ -45758,6 +45766,7 @@ async function listManagedAccountsSummary() {
     equity: Number(r.equity ?? 0),
     balance: Number(r.balance ?? 0),
     capital_usd: Number(r.capital_usd ?? 1e4),
+    has_password: Boolean(r.has_password),
     is_bot_online: r.last_heartbeat != null && Date.now() - new Date(r.last_heartbeat).getTime() < 6e4
   }));
 }
@@ -50674,7 +50683,7 @@ router2.post("/mt5/accounts", async (req, res) => {
     }
     const loginNum = Number(login);
     const labelStr = String(accountLabel || accountName || `MT5 #${loginNum}`);
-    const capNum = Number(capitalUsd || (loginNum === 649570 ? 25e3 : 1e4));
+    const capNum = Number(capitalUsd || ([649570, 5059973150].includes(loginNum) ? 25e3 : 1e4));
     await db.execute(sql`
       INSERT INTO mt5_accounts (login, server, password, account_name, account_type, account_label, capital_usd, is_active, updated_at)
       VALUES (${loginNum}, ${String(server)}, ${String(password || "")}, ${String(accountName || labelStr)}, ${String(accountType || "REAL")}, ${labelStr}, ${capNum}, TRUE, NOW())
@@ -50704,9 +50713,28 @@ router2.post("/mt5/switch", async (req, res) => {
     const { botState, effectiveLogin } = await resolveScopedBotState(targetLogin);
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
     if (switchTerminal) {
+      const is25kTier = brandMeta.capitalUsd >= 2e4 || targetLogin === 649570 || targetLogin === 5059973150;
+      const tierRows = is25kTier ? await db.execute(sql`
+            SELECT bs.mt5_login
+            FROM bot_state bs
+            LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
+            WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) >= 20000
+               OR bs.mt5_login IN (649570, 5059973150)
+            ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
+            LIMIT 1
+          `) : await db.execute(sql`
+            SELECT bs.mt5_login
+            FROM bot_state bs
+            LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
+            WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) < 20000
+              AND bs.mt5_login NOT IN (649570, 5059973150)
+            ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
+            LIMIT 1
+          `);
+      const ownerLogin = Number(tierRows.rows?.[0]?.mt5_login ?? effectiveLogin);
       await db.execute(sql`
         UPDATE bot_state SET target_login = ${targetLogin}, updated_at = NOW()
-        WHERE id = (SELECT MIN(id) FROM bot_state)
+        WHERE mt5_login = ${ownerLogin}
       `);
     }
     void broadcastDashboardNow(effectiveLogin);
@@ -50716,7 +50744,7 @@ router2.post("/mt5/switch", async (req, res) => {
       targetLogin: effectiveLogin,
       accountLabel: brandMeta.accountLabel,
       capitalUsd: brandMeta.capitalUsd,
-      message: switchTerminal ? `Terminal switch queued for #${effectiveLogin}` : `Dashboard & controls switched cleanly to ${brandMeta.accountLabel} (#${effectiveLogin})`
+      message: switchTerminal ? `MT5 Terminal switch queued cleanly on ${brandMeta.capitalUsd >= 2e4 ? "25K" : "10K"} slot -> #${effectiveLogin}` : `Dashboard & controls switched cleanly to ${brandMeta.accountLabel} (#${effectiveLogin})`
     });
   } catch (err) {
     console.error("Failed to switch account view:", err);

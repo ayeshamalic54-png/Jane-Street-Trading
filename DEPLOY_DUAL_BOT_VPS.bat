@@ -28,8 +28,8 @@ if %errorlevel%==0 (
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*index.mjs*' } | Select-Object ProcessId"
 )
 
-echo [4/4] Setting up 2nd MT5 terminal (if needed) and starting BOTH bots...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1"
+echo [4/4] Setting up 2nd MT5 terminal (if needed) and starting BOTH LIVE REAL bots...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1" -Mode Real
 
 echo.
 echo ========================================================

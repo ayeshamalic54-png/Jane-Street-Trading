@@ -16,6 +16,7 @@ export interface ManagedAccount {
   balance?: number;
   equity?: number;
   capital_usd?: number;
+  has_password?: boolean;
   currency?: string;
   company?: string;
   updated_at?: string;

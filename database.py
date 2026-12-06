@@ -16,6 +16,20 @@ _ACCOUNT_BRAND_CACHE = {}
 def set_active_bot_context(login_id, label=None):
     """Binds current worker process strictly to one MT5 login so all DB operations isolate cleanly."""
     global _ACTIVE_BOT_LOGIN, _ACTIVE_ACCOUNT_LABEL
+    pinned_env = os.getenv("BOT_MT5_LOGIN", "").strip()
+    if pinned_env:
+        try:
+            pinned_int = int(pinned_env)
+            req_int = int(login_id) if login_id else None
+            if req_int is not None and req_int != pinned_int:
+                logger.error(
+                    f"🛑 [WORKER CONTEXT DRIFT BLOCKED] Pinned worker #{pinned_int} "
+                    f"refused context switch to #{req_int}!"
+                )
+                _ACTIVE_BOT_LOGIN = pinned_int
+                return
+        except Exception:
+            pass
     try:
         _ACTIVE_BOT_LOGIN = int(login_id) if login_id else None
     except Exception:
@@ -96,13 +110,19 @@ def get_account_branding(login_id=None):
             label = "BG-10K CORE"
         elif login_val == 649570:
             label = "BG-25K TITAN"
+        elif login_val == 5059973150:
+            label = "DEMO-25K TITAN"
+        elif login_val == 5055596269:
+            label = "DEMO-10K CORE"
+        elif login_val == 5056986261:
+            label = "DEMO-10K ALT"
         elif login_val > 0:
             label = f"MT5 #{login_val}"
         else:
             label = "SMC QUANT"
 
     if capital <= 0:
-        capital = 25000.0 if ("25K" in label.upper() or login_val == 649570) else 10000.0
+        capital = 25000.0 if ("25K" in label.upper() or login_val in (649570, 5059973150)) else 10000.0
 
     cap_k = f"${capital/1000.0:.0f}K" if capital >= 1000 and abs(capital % 1000) < 1 else f"${capital:,.0f}"
     icon = "💎" if capital >= 20000 else "🔷"
@@ -603,8 +623,23 @@ def ensure_bot_state_for_login(login_id, account_label=None, initial_balance=Non
             LIMIT 1
         """)
         tmpl = cur.fetchone()
-        init_bal = float(initial_balance or (25000.0 if login_val == 649570 else 10000.0))
-        lbl = str(account_label or ("BG-25K TITAN" if login_val == 649570 else ("BG-10K CORE" if login_val == 530316 else f"MT5 #{login_val}")))
+        init_bal = float(initial_balance or (25000.0 if login_val in (649570, 5059973150) else 10000.0))
+        lbl = str(
+            account_label
+            or (
+                "BG-25K TITAN"
+                if login_val == 649570
+                else (
+                    "DEMO-25K TITAN"
+                    if login_val == 5059973150
+                    else (
+                        "BG-10K CORE"
+                        if login_val == 530316
+                        else ("DEMO-10K CORE" if login_val == 5055596269 else f"MT5 #{login_val}")
+                    )
+                )
+            )
+        )
         if tmpl:
             cur.execute("""
                 INSERT INTO bot_state (
@@ -1028,9 +1063,10 @@ def purge_symbol_telemetry(symbol: str, symbol_pair: str = None, login_id=None):
         if conn:
             conn.close()
 
-def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price=None, sl=None, tp=None, signal_lots=None, execution_mode=None, signal_status=None, mt5_login=None, account_label=None):
+def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price=None, sl=None, tp=None, signal_lots=None, execution_mode=None, signal_status=None, mt5_login=None, account_label=None, login_id=None):
     """Logs a generated signal tagged with its owning mt5_login and account_label. Returns signal ID."""
-    login_val, resolved_lbl, _, _ = get_account_branding(mt5_login)
+    target_login = mt5_login if mt5_login is not None else login_id
+    login_val, resolved_lbl, _, _ = get_account_branding(target_login)
     eff_login = login_val if login_val > 0 else None
     eff_lbl = account_label or (resolved_lbl if eff_login else None)
     query = """
@@ -1154,9 +1190,9 @@ def send_discord_message(content, login_id=None):
         print(f"Error sending general Discord notification: {e}")
         return False
 
-def log_trade_entry(ticket, symbol, order_type, lots, entry_price, entry_time, comment="", signal_id=None, sl=0.0, tp=0.0, mt5_login=None, suppress_discord=False):
+def log_trade_entry(ticket, symbol, order_type, lots, entry_price, entry_time, comment="", signal_id=None, sl=0.0, tp=0.0, mt5_login=None, suppress_discord=False, login_id=None):
     """Logs the entry of a trade isolated to its mt5_login."""
-    login_val = resolve_active_login(mt5_login)
+    login_val = resolve_active_login(mt5_login if mt5_login is not None else login_id)
     eff_login = login_val if login_val > 0 else None
 
     query = """
@@ -1234,8 +1270,10 @@ def get_open_trades_count(symbol=None, login_id=None):
             conn.close()
     return count
 
-def log_trade_exit(ticket, close_price, profit, close_time, suppress_discord=False):
+def log_trade_exit(ticket, close_price, profit, close_time, suppress_discord=False, login_id=None, mt5_login=None):
     """Updates a trade when it is closed and sends a Discord exit notification with account badge."""
+    req_login = mt5_login if mt5_login is not None else login_id
+    fallback_login = resolve_active_login(req_login)
     query = """
         UPDATE trades
         SET close_price = %s, profit = %s, close_time = %s, status = 'CLOSED'
@@ -1257,7 +1295,7 @@ def log_trade_exit(ticket, close_price, profit, close_time, suppress_discord=Fal
         symbol_str = row[0] if row else "N/A"
         dir_str = row[1] if row else "TRADE"
         lots_val = float(row[2]) if row else 0.0
-        trade_login = int(row[4]) if (row and len(row) > 4 and row[4] is not None) else resolve_active_login()
+        trade_login = int(row[4]) if (row and len(row) > 4 and row[4] is not None) else fallback_login
         _, _, _, acct_banner = get_account_branding(trade_login)
         
         pnl_val = float(profit)
@@ -1386,7 +1424,8 @@ def reset_database_metrics_for_new_account(login_id, equity):
         mt5_initial_deposit = None
         try:
             import MetaTrader5 as mt5
-            if mt5.initialize():
+            acc_chk = mt5.account_info()
+            if acc_chk is not None and int(acc_chk.login) == int(login_val):
                 from_date = datetime.datetime(2020, 1, 1)
                 to_date = datetime.datetime.now()
                 deals = mt5.history_deals_get(from_date, to_date)

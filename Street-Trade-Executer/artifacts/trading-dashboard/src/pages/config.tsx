@@ -692,8 +692,9 @@ export default function Config() {
                         control={form.control}
                         name="haltDrawdownLimit"
                         render={({ field }) => {
+                          const acctEquityBase = Number((config as any)?.initialBalance ?? activeAccount?.capital_usd ?? activeAccount?.equity ?? 10000);
                           const haltVal = Number(field.value || 0.78);
-                          const haltUsd = (9795.54 * (haltVal / 100.0)).toFixed(2);
+                          const haltUsd = (acctEquityBase * (haltVal / 100.0)).toFixed(2);
                           return (
                             <FormItem className="min-w-0">
                               <FormLabel className="text-xs uppercase tracking-wider text-amber-500 font-bold">⚠️ Halt Drawdown Limit (%)</FormLabel>
@@ -704,7 +705,7 @@ export default function Config() {
                                 <span className="text-sm font-bold text-amber-500 shrink-0">%</span>
                               </div>
                               <FormDescription className="text-xs text-emerald-400 font-semibold mt-1 leading-relaxed">
-                                💰 Equivalent Loss: <strong>${haltUsd} USD</strong> (based on $9,795.54 Equity)
+                                💰 Equivalent Loss: <strong>${haltUsd} USD</strong> (based on ${acctEquityBase.toLocaleString("en-US", { minimumFractionDigits: 2 })} Capital)
                               </FormDescription>
                               <FormMessage />
                             </FormItem>
@@ -716,8 +717,9 @@ export default function Config() {
                         control={form.control}
                         name="maxDrawdownLimit"
                         render={({ field }) => {
+                          const acctEquityBase = Number((config as any)?.initialBalance ?? activeAccount?.capital_usd ?? activeAccount?.equity ?? 10000);
                           const maxVal = Number(field.value || 3.30);
-                          const maxUsd = (9795.54 * (maxVal / 100.0)).toFixed(2);
+                          const maxUsd = (acctEquityBase * (maxVal / 100.0)).toFixed(2);
                           return (
                             <FormItem className="min-w-0">
                               <FormLabel className="text-xs uppercase tracking-wider text-red-500 font-bold">🚨 Max Drawdown Limit (%)</FormLabel>
@@ -728,7 +730,7 @@ export default function Config() {
                                 <span className="text-sm font-bold text-red-500 shrink-0">%</span>
                               </div>
                               <FormDescription className="text-xs text-red-400 font-semibold mt-1 leading-relaxed">
-                                💰 Equivalent Loss Cap: <strong>${maxUsd} USD</strong> (based on $9,795.54 Equity)
+                                💰 Equivalent Loss Cap: <strong>${maxUsd} USD</strong> (based on ${acctEquityBase.toLocaleString("en-US", { minimumFractionDigits: 2 })} Capital)
                               </FormDescription>
                               <FormMessage />
                             </FormItem>

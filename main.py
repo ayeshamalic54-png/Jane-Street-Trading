@@ -37,7 +37,7 @@ import tempfile
 import requests
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
-from data_ingestion import initialize_mt5, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
+from data_ingestion import initialize_mt5, ensure_mt5_connected, rebind_pinned_login, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
 from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES, get_account_risk_profile
 from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strategy_signal
 from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
@@ -732,7 +732,7 @@ def is_market_open(symbol: str) -> bool:
         if cat == "crypto":
             return True
             
-        if not mt5.initialize():
+        if not ensure_mt5_connected():
             return True
             
         info = mt5.symbol_info(symbol)
@@ -844,7 +844,7 @@ def get_blue_guardian_lots(
             safe_lot = max_lot
 
         try:
-            if mt5.initialize():
+            if ensure_mt5_connected():
                 resolved_sym = resolve_broker_symbol(symbol)
                 acc = mt5.account_info()
                 tick_now = mt5.symbol_info_tick(resolved_sym)
@@ -876,7 +876,7 @@ def get_blue_guardian_lots(
 
     info = None
     try:
-        if mt5.initialize():
+        if ensure_mt5_connected():
             info = mt5.symbol_info(symbol)
             if info is None:
                 resolved_sym = resolve_broker_symbol(symbol)
@@ -1206,6 +1206,7 @@ def execute_mt5_smc_order(
                 lots_b=0.0,
                 side_b="NONE",
                 execution_mode=best_sig.get("execution_mode"),
+                login_id=login_val,
             )
         except Exception as ex_open_notify:
             logger.error(f"Error sending Discord OPEN notification: {ex_open_notify}")
@@ -1233,7 +1234,7 @@ def simulate_win_rate_for_pair(symbol_a: str, symbol_b: str, z_entry=2.0, z_exit
         if cat_a == "crypto":
             df_a = get_binance_rates_df(symbol_a, timeframe_minutes=5, count=150)
         else:
-            if not mt5.initialize():
+            if not ensure_mt5_connected():
                 return 50.0
             res_a = resolve_broker_symbol(symbol_a)
             check_and_subscribe_symbol(res_a)
@@ -1242,7 +1243,7 @@ def simulate_win_rate_for_pair(symbol_a: str, symbol_b: str, z_entry=2.0, z_exit
         if cat_b == "crypto":
             df_b = get_binance_rates_df(symbol_b, timeframe_minutes=5, count=150)
         else:
-            if not mt5.initialize():
+            if not ensure_mt5_connected():
                 return 50.0
             res_b = resolve_broker_symbol(symbol_b)
             check_and_subscribe_symbol(res_b)
@@ -1488,7 +1489,7 @@ def sync_mt5_open_positions_with_db():
     whether any active position exists for the symbol base name.
     """
     try:
-        if not mt5.initialize():
+        if not ensure_mt5_connected():
             return
 
         positions = mt5.positions_get()
@@ -1650,7 +1651,7 @@ def monitor_open_signal_only_trades():
     so when TP or SL hits, the Signals Page updates (HIT/SL + simulated PnL) and Discord receives a Close Signal notification.
     """
     try:
-        if not mt5.initialize():
+        if not ensure_mt5_connected():
             return
         login_val = resolve_active_login()
         risk_prof = get_account_risk_profile(login_val)
@@ -1795,7 +1796,7 @@ def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_
         now_str = format_pkt_time()
         act_str = "MARKET BUY 🟢" if "BUY" in str(action).upper() else "MARKET SELL 🔴"
         
-        info_a = mt5.symbol_info(symbol_a) if mt5.initialize() else None
+        info_a = mt5.symbol_info(symbol_a) if ensure_mt5_connected() else None
         prof_a = get_smc_asset_profile(symbol=symbol_a, category=get_symbol_category(symbol_a), ref_price=entry_a)
         digits_a = info_a.digits if info_a else prof_a["digits"]
         
@@ -1868,7 +1869,7 @@ def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price
         pnl_icon = "🟢 PROFIT" if profit >= 0 else "🔴 LOSS"
         pnl_sign = "+" if profit >= 0 else ""
         
-        info = mt5.symbol_info(symbol) if mt5.initialize() else None
+        info = mt5.symbol_info(symbol) if ensure_mt5_connected() else None
         prof = get_smc_asset_profile(symbol=symbol, category=get_symbol_category(symbol), ref_price=entry_price)
         digits = info.digits if info else prof["digits"]
         if execution_mode is None and prof["category"] == "indices" and M1_LTF_ENABLED:
@@ -1929,7 +1930,7 @@ def send_discord_discard_notification(action, symbol_a, symbol_b, reason, sl_pri
         now_str = format_pkt_time()
         act_str = "BUY 🟢" if "BUY" in str(action).upper() else "SELL 🔴"
         
-        info_a = mt5.symbol_info(symbol_a) if mt5.initialize() else None
+        info_a = mt5.symbol_info(symbol_a) if ensure_mt5_connected() else None
         digits_a = info_a.digits if info_a else 5
         
         sl_str = f"`{sl_price:.{digits_a}f}`" if sl_price > 0 else "`N/A`"
@@ -2913,7 +2914,7 @@ def main():
     peak_floating_profit = 0.0
     while True:
         try:
-            if not mt5.initialize():
+            if not ensure_mt5_connected():
                 time.sleep(5)
                 continue
 
@@ -2923,6 +2924,21 @@ def main():
                 continue
 
             current_login = int(acc_info.login)
+            pinned_login_env = os.getenv("BOT_MT5_LOGIN", "").strip()
+            if pinned_login_env:
+                try:
+                    pinned_login_int = int(pinned_login_env)
+                    if current_login != pinned_login_int:
+                        logger.error(
+                            f"🛑 [TERMINAL IPC DRIFT BLOCKED] Worker pinned to #{pinned_login_int} "
+                            f"received MT5 #{current_login}! Rebinding to {os.getenv('BOT_MT5_TERMINAL_PATH')}..."
+                        )
+                        shutdown_mt5()
+                        ensure_mt5_connected()
+                        time.sleep(2)
+                        continue
+                except ValueError:
+                    pass
             set_active_bot_context(current_login)
             
             # Auto-sync this running MT5 account to mt5_accounts WITHOUT deactivating other concurrent workers!
@@ -2943,36 +2959,69 @@ def main():
             except Exception:
                 pass
 
-            # Only allow legacy in-place terminal switch when NOT pinned by --login worker mode
-            if not os.getenv("BOT_MT5_LOGIN"):
-                try:
-                    target_login_req = get_target_mt5_login(current_login)
-                    if target_login_req and target_login_req != current_login:
-                        logger.info(f"🔄 [ACCOUNT SWITCH REQUESTED] Switching from #{current_login} to Target Login #{target_login_req}...")
+            # Safe Same-Tier Demo<->Real Terminal Switch (strictly scoped to current_login's own bot_state row & capital tier)
+            try:
+                target_login_req = get_target_mt5_login(current_login)
+                if target_login_req and int(target_login_req) != current_login:
+                    target_login_int = int(target_login_req)
+                    _, cur_lbl, cur_cap, _ = get_account_branding(current_login)
+                    _, tgt_lbl, tgt_cap, _ = get_account_branding(target_login_int)
+                    is_25k_cur = (float(cur_cap or 10000.0) >= 20000.0) or (current_login in (649570, 5059973150))
+                    is_25k_tgt = (float(tgt_cap or 10000.0) >= 20000.0) or (target_login_int in (649570, 5059973150))
+
+                    if is_25k_cur != is_25k_tgt:
+                        logger.warning(
+                            f"🛑 [TIER ISOLATION BLOCKED] Worker #{current_login} ({cur_lbl}) refused cross-tier switch to #{target_login_int} ({tgt_lbl})."
+                        )
+                        clear_target_mt5_login(current_login)
+                    else:
+                        logger.info(f"🔄 [ACCOUNT SWITCH REQUESTED] Switching terminal from #{current_login} ({cur_lbl}) -> #{target_login_int} ({tgt_lbl})...")
                         conn_acc = get_connection()
                         cur_acc = conn_acc.cursor()
-                        cur_acc.execute("SELECT server, password FROM mt5_accounts WHERE login = %s", (target_login_req,))
+                        cur_acc.execute("SELECT server, password, account_label, capital_usd FROM mt5_accounts WHERE login = %s", (target_login_int,))
                         acc_cred = cur_acc.fetchone()
                         cur_acc.close()
                         conn_acc.close()
 
                         if acc_cred:
-                            t_server, t_pwd = acc_cred[0], acc_cred[1]
-                            login_ok = mt5.login(login=int(target_login_req), password=str(t_pwd), server=str(t_server)) if (t_pwd and len(str(t_pwd).strip()) > 0) else mt5.login(login=int(target_login_req), server=str(t_server))
-                            if login_ok:
-                                logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched to MT5 #{target_login_req} ({t_server})!")
+                            t_server = str(acc_cred[0] or "").strip()
+                            t_pwd = str(acc_cred[1] or "")
+                            if not t_pwd:
+                                env_l = (os.getenv("MT5_LOGIN") or "").strip()
+                                t_pwd = (
+                                    os.getenv(f"MT5_PASSWORD_{target_login_int}")
+                                    or (os.getenv("MT5_PASSWORD") if env_l == str(target_login_int) else "")
+                                    or ""
+                                )
+                            t_label = str(acc_cred[2] or tgt_lbl or f"MT5 #{target_login_int}").strip()
+                            t_cap = float(acc_cred[3] or tgt_cap or (25000.0 if is_25k_tgt else 10000.0))
+
+                            if not t_pwd:
+                                logger.warning(
+                                    f"⚠️ [SWITCH SKIPPED] Target #{target_login_int} has no saved password in mt5_accounts; staying on #{current_login}."
+                                )
                                 clear_target_mt5_login(current_login)
-                                time.sleep(2)
-                                continue
                             else:
-                                err_c = mt5.last_error()
-                                logger.error(f"❌ [ACCOUNT SWITCH FAILED] MT5 login error: {err_c}")
-                                clear_target_mt5_login(current_login)
+                                login_ok = mt5.login(login=target_login_int, password=t_pwd, server=t_server)
+                                acc_chk = mt5.account_info() if login_ok else None
+                                if login_ok and acc_chk and int(acc_chk.login) == target_login_int:
+                                    rebind_pinned_login(target_login_int, new_password=t_pwd, new_server=t_server, new_label=t_label)
+                                    set_active_bot_context(target_login_int, t_label)
+                                    ensure_bot_state_for_login(target_login_int, account_label=t_label, initial_balance=t_cap)
+                                    clear_target_mt5_login(current_login)
+                                    clear_target_mt5_login(target_login_int)
+                                    logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched this terminal cleanly to MT5 #{target_login_int} ({t_server})!")
+                                    time.sleep(2)
+                                    continue
+                                else:
+                                    err_c = mt5.last_error()
+                                    logger.error(f"❌ [ACCOUNT SWITCH FAILED] MT5 login error for #{target_login_int}: {err_c}")
+                                    clear_target_mt5_login(current_login)
                         else:
-                            logger.error(f"❌ Target login #{target_login_req} not found in mt5_accounts registry.")
+                            logger.error(f"❌ Target login #{target_login_int} not found in mt5_accounts registry.")
                             clear_target_mt5_login(current_login)
-                except Exception as ex_sw:
-                    logger.error(f"Error checking target account switch: {ex_sw}")
+            except Exception as ex_sw:
+                logger.error(f"Error checking target account switch: {ex_sw}")
 
             # Check startup sync scoped strictly to current_login
             startup_mismatch = False
@@ -3526,7 +3575,7 @@ def main():
                             r_df.attrs["symbol"] = s_a_resolved
                             r_df.attrs["category"] = cat_a
                             SMC_ZONES_CACHE[s_a_resolved] = detect_smc_zones(r_df, symbol=s_a_resolved, category=cat_a)
-                            log_fvg_zones(s_a_resolved, SMC_ZONES_CACHE[s_a_resolved])
+                            log_fvg_zones(s_a_resolved, SMC_ZONES_CACHE[s_a_resolved], login_id=current_login)
                         smc_counter_cache[s_a_resolved] = 0
                     except Exception as e:
                         logger.error(f"SMC scan error for {s_a_resolved}: {e}")
@@ -3766,7 +3815,7 @@ def main():
                     logger.error(f"Error updating smc telemetry: {ex_tel}")
                 win_rate = WIN_RATE_CACHE.get(pk, 50.0)
                 try:
-                    update_scanned_asset(pk, p_a, p_b, win_rate, z, action)
+                    update_scanned_asset(pk, p_a, p_b, win_rate, z, action, login_id=current_login)
                 except Exception:
                     pass
 
@@ -4088,7 +4137,7 @@ def main():
                                 signal_lots=actual_lots_a,
                                 execution_mode=sig_exec_mode,
                                 signal_status=("OPEN" if not AUTO_EXECUTE else "EXECUTED"),
-                                login_id=current_login,
+                                mt5_login=current_login,
                                 account_label=acct_exec_prof["label"],
                             )
                             logger.info(f"✅ [SIGNAL RECORDED #{signal_id}] {acct_exec_prof['banner']} {S_A} ({best_action}) | Mode: {sig_exec_mode} | Lots: {actual_lots_a:.2f} | Entry: {entry_a:.5f} | SL: {sl_a:.5f} | TP: {tp2_val:.5f} | Bar: {sig_bar_time}")
@@ -4113,6 +4162,7 @@ def main():
                                         side_b=side_b,
                                         is_signal_only=True,
                                         execution_mode=sig_exec_mode,
+                                        login_id=current_login,
                                     )
                                 except Exception as e_notify:
                                     logger.error(f"Error preparing Discord notification: {e_notify}")

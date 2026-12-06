@@ -36,10 +36,18 @@ export async function resolveScopedBotState(requestedLogin?: number | null) {
       .where(eq(mt5AccountsTable.login, requestedLogin))
       .limit(1);
     if (accRows[0]) {
-      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? (requestedLogin === 649570 ? 25000 : 10000));
+      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? ([649570, 5059973150].includes(requestedLogin) ? 25000 : 10000));
       const lbl =
         accRows[0].accountLabel ||
-        (requestedLogin === 649570 ? "BG-25K TITAN" : requestedLogin === 530316 ? "BG-10K CORE" : `MT5 #${requestedLogin}`);
+        (requestedLogin === 649570
+          ? "BG-25K TITAN"
+          : requestedLogin === 5059973150
+          ? "DEMO-25K TITAN"
+          : requestedLogin === 530316
+          ? "BG-10K CORE"
+          : requestedLogin === 5055596269
+          ? "DEMO-10K CORE"
+          : `MT5 #${requestedLogin}`);
       await db.execute(sql`
         INSERT INTO bot_state (
           mt5_login, account_label, active_pair, system_status,
@@ -102,9 +110,17 @@ export async function getAccountBrandingMeta(effectiveLogin: number, botState?: 
   const label =
     acc?.accountLabel ||
     botState?.accountLabel ||
-    (effectiveLogin === 649570 ? "BG-25K TITAN" : effectiveLogin === 530316 ? "BG-10K CORE" : acc?.accountName || `MT5 #${effectiveLogin}`);
+    (effectiveLogin === 649570
+      ? "BG-25K TITAN"
+      : effectiveLogin === 5059973150
+      ? "DEMO-25K TITAN"
+      : effectiveLogin === 530316
+      ? "BG-10K CORE"
+      : effectiveLogin === 5055596269
+      ? "DEMO-10K CORE"
+      : acc?.accountName || `MT5 #${effectiveLogin}`);
   const capitalUsd = Number(
-    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? (effectiveLogin === 649570 ? 25000 : 10000)
+    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? ([649570, 5059973150].includes(effectiveLogin) ? 25000 : 10000)
   ) || 10000;
   const scale = Number((capitalUsd / 10000).toFixed(4));
   return {
@@ -132,6 +148,7 @@ export async function listManagedAccountsSummary() {
            ma.company,
            COALESCE(bs.account_label, ma.account_label, ma.account_name) AS account_label,
            COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) AS capital_usd,
+           (NULLIF(ma.password, '') IS NOT NULL) AS has_password,
            bs.auto_execute,
            bs.system_status,
            bs.last_heartbeat,
@@ -139,7 +156,14 @@ export async function listManagedAccountsSummary() {
     FROM mt5_accounts ma
     LEFT JOIN bot_state bs ON bs.mt5_login = ma.login
     ORDER BY
-      CASE WHEN ma.login = 530316 THEN 0 WHEN ma.login = 649570 THEN 1 ELSE 2 END,
+      CASE
+        WHEN ma.login = 530316 THEN 0
+        WHEN ma.login = 649570 THEN 1
+        WHEN ma.login = 5055596269 THEN 2
+        WHEN ma.login = 5059973150 THEN 3
+        WHEN ma.login = 5056986261 THEN 4
+        ELSE 5
+      END,
       ma.is_active DESC,
       ma.updated_at DESC
   `);
@@ -151,6 +175,7 @@ export async function listManagedAccountsSummary() {
     equity: Number(r.equity ?? 0),
     balance: Number(r.balance ?? 0),
     capital_usd: Number(r.capital_usd ?? 10000),
+    has_password: Boolean(r.has_password),
     is_bot_online: r.last_heartbeat != null && (Date.now() - new Date(r.last_heartbeat).getTime()) < 60_000,
   }));
 }
