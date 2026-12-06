@@ -1,0 +1,39 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+echo ========================================================
+echo   JANE STREET DUAL-ACCOUNT VPS DEPLOY & LAUNCHER
+echo   Account 1: #530316 (BG-10K CORE)  - $10K / $52 MaxRisk
+echo   Account 2: #649570 (BG-25K TITAN) - $25K / $130 MaxRisk
+echo ========================================================
+echo.
+
+echo [1/4] Stopping old single-account Python bot processes...
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*main.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+
+echo [2/4] Pulling latest code from GitHub (origin/main)...
+git pull origin main
+if errorlevel 1 (
+    echo WARNING: git pull returned non-zero. Continuing with local files...
+)
+
+echo [3/4] Restarting Dashboard / API server (if PM2 or Node server active)...
+where pm2 >nul 2>nul
+if %errorlevel%==0 (
+    call pm2 restart all
+) else (
+    echo PM2 not found in PATH - checking running node dashboard process...
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*index.mjs*' } | Select-Object ProcessId"
+)
+
+echo [4/4] Setting up 2nd MT5 terminal (if needed) and starting BOTH bots...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1"
+
+echo.
+echo ========================================================
+echo   DONE! Check BOTH MT5 windows:
+echo   - Make sure "Algo Trading" button is GREEN (ON) in both!
+echo   - Open Dashboard -> switch freely between BG-10K CORE & BG-25K TITAN!
+echo ========================================================
+pause
