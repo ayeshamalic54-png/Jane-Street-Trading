@@ -16,6 +16,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 import { SmcChartOverlay } from "@/components/SmcChartOverlay";
 import { SessionGuardCard } from "@/components/SessionGuardCard";
+import { useAccount, withAccountLogin } from "@/contexts/account-context";
 
 let tvScriptLoadingPromise: Promise<void> | null = null;
 
@@ -284,10 +285,16 @@ export default function Dashboard() {
   const [manualTp, setManualTp] = useState("20");
   const [manualEntry, setManualEntry] = useState("");
 
-  // Remote Bot Control & MT5 Account Switcher States
+  // Remote Bot Control & MT5 Account Switcher States (shared across all pages via AccountContext)
+  const {
+    selectedLogin,
+    accounts: accountsList,
+    activeAccount: ctxActiveAccount,
+    isLoadingAccounts,
+    selectAccount,
+    refreshAccounts: fetchAccounts,
+  } = useAccount();
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
-  const [accountsList, setAccountsList] = useState<any[]>([]);
-  const [isLoadingAccounts, setIsLoadingAccounts] = useState(false);
   const [isSwitchingAccount, setIsSwitchingAccount] = useState(false);
   const [isTogglingBot, setIsTogglingBot] = useState(false);
   const [newLogin, setNewLogin] = useState("");
@@ -296,27 +303,6 @@ export default function Dashboard() {
   const [newName, setNewName] = useState("");
   const [newType, setNewType] = useState<"REAL" | "DEMO">("REAL");
   const [showAddForm, setShowAddForm] = useState(false);
-
-  const fetchAccounts = async () => {
-    try {
-      setIsLoadingAccounts(true);
-      const res = await fetch("/api/mt5/accounts");
-      if (res.ok) {
-        const data = await res.json();
-        setAccountsList(data.accounts || []);
-      }
-    } catch (e) {
-      console.error("Error fetching MT5 accounts:", e);
-    } finally {
-      setIsLoadingAccounts(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchAccounts();
-    const interval = setInterval(fetchAccounts, 10000);
-    return () => clearInterval(interval);
-  }, []);
 
   const getPipSize = (sym: string): number => {
     const s = sym.toUpperCase();
@@ -367,11 +353,15 @@ export default function Dashboard() {
   const { data: httpData, isLoading } = useGetDashboard({
     query: {
       refetchInterval: 2000,
-      queryKey: getGetDashboardQueryKey(),
+      queryKey: [...getGetDashboardQueryKey(), selectedLogin],
     },
   });
 
-  const { data: config } = useGetConfig();
+  const { data: config } = useGetConfig({
+    query: {
+      queryKey: ["config", selectedLogin],
+    },
+  });
 
   useEffect(() => {
     if (config) {
@@ -393,11 +383,15 @@ export default function Dashboard() {
   const [chartViewMode, setChartViewMode] = useState<"smc" | "tv">("tv");
 
   useEffect(() => {
+    setPnlHistory([]);
+  }, [selectedLogin]);
+
+  useEffect(() => {
     let active = true;
     const fetchSmcData = async () => {
       try {
         const pair = selectedChartSymbol || "XAUUSD/XAGUSD";
-        const res = await fetch(`/api/smc_telemetry?pair=${encodeURIComponent(pair)}`);
+        const res = await fetch(withAccountLogin(`/api/smc_telemetry?pair=${encodeURIComponent(pair)}`, selectedLogin));
         if (res.ok) {
           const data = await res.json();
           if (active) setSmcTelemetry(data);
@@ -410,7 +404,7 @@ export default function Dashboard() {
       active = false;
       clearInterval(interval);
     };
-  }, [selectedChartSymbol]);
+  }, [selectedChartSymbol, selectedLogin]);
 
   const symbolMatchesAlias = (candidate: string, selected: string) => {
     const c = (candidate || "").toUpperCase().split("/")[0].trim();
@@ -569,7 +563,10 @@ export default function Dashboard() {
 
   const isBotActive = !String(systemStatus || "").toUpperCase().includes("STOPPED") && Boolean((dashboard as any)?.isBotRunning ?? (dashboard as any)?.is_bot_running ?? true);
   const safeAccountsList = Array.isArray(accountsList) ? accountsList : [];
-  const activeAccount = safeAccountsList.find((a: any) => a?.is_active || Number(a?.login) === Number(mt5Login)) || safeAccountsList[0];
+  const activeAccount =
+    ctxActiveAccount ||
+    safeAccountsList.find((a: any) => Number(a?.login) === Number(selectedLogin || mt5Login)) ||
+    safeAccountsList[0];
 
   const handleToggleBotRunning = async (forceState?: boolean) => {
     const nextState = typeof forceState === "boolean" ? forceState : !isBotActive;
@@ -581,18 +578,19 @@ export default function Dashboard() {
         (dashboard as any).is_bot_running = nextState;
       }
       let ok = (
-        await fetch("/api/bot/control", {
+        await fetch(withAccountLogin("/api/bot/control", selectedLogin), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ isRunning: nextState }),
+          body: JSON.stringify({ isRunning: nextState, login: selectedLogin }),
         })
       ).ok;
       if (!ok) {
         ok = (
-          await fetch("/api/execute-trade", {
+          await fetch(withAccountLogin("/api/execute-trade", selectedLogin), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
+              login: selectedLogin,
               symbol: "SYS_CTL",
               direction: "CLOSE",
               lots: 0.01,
@@ -603,12 +601,12 @@ export default function Dashboard() {
       }
       if (ok) {
         toast({
-          title: nextState ? "🟢 Trading Engine Started" : "🛑 Trading Engine Stopped",
+          title: nextState ? `🟢 Engine Started (#${selectedLogin})` : `🛑 Engine Stopped (#${selectedLogin})`,
           description: nextState
-            ? "Live market scanning and Pure SMC execution is now ACTIVE."
-            : "Engine paused in Standby mode. Zero trades will be opened.",
+            ? `Live scanning & execution ACTIVE on ${activeAccount?.account_label || `#${selectedLogin}`}.`
+            : `Paused cleanly on ${activeAccount?.account_label || `#${selectedLogin}`} (other account unaffected).`,
         });
-        queryClient.invalidateQueries({ queryKey: getGetDashboardQueryKey() });
+        queryClient.invalidateQueries({ queryKey: [...getGetDashboardQueryKey(), selectedLogin] });
       } else {
         toast({ title: "Failed to toggle bot engine", variant: "destructive" });
       }
@@ -620,25 +618,14 @@ export default function Dashboard() {
   };
 
   const handleSwitchAccount = async (targetLogin: number, accountName: string) => {
-    if (!window.confirm(`Switch trading bot to ${accountName} (Account #${targetLogin})?`)) return;
     setIsSwitchingAccount(true);
     try {
-      const res = await fetch("/api/mt5/switch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ login: targetLogin }),
+      await selectAccount(targetLogin, false);
+      toast({
+        title: `✅ Switched to ${accountName}`,
+        description: `Viewing isolated Dashboard, Trades, Signals & Controls for #${targetLogin}.`,
       });
-      if (res.ok) {
-        toast({
-          title: "🔄 Switching Account...",
-          description: `Switch command sent for #${targetLogin}. MT5 will connect in ~3s.`,
-        });
-        fetchAccounts();
-        queryClient.invalidateQueries({ queryKey: getGetDashboardQueryKey() });
-        setIsAccountModalOpen(false);
-      } else {
-        toast({ title: "Failed to switch account", variant: "destructive" });
-      }
+      setIsAccountModalOpen(false);
     } catch (e) {
       toast({ title: "Error switching account", variant: "destructive" });
     } finally {
@@ -907,7 +894,32 @@ export default function Dashboard() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {safeAccountsList
+            .filter((a: any) => Number(a.login) === 530316 || Number(a.login) === 649570 || a.is_bot_online)
+            .slice(0, 3)
+            .map((acc: any) => {
+              const isSelected = Number(acc.login) === Number(selectedLogin);
+              const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570;
+              return (
+                <button
+                  key={acc.login}
+                  onClick={() => void handleSwitchAccount(Number(acc.login), acc.account_label || acc.account_name || `MT5 #${acc.login}`)}
+                  className={cn(
+                    "h-8 px-2.5 rounded border font-mono text-[11px] font-bold flex items-center gap-1.5 transition-all",
+                    isSelected
+                      ? isTitan
+                        ? "bg-amber-500/20 border-amber-500/70 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.2)]"
+                        : "bg-emerald-500/20 border-emerald-500/70 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)]"
+                      : "bg-zinc-950 border-zinc-800 text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
+                  )}
+                >
+                  <span className={cn("h-2 w-2 rounded-full", acc.is_bot_online ? "bg-emerald-400" : "bg-zinc-600")} />
+                  <span>{isTitan ? "💎" : "🔷"} {acc.account_label || `MT5 #${acc.login}`}</span>
+                  <span className="text-[10px] opacity-75">#{acc.login}</span>
+                </button>
+              );
+            })}
           <Button
             variant="outline"
             size="sm"
@@ -917,8 +929,8 @@ export default function Dashboard() {
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
             <span className="max-w-[140px] sm:max-w-[220px] truncate">
               {activeAccount
-                ? `${activeAccount.account_name || "MT5"} #${activeAccount.login}`
-                : `MT5 #${mt5Login || "Connected"}`}
+                ? `${activeAccount.account_label || activeAccount.account_name || "MT5"} #${activeAccount.login}`
+                : `MT5 #${selectedLogin || mt5Login || "Connected"}`}
             </span>
             <Badge
               variant="outline"
@@ -929,7 +941,7 @@ export default function Dashboard() {
                   : "bg-blue-500/20 text-blue-300 border-blue-500/40"
               )}
             >
-              {activeAccount?.account_type || "DEMO"}
+              {activeAccount?.account_type || "REAL"}
             </Badge>
             <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
           </Button>
@@ -957,21 +969,24 @@ export default function Dashboard() {
               </div>
             ) : (
               safeAccountsList.map((acc: any) => {
-                const isThisActive = acc.is_active || Number(acc.login) === Number(mt5Login);
+                const isThisActive = Number(acc.login) === Number(selectedLogin);
+                const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570;
                 return (
                   <div
                     key={acc.login}
                     className={cn(
                       "p-3 rounded-lg border transition-all flex items-center justify-between gap-3",
                       isThisActive
-                        ? "bg-emerald-950/30 border-emerald-500/50 shadow-[0_0_10px_rgba(16,185,129,0.15)]"
+                        ? isTitan
+                          ? "bg-amber-950/30 border-amber-500/60 shadow-[0_0_10px_rgba(245,158,11,0.18)]"
+                          : "bg-emerald-950/30 border-emerald-500/50 shadow-[0_0_10px_rgba(16,185,129,0.15)]"
                         : "bg-zinc-900/50 border-zinc-800 hover:border-zinc-700"
                     )}
                   >
                     <div className="flex flex-col min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="font-bold text-xs text-white truncate">
-                          {acc.account_name || "MT5 Account"}
+                          {isTitan ? "💎" : "🔷"} {acc.account_label || acc.account_name || "MT5 Account"}
                         </span>
                         <Badge
                           variant="outline"
@@ -984,6 +999,9 @@ export default function Dashboard() {
                         >
                           {acc.account_type || "DEMO"}
                         </Badge>
+                        {acc.is_bot_online && (
+                          <span className="text-[8px] font-mono font-bold text-emerald-400">● LIVE</span>
+                        )}
                       </div>
                       <div className="text-[10px] text-zinc-400 font-mono mt-0.5">
                         Login: <span className="text-zinc-200 font-bold">#{acc.login}</span> · {acc.server || "Server"}

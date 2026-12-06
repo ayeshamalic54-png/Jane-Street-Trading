@@ -1,9 +1,125 @@
 import psycopg2
 from psycopg2 import extras
 import datetime
+import logging
 import os
 
+logger = logging.getLogger("SMC_Forex_Bot")
+
 PKT_TZ = datetime.timezone(datetime.timedelta(hours=5), name="PKT")
+
+_ACTIVE_BOT_LOGIN = None
+_ACTIVE_ACCOUNT_LABEL = None
+_ACCOUNT_BRAND_CACHE = {}
+
+
+def set_active_bot_context(login_id, label=None):
+    """Binds current worker process strictly to one MT5 login so all DB operations isolate cleanly."""
+    global _ACTIVE_BOT_LOGIN, _ACTIVE_ACCOUNT_LABEL
+    try:
+        _ACTIVE_BOT_LOGIN = int(login_id) if login_id else None
+    except Exception:
+        _ACTIVE_BOT_LOGIN = None
+    if label:
+        _ACTIVE_ACCOUNT_LABEL = str(label).strip()
+
+
+def resolve_active_login(login_id=None):
+    """Resolves MT5 login in priority: explicit arg -> worker context -> ENV -> live MT5 -> 0."""
+    if login_id is not None:
+        try:
+            v = int(login_id)
+            if v > 0:
+                return v
+        except Exception:
+            pass
+    if _ACTIVE_BOT_LOGIN:
+        return int(_ACTIVE_BOT_LOGIN)
+    env_login = os.getenv("BOT_MT5_LOGIN", "").strip()
+    if env_login:
+        try:
+            return int(env_login)
+        except Exception:
+            pass
+    try:
+        import MetaTrader5 as mt5
+        acc = mt5.account_info()
+        if acc and getattr(acc, "login", 0):
+            return int(acc.login)
+    except Exception:
+        pass
+    return 0
+
+
+def get_account_branding(login_id=None):
+    """Returns (login_val, short_label, capital_usd, discord_banner) without exposing secrets."""
+    import time as _t
+    login_val = resolve_active_login(login_id)
+    now_m = _t.monotonic()
+    cached = _ACCOUNT_BRAND_CACHE.get(login_val)
+    if cached and (now_m - cached["ts"]) < 30.0:
+        return cached["val"]
+
+    label = _ACTIVE_ACCOUNT_LABEL or ""
+    capital = 0.0
+    if login_val > 0:
+        conn = None
+        try:
+            conn = get_connection()
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT COALESCE(NULLIF(ma.account_label, ''), NULLIF(bs.account_label, ''), NULLIF(ma.account_name, '')),
+                       COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), NULLIF(ma.balance, 0), 10000.0)
+                FROM mt5_accounts ma
+                FULL OUTER JOIN bot_state bs ON bs.mt5_login = ma.login
+                WHERE ma.login = %s OR bs.mt5_login = %s
+                LIMIT 1
+                """,
+                (login_val, login_val),
+            )
+            row = cur.fetchone()
+            cur.close()
+            if row:
+                if row[0]:
+                    label = str(row[0]).strip()
+                if row[1]:
+                    capital = float(row[1])
+        except Exception:
+            pass
+        finally:
+            if conn:
+                conn.close()
+
+    if not label:
+        if login_val == 530316:
+            label = "BG-10K CORE"
+        elif login_val == 649570:
+            label = "BG-25K TITAN"
+        elif login_val > 0:
+            label = f"MT5 #{login_val}"
+        else:
+            label = "SMC QUANT"
+
+    if capital <= 0:
+        capital = 25000.0 if ("25K" in label.upper() or login_val == 649570) else 10000.0
+
+    cap_k = f"${capital/1000.0:.0f}K" if capital >= 1000 and abs(capital % 1000) < 1 else f"${capital:,.0f}"
+    icon = "💎" if capital >= 20000 else "🔷"
+    banner = f"{icon} **[ {label} | #{login_val} | {cap_k} ]**" if login_val > 0 else f"{icon} **[ {label} ]**"
+    val = (login_val, label, capital, banner)
+    _ACCOUNT_BRAND_CACHE[login_val] = {"ts": now_m, "val": val}
+    return val
+
+
+def get_discord_webhook_url(login_id=None):
+    """Supports optional per-login webhook DISCORD_WEBHOOK_URL_<login>, defaulting to DISCORD_WEBHOOK_URL."""
+    login_val = resolve_active_login(login_id)
+    if login_val > 0:
+        per_acct = os.getenv(f"DISCORD_WEBHOOK_URL_{login_val}", "").strip()
+        if per_acct:
+            return per_acct
+    return os.getenv("DISCORD_WEBHOOK_URL", "").strip()
 
 def utc_now_naive():
     """Returns current UTC time as a naive datetime (matching Postgres CURRENT_TIMESTAMP)."""
@@ -389,13 +505,64 @@ def initialize_database():
             WHERE table_name='bot_state' AND column_name='max_daily_drawdown_pct'
         """)
         if not cur.fetchone():
-            cur.execute("ALTER TABLE bot_state ADD COLUMN max_daily_drawdown_pct NUMERIC(5, 2) DEFAULT 3.30")
+            cur.execute("ALTER TABLE bot_state ADD COLUMN max_daily_drawdown_pct NUMERIC(5, 2) DEFAULT 3.00")
             conn.commit()
 
+        # Multi-account schema isolation upgrades (non-destructive)
+        cur.execute("""
+            ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS account_label VARCHAR(100) DEFAULT 'BG-10K CORE';
+            ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT FALSE;
+            ALTER TABLE mt5_accounts ADD COLUMN IF NOT EXISTS account_label VARCHAR(100);
+            ALTER TABLE mt5_accounts ADD COLUMN IF NOT EXISTS capital_usd NUMERIC(15, 2) DEFAULT 10000.00;
+            ALTER TABLE mt5_accounts ADD COLUMN IF NOT EXISTS terminal_path TEXT;
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL;
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS account_label VARCHAR(100) DEFAULT NULL;
+            ALTER TABLE fvg_zones ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT 530316;
+            ALTER TABLE trade_commands ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT 530316;
+            ALTER TABLE manual_commands ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT 530316;
+            ALTER TABLE scanned_assets ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT 530316;
+            ALTER TABLE smc_telemetry ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT 530316;
+        """)
+        conn.commit()
+
+        cur.execute("UPDATE bot_state SET mt5_login = 530316 WHERE id = 1 AND mt5_login IS NULL")
+        cur.execute("UPDATE fvg_zones SET mt5_login = 530316 WHERE mt5_login IS NULL")
+        cur.execute("UPDATE trade_commands SET mt5_login = 530316 WHERE mt5_login IS NULL")
+        cur.execute("UPDATE manual_commands SET mt5_login = 530316 WHERE mt5_login IS NULL")
+        cur.execute("UPDATE scanned_assets SET mt5_login = 530316 WHERE mt5_login IS NULL")
+        cur.execute("UPDATE smc_telemetry SET mt5_login = 530316 WHERE mt5_login IS NULL")
+        cur.execute("""
+            UPDATE signals s
+            SET mt5_login = t.mt5_login
+            FROM trades t
+            WHERE t.signal_id = s.id AND s.mt5_login IS NULL AND t.mt5_login IS NOT NULL
+        """)
+        cur.execute("UPDATE signals SET mt5_login = 530316, account_label = 'BG-10K CORE' WHERE mt5_login IS NULL AND id >= 1055")
+        cur.execute("UPDATE signals SET account_label = 'BG-10K CORE' WHERE mt5_login = 530316 AND (account_label IS NULL OR account_label = '')")
+        conn.commit()
+
+        # Upgrade PKs on smc_telemetry and scanned_assets to compound (mt5_login, symbol_pair)
+        for tbl_pk in ("smc_telemetry", "scanned_assets"):
+            cur.execute(f"ALTER TABLE {tbl_pk} ALTER COLUMN mt5_login SET NOT NULL")
+            cur.execute("""
+                SELECT COUNT(*)
+                FROM information_schema.key_column_usage
+                WHERE table_schema = 'public' AND table_name = %s AND constraint_name = %s
+            """, (tbl_pk, f"{tbl_pk}_pkey"))
+            pk_cols = cur.fetchone()[0]
+            if pk_cols == 1:
+                cur.execute(f"ALTER TABLE {tbl_pk} DROP CONSTRAINT IF EXISTS {tbl_pk}_pkey")
+                cur.execute(f"ALTER TABLE {tbl_pk} ADD CONSTRAINT {tbl_pk}_pkey PRIMARY KEY (mt5_login, symbol_pair)")
+                conn.commit()
+
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS bot_state_mt5_login_uniq ON bot_state (mt5_login) WHERE mt5_login IS NOT NULL")
+        cur.execute("CREATE INDEX IF NOT EXISTS signals_mt5_login_ts_idx ON signals (mt5_login, timestamp DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS trades_mt5_login_status_idx ON trades (mt5_login, status)")
+        conn.commit()
 
         # Auto-migrate any legacy NDX100 active_pair in bot_state to US30/NAS100 and clean tables
         cur.execute("UPDATE bot_state SET active_pair = 'US30/NAS100' WHERE active_pair LIKE '%NDX100%'")
-        cur.execute("UPDATE bot_state SET obi_enabled = FALSE, knife_protection_enabled = FALSE, volatility_filter_enabled = FALSE WHERE id = 1")
+        cur.execute("UPDATE bot_state SET obi_enabled = FALSE, knife_protection_enabled = FALSE, volatility_filter_enabled = FALSE")
         cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%NDX100%'")
         cur.execute("DELETE FROM fvg_zones WHERE symbol LIKE '%NDX100%'")
         conn.commit()
@@ -410,80 +577,123 @@ def initialize_database():
         if conn:
             conn.close()
 
+
+def ensure_bot_state_for_login(login_id, account_label=None, initial_balance=None):
+    """Ensures an isolated bot_state row exists for login_id (cloning toggles if newly seeded)."""
+    login_val = resolve_active_login(login_id)
+    if login_val <= 0:
+        return
+    conn = None
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT id FROM bot_state WHERE mt5_login = %s LIMIT 1", (login_val,))
+        if cur.fetchone():
+            cur.close()
+            return
+        cur.execute("""
+            SELECT active_pair, sl_pips, tp_pips, smc_enabled, auto_execute,
+                   metals_enabled, forex_enabled, indices_enabled,
+                   z_entry_threshold, default_lots, max_trades,
+                   admin_username, admin_password, user_password,
+                   session_guard_enabled, session_start_hour, session_end_hour,
+                   session2_enabled, session2_start_hour, session2_end_hour
+            FROM bot_state
+            ORDER BY id ASC
+            LIMIT 1
+        """)
+        tmpl = cur.fetchone()
+        init_bal = float(initial_balance or (25000.0 if login_val == 649570 else 10000.0))
+        lbl = str(account_label or ("BG-25K TITAN" if login_val == 649570 else ("BG-10K CORE" if login_val == 530316 else f"MT5 #{login_val}")))
+        if tmpl:
+            cur.execute("""
+                INSERT INTO bot_state (
+                    mt5_login, account_label, active_pair, system_status,
+                    equity, drawdown_percent, floating_profit, trades_today,
+                    sl_pips, tp_pips, smc_enabled, auto_execute,
+                    crypto_enabled, metals_enabled, forex_enabled, indices_enabled, stocks_enabled, m1_ltf_enabled,
+                    risk_limits_enabled, z_entry_threshold, default_lots, max_trades,
+                    admin_username, admin_password, user_password,
+                    initial_balance, overall_drawdown, max_equity_peak,
+                    knife_protection_enabled, obi_enabled, volatility_filter_enabled,
+                    halt_drawdown_limit, max_drawdown_limit, halt_daily_drawdown_pct, max_daily_drawdown_pct,
+                    session_guard_enabled, session_start_hour, session_end_hour,
+                    session2_enabled, session2_start_hour, session2_end_hour,
+                    is_bot_running, updated_at
+                )
+                VALUES (
+                    %s, %s, %s, 'BOT OFFLINE',
+                    %s, 0.00, 0.00, 0,
+                    %s, %s, %s, %s,
+                    FALSE, %s, %s, %s, FALSE, FALSE,
+                    TRUE, %s, %s, %s,
+                    %s, %s, %s,
+                    %s, 0.00, %s,
+                    FALSE, FALSE, FALSE,
+                    1.00, 2.50, 2.00, 3.00,
+                    %s, %s, %s,
+                    %s, %s, %s,
+                    TRUE, CURRENT_TIMESTAMP
+                )
+                ON CONFLICT DO NOTHING
+            """, (
+                login_val, lbl, tmpl[0],
+                init_bal,
+                tmpl[1], tmpl[2], tmpl[3], tmpl[4],
+                tmpl[5], tmpl[6], tmpl[7],
+                tmpl[8], tmpl[9], tmpl[10],
+                tmpl[11], tmpl[12], tmpl[13],
+                init_bal, init_bal,
+                tmpl[14], tmpl[15], tmpl[16],
+                tmpl[17], tmpl[18], tmpl[19],
+            ))
+        conn.commit()
+        cur.close()
+    except Exception as e:
+        print(f"Error ensuring bot_state for login {login_id}: {e}")
+        if conn:
+            conn.rollback()
+    finally:
+        if conn:
+            conn.close()
+
 def update_bot_state(active_pair, system_status, equity, drawdown_percent,
                      floating_profit, z_score, hedge_ratio, obi_a, obi_b,
-                     trades_today, sl_pips=10.0):
+                     trades_today, sl_pips=10.0, login_id=None):
     """
-    Upserts live bot telemetry into bot_state table.
-    Tracks overall drawdown, max equity peak, and resets metrics if a new MT5 account is attached.
+    Updates live bot telemetry for the current worker's MT5 login in bot_state table.
+    Tracks overall drawdown, max equity peak, and persists account_states independently per login.
     """
     def _do_update():
-        query = """
-            INSERT INTO bot_state (
-                id, active_pair, system_status, equity, drawdown_percent,
-                floating_profit, z_score, hedge_ratio, obi_a, obi_b,
-                trades_today, sl_pips, last_heartbeat, updated_at,
-                initial_balance, overall_drawdown, max_equity_peak, mt5_login
-            )
-            VALUES (
-                1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, %s, %s, %s, %s
-            )
-            ON CONFLICT (id) DO UPDATE SET
-                system_status      = EXCLUDED.system_status,
-                equity             = EXCLUDED.equity,
-                drawdown_percent   = EXCLUDED.drawdown_percent,
-                floating_profit    = EXCLUDED.floating_profit,
-                z_score            = EXCLUDED.z_score,
-                hedge_ratio        = EXCLUDED.hedge_ratio,
-                obi_a              = EXCLUDED.obi_a,
-                obi_b              = EXCLUDED.obi_b,
-                trades_today       = EXCLUDED.trades_today,
-                initial_balance    = EXCLUDED.initial_balance,
-                overall_drawdown   = EXCLUDED.overall_drawdown,
-                max_equity_peak    = EXCLUDED.max_equity_peak,
-                mt5_login          = EXCLUDED.mt5_login,
-                last_heartbeat     = CURRENT_TIMESTAMP,
-                updated_at         = CURRENT_TIMESTAMP
-        """
         conn = None
         try:
             conn = get_connection()
             cur = conn.cursor()
 
-            # 1. Fetch current login info from MT5
-            import MetaTrader5 as mt5
-            mt5_login_val = 0
-            terminal_active = False
-            try:
-                acc_info = mt5.account_info()
-                if acc_info:
-                    mt5_login_val = int(acc_info.login)
-                    terminal_active = True
-            except Exception:
-                pass
+            mt5_login_val = resolve_active_login(login_id)
+            terminal_active = mt5_login_val > 0
 
-            # 2. Query current saved overall metrics from DB
-            cur.execute("SELECT initial_balance, max_equity_peak, mt5_login FROM bot_state WHERE id = 1")
-            row = cur.fetchone()
+            row = None
+            if mt5_login_val > 0:
+                cur.execute("SELECT initial_balance, max_equity_peak, mt5_login FROM bot_state WHERE mt5_login = %s LIMIT 1", (mt5_login_val,))
+                row = cur.fetchone()
+            if row is None and mt5_login_val == 0:
+                cur.execute("SELECT initial_balance, max_equity_peak, mt5_login FROM bot_state ORDER BY id ASC LIMIT 1")
+                row = cur.fetchone()
 
             initial_balance_val = float(equity)
             max_equity_peak_val = float(equity)
-            saved_login = 0
+            saved_login = int(mt5_login_val or 0)
 
             if row:
                 initial_balance_val = float(row[0] or equity)
                 max_equity_peak_val = float(row[1] or equity)
-                saved_login = int(row[2] or 0)
+                saved_login = int(row[2] or saved_login or 0)
 
-            # 3. Detect if a new account has been attached or if database metrics are out-of-sync
-            login_changed = (mt5_login_val > 0 and mt5_login_val != saved_login)
-            
-            needs_restore = False
             saved_initial = None
             saved_peak = None
             saved_dd = None
-            
+
             if mt5_login_val > 0:
                 cur.execute("SELECT initial_balance, max_equity_peak, overall_drawdown FROM account_states WHERE mt5_login = %s", (mt5_login_val,))
                 acc_row = cur.fetchone()
@@ -491,43 +701,55 @@ def update_bot_state(active_pair, system_status, equity, drawdown_percent,
                     saved_initial = float(acc_row[0])
                     saved_peak = float(acc_row[1])
                     saved_dd = float(acc_row[2])
-                    if login_changed or abs(initial_balance_val - saved_initial) > 0.01:
-                        needs_restore = True
-                else:
-                    needs_restore = True
-
-            if terminal_active and needs_restore:
-                if saved_initial is not None:
-                    initial_balance_val = saved_initial
-                    max_equity_peak_val = saved_peak
-                    overall_drawdown_val = saved_dd
-                else:
+                    if saved_initial > 0 and abs(initial_balance_val - saved_initial) > 0.01:
+                        initial_balance_val = saved_initial
+                        max_equity_peak_val = max(saved_peak or initial_balance_val, float(equity))
+                elif terminal_active and row is None:
                     initial_balance_val = float(equity)
                     max_equity_peak_val = float(equity)
-                    overall_drawdown_val = 0.00
-                saved_login = mt5_login_val
+                    saved_dd = 0.00
 
-            # 4. Update peak equity if exceeded
             if float(equity) > max_equity_peak_val:
                 max_equity_peak_val = float(equity)
 
-            # 5. Calculate overall drawdown from initial balance
             overall_drawdown_val = 0.00
             if initial_balance_val > 0.0:
                 overall_drawdown_val = ((initial_balance_val - float(equity)) / initial_balance_val) * 100.0
                 overall_drawdown_val = max(0.00, overall_drawdown_val)
 
-            cur.execute(query, (
-                str(active_pair), str(system_status),
-                float(equity), float(drawdown_percent),
-                float(floating_profit), float(z_score),
-                float(hedge_ratio), float(obi_a), float(obi_b),
-                int(trades_today), float(sl_pips),
-                float(initial_balance_val), float(overall_drawdown_val),
-                float(max_equity_peak_val), int(saved_login)
-            ))
-            
-            # Save back to account_states for persistence across switches
+            if mt5_login_val > 0:
+                cur.execute("""
+                    UPDATE bot_state
+                    SET system_status    = %s,
+                        equity           = %s,
+                        drawdown_percent = %s,
+                        floating_profit  = %s,
+                        z_score          = %s,
+                        hedge_ratio      = %s,
+                        obi_a            = %s,
+                        obi_b            = %s,
+                        trades_today     = %s,
+                        initial_balance  = %s,
+                        overall_drawdown = %s,
+                        max_equity_peak  = %s,
+                        last_heartbeat   = CURRENT_TIMESTAMP,
+                        updated_at       = CURRENT_TIMESTAMP
+                    WHERE mt5_login = %s
+                """, (
+                    str(system_status), float(equity), float(drawdown_percent),
+                    float(floating_profit), float(z_score), float(hedge_ratio),
+                    float(obi_a), float(obi_b), int(trades_today),
+                    float(initial_balance_val), float(overall_drawdown_val),
+                    float(max_equity_peak_val), int(mt5_login_val)
+                ))
+                if cur.rowcount == 0:
+                    conn.commit()
+                    cur.close()
+                    conn.close()
+                    conn = None
+                    ensure_bot_state_for_login(mt5_login_val, initial_balance=initial_balance_val)
+                    return
+
             if saved_login > 0:
                 cur.execute("""
                     INSERT INTO account_states (mt5_login, initial_balance, max_equity_peak, overall_drawdown, updated_at)
@@ -538,7 +760,7 @@ def update_bot_state(active_pair, system_status, equity, drawdown_percent,
                         overall_drawdown = EXCLUDED.overall_drawdown,
                         updated_at = CURRENT_TIMESTAMP
                 """, (int(saved_login), float(initial_balance_val), float(max_equity_peak_val), float(overall_drawdown_val)))
-                
+
             conn.commit()
             cur.close()
         except Exception as e:
@@ -554,11 +776,12 @@ def update_bot_state(active_pair, system_status, equity, drawdown_percent,
     except Exception as e:
         print(f"Error updating bot_state: {e}")
 
-def update_session_guard_settings(enabled, start_hour, end_hour, session2_enabled=True, start2_hour=18.0, end2_hour=22.0):
-    """Updates dual-window session guard configuration in bot_state table (PKT time hours)."""
+def update_session_guard_settings(enabled, start_hour, end_hour, session2_enabled=True, start2_hour=18.0, end2_hour=22.0, login_id=None):
+    """Updates dual-window session guard configuration in bot_state table (PKT time hours) for login_id."""
     def _do_update():
         conn = get_connection()
         try:
+            login_val = resolve_active_login(login_id)
             cur = conn.cursor()
             cur.execute("""
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session_guard_enabled BOOLEAN DEFAULT TRUE;
@@ -567,16 +790,31 @@ def update_session_guard_settings(enabled, start_hour, end_hour, session2_enable
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_enabled BOOLEAN DEFAULT TRUE;
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_start_hour DOUBLE PRECISION DEFAULT 18.0;
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_end_hour DOUBLE PRECISION DEFAULT 22.0;
-                UPDATE bot_state
-                SET session_guard_enabled = %s,
-                    session_start_hour = %s,
-                    session_end_hour = %s,
-                    session2_enabled = %s,
-                    session2_start_hour = %s,
-                    session2_end_hour = %s,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = 1;
-            """, (bool(enabled), float(start_hour), float(end_hour), bool(session2_enabled), float(start2_hour), float(end2_hour)))
+            """)
+            if login_val > 0:
+                cur.execute("""
+                    UPDATE bot_state
+                    SET session_guard_enabled = %s,
+                        session_start_hour = %s,
+                        session_end_hour = %s,
+                        session2_enabled = %s,
+                        session2_start_hour = %s,
+                        session2_end_hour = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE mt5_login = %s;
+                """, (bool(enabled), float(start_hour), float(end_hour), bool(session2_enabled), float(start2_hour), float(end2_hour), login_val))
+            else:
+                cur.execute("""
+                    UPDATE bot_state
+                    SET session_guard_enabled = %s,
+                        session_start_hour = %s,
+                        session_end_hour = %s,
+                        session2_enabled = %s,
+                        session2_start_hour = %s,
+                        session2_end_hour = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = (SELECT MIN(id) FROM bot_state);
+                """, (bool(enabled), float(start_hour), float(end_hour), bool(session2_enabled), float(start2_hour), float(end2_hour)))
             conn.commit()
             cur.close()
         finally:
@@ -588,17 +826,19 @@ def update_session_guard_settings(enabled, start_hour, end_hour, session2_enable
         print(f"Error updating session guard settings: {e}")
         return False
 
-def get_auto_execute():
+def get_auto_execute(login_id=None):
     """
-    Reads auto_execute flag from bot_state. Returns True by default.
-    Called by the bot every ~10s to check if auto-trading is enabled from dashboard.
+    Reads auto_execute flag from bot_state for the specified (or active worker's) MT5 login.
     """
-    query = "SELECT auto_execute FROM bot_state WHERE id = 1"
+    login_val = resolve_active_login(login_id)
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute(query)
+        if login_val > 0:
+            cur.execute("SELECT auto_execute FROM bot_state WHERE mt5_login = %s LIMIT 1", (login_val,))
+        else:
+            cur.execute("SELECT auto_execute FROM bot_state ORDER BY id ASC LIMIT 1")
         row = cur.fetchone()
         cur.close()
         if row is not None:
@@ -611,15 +851,14 @@ def get_auto_execute():
         if conn:
             conn.close()
 
-def log_fvg_zones(symbol, zones_dict):
+def log_fvg_zones(symbol, zones_dict, login_id=None):
     """
-    Replaces all active FVG/OB/Breaker/iFVG zones for a symbol.
-    zones_dict: output of detect_smc_zones() — dict of zone_type -> [(low, high), ...]
-    Called every 10 loops (~20s) when SMC scan updates.
+    Replaces active FVG/OB/Breaker/iFVG zones for a symbol scoped to login_id.
     """
     if not symbol or "USDT" in str(symbol).upper():
         return
 
+    login_val = resolve_active_login(login_id) or 530316
     zone_type_map = {
         'bullish_ob':      'bullish_ob',
         'bearish_ob':      'bearish_ob',
@@ -634,24 +873,23 @@ def log_fvg_zones(symbol, zones_dict):
     rows = []
     seen_ranges = set()
     for zone_key, db_type in zone_type_map.items():
-        # Keep only the freshest 1 zone per type
         for (low, high) in zones_dict.get(zone_key, [])[-1:]:
             low_f = round(float(low), 2)
             high_f = round(float(high), 2)
             range_key = (low_f, high_f)
             if high_f > low_f and range_key not in seen_ranges:
                 seen_ranges.add(range_key)
-                rows.append((symbol, db_type, low_f, high_f))
+                rows.append((symbol, db_type, low_f, high_f, login_val))
 
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("DELETE FROM fvg_zones WHERE symbol = %s", (symbol,))
+        cur.execute("DELETE FROM fvg_zones WHERE symbol = %s AND (mt5_login = %s OR mt5_login IS NULL)", (symbol, login_val))
         if rows:
             cur.executemany(
-                "INSERT INTO fvg_zones (symbol, zone_type, low_price, high_price, updated_at) "
-                "VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)",
+                "INSERT INTO fvg_zones (symbol, zone_type, low_price, high_price, mt5_login, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)",
                 rows
             )
         conn.commit()
@@ -664,66 +902,68 @@ def log_fvg_zones(symbol, zones_dict):
         if conn:
             conn.close()
 
-def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indices_enabled=True, stocks_enabled=True):
+def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indices_enabled=True, stocks_enabled=True, login_id=None):
     """
-    Deletes fvg_zones, scanned_assets, and smc_telemetry rows for asset categories that are currently disabled in bot_state.
+    Deletes fvg_zones, scanned_assets, and smc_telemetry rows for disabled categories scoped to login_id.
     """
+    login_val = resolve_active_login(login_id) or 530316
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
 
-        # Always purge any crypto USDT from Forex/Metals fvg_zones
-        cur.execute("DELETE FROM fvg_zones WHERE symbol LIKE '%USDT%'")
+        cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND symbol LIKE '%%USDT%%'", (login_val,))
 
         if not forex_enabled:
             cur.execute("""
                 DELETE FROM fvg_zones 
-                WHERE symbol NOT LIKE '%XAU%' AND symbol NOT LIKE '%XAG%' AND symbol NOT LIKE '%XPT%' AND symbol NOT LIKE '%XPD%'
-                  AND symbol NOT LIKE '%AAPL%' AND symbol NOT LIKE '%MSFT%' AND symbol NOT LIKE '%GOOGL%' AND symbol NOT LIKE '%TSLA%'
-                  AND symbol NOT LIKE '%NVDA%' AND symbol NOT LIKE '%AMD%' AND symbol NOT LIKE '%META%' AND symbol NOT LIKE '%AMZN%'
-                  AND symbol NOT LIKE '%US500%' AND symbol NOT LIKE '%US30%' AND symbol NOT LIKE '%DJ30%' AND symbol NOT LIKE '%WS30%'
-                  AND symbol NOT LIKE '%NAS100%' AND symbol NOT LIKE '%US100%' AND symbol NOT LIKE '%NDX%' AND symbol NOT LIKE '%GER30%'
-                  AND symbol NOT LIKE '%UK100%' AND symbol NOT LIKE '%USTEC%'
-            """)
+                WHERE mt5_login = %s
+                  AND symbol NOT LIKE '%%XAU%%' AND symbol NOT LIKE '%%XAG%%' AND symbol NOT LIKE '%%XPT%%' AND symbol NOT LIKE '%%XPD%%'
+                  AND symbol NOT LIKE '%%AAPL%%' AND symbol NOT LIKE '%%MSFT%%' AND symbol NOT LIKE '%%GOOGL%%' AND symbol NOT LIKE '%%TSLA%%'
+                  AND symbol NOT LIKE '%%NVDA%%' AND symbol NOT LIKE '%%AMD%%' AND symbol NOT LIKE '%%META%%' AND symbol NOT LIKE '%%AMZN%%'
+                  AND symbol NOT LIKE '%%US500%%' AND symbol NOT LIKE '%%US30%%' AND symbol NOT LIKE '%%DJ30%%' AND symbol NOT LIKE '%%WS30%%'
+                  AND symbol NOT LIKE '%%NAS100%%' AND symbol NOT LIKE '%%US100%%' AND symbol NOT LIKE '%%NDX%%' AND symbol NOT LIKE '%%GER30%%'
+                  AND symbol NOT LIKE '%%UK100%%' AND symbol NOT LIKE '%%USTEC%%'
+            """, (login_val,))
             cur.execute("""
                 DELETE FROM scanned_assets 
-                WHERE symbol_pair NOT LIKE '%XAU%' AND symbol_pair NOT LIKE '%XAG%' AND symbol_pair NOT LIKE '%XPT%' AND symbol_pair NOT LIKE '%XPD%'
-                  AND symbol_pair NOT LIKE '%AAPL%' AND symbol_pair NOT LIKE '%MSFT%' AND symbol_pair NOT LIKE '%GOOGL%' AND symbol_pair NOT LIKE '%TSLA%'
-                  AND symbol_pair NOT LIKE '%NVDA%' AND symbol_pair NOT LIKE '%AMD%' AND symbol_pair NOT LIKE '%META%' AND symbol_pair NOT LIKE '%AMZN%'
-                  AND symbol_pair NOT LIKE '%US500%' AND symbol_pair NOT LIKE '%US30%' AND symbol_pair NOT LIKE '%DJ30%' AND symbol_pair NOT LIKE '%WS30%'
-                  AND symbol_pair NOT LIKE '%NAS100%' AND symbol_pair NOT LIKE '%US100%' AND symbol_pair NOT LIKE '%NDX%' AND symbol_pair NOT LIKE '%GER30%'
-                  AND symbol_pair NOT LIKE '%UK100%' AND symbol_pair NOT LIKE '%USTEC%'
-            """)
+                WHERE mt5_login = %s
+                  AND symbol_pair NOT LIKE '%%XAU%%' AND symbol_pair NOT LIKE '%%XAG%%' AND symbol_pair NOT LIKE '%%XPT%%' AND symbol_pair NOT LIKE '%%XPD%%'
+                  AND symbol_pair NOT LIKE '%%AAPL%%' AND symbol_pair NOT LIKE '%%MSFT%%' AND symbol_pair NOT LIKE '%%GOOGL%%' AND symbol_pair NOT LIKE '%%TSLA%%'
+                  AND symbol_pair NOT LIKE '%%NVDA%%' AND symbol_pair NOT LIKE '%%AMD%%' AND symbol_pair NOT LIKE '%%META%%' AND symbol_pair NOT LIKE '%%AMZN%%'
+                  AND symbol_pair NOT LIKE '%%US500%%' AND symbol_pair NOT LIKE '%%US30%%' AND symbol_pair NOT LIKE '%%DJ30%%' AND symbol_pair NOT LIKE '%%WS30%%'
+                  AND symbol_pair NOT LIKE '%%NAS100%%' AND symbol_pair NOT LIKE '%%US100%%' AND symbol_pair NOT LIKE '%%NDX%%' AND symbol_pair NOT LIKE '%%GER30%%'
+                  AND symbol_pair NOT LIKE '%%UK100%%' AND symbol_pair NOT LIKE '%%USTEC%%'
+            """, (login_val,))
             cur.execute("""
                 DELETE FROM smc_telemetry 
-                WHERE symbol_pair NOT LIKE '%XAU%' AND symbol_pair NOT LIKE '%XAG%' AND symbol_pair NOT LIKE '%XPT%' AND symbol_pair NOT LIKE '%XPD%'
-                  AND symbol_pair NOT LIKE '%AAPL%' AND symbol_pair NOT LIKE '%MSFT%' AND symbol_pair NOT LIKE '%GOOGL%' AND symbol_pair NOT LIKE '%TSLA%'
-                  AND symbol_pair NOT LIKE '%NVDA%' AND symbol_pair NOT LIKE '%AMD%' AND symbol_pair NOT LIKE '%META%' AND symbol_pair NOT LIKE '%AMZN%'
-                  AND symbol_pair NOT LIKE '%US500%' AND symbol_pair NOT LIKE '%US30%' AND symbol_pair NOT LIKE '%DJ30%' AND symbol_pair NOT LIKE '%WS30%'
-                  AND symbol_pair NOT LIKE '%NAS100%' AND symbol_pair NOT LIKE '%US100%' AND symbol_pair NOT LIKE '%NDX%' AND symbol_pair NOT LIKE '%GER30%'
-                  AND symbol_pair NOT LIKE '%UK100%' AND symbol_pair NOT LIKE '%USTEC%'
-            """)
+                WHERE mt5_login = %s
+                  AND symbol_pair NOT LIKE '%%XAU%%' AND symbol_pair NOT LIKE '%%XAG%%' AND symbol_pair NOT LIKE '%%XPT%%' AND symbol_pair NOT LIKE '%%XPD%%'
+                  AND symbol_pair NOT LIKE '%%AAPL%%' AND symbol_pair NOT LIKE '%%MSFT%%' AND symbol_pair NOT LIKE '%%GOOGL%%' AND symbol_pair NOT LIKE '%%TSLA%%'
+                  AND symbol_pair NOT LIKE '%%NVDA%%' AND symbol_pair NOT LIKE '%%AMD%%' AND symbol_pair NOT LIKE '%%META%%' AND symbol_pair NOT LIKE '%%AMZN%%'
+                  AND symbol_pair NOT LIKE '%%US500%%' AND symbol_pair NOT LIKE '%%US30%%' AND symbol_pair NOT LIKE '%%DJ30%%' AND symbol_pair NOT LIKE '%%WS30%%'
+                  AND symbol_pair NOT LIKE '%%NAS100%%' AND symbol_pair NOT LIKE '%%US100%%' AND symbol_pair NOT LIKE '%%NDX%%' AND symbol_pair NOT LIKE '%%GER30%%'
+                  AND symbol_pair NOT LIKE '%%UK100%%' AND symbol_pair NOT LIKE '%%USTEC%%'
+            """, (login_val,))
 
         if not metals_enabled:
-            cur.execute("DELETE FROM fvg_zones WHERE symbol LIKE '%XAU%' OR symbol LIKE '%XAG%' OR symbol LIKE '%XPT%' OR symbol LIKE '%XPD%'")
-            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%XAU%' OR symbol_pair LIKE '%XAG%' OR symbol_pair LIKE '%XPT%' OR symbol_pair LIKE '%XPD%'")
-            cur.execute("DELETE FROM smc_telemetry WHERE symbol_pair LIKE '%XAU%' OR symbol_pair LIKE '%XAG%' OR symbol_pair LIKE '%XPT%' OR symbol_pair LIKE '%XPD%'")
+            cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (symbol LIKE '%%XAU%%' OR symbol LIKE '%%XAG%%' OR symbol LIKE '%%XPT%%' OR symbol LIKE '%%XPD%%')", (login_val,))
+            cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%XAU%%' OR symbol_pair LIKE '%%XAG%%' OR symbol_pair LIKE '%%XPT%%' OR symbol_pair LIKE '%%XPD%%')", (login_val,))
+            cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (symbol_pair LIKE '%%XAU%%' OR symbol_pair LIKE '%%XAG%%' OR symbol_pair LIKE '%%XPT%%' OR symbol_pair LIKE '%%XPD%%')", (login_val,))
 
         if not indices_enabled:
-            cur.execute("DELETE FROM fvg_zones WHERE symbol LIKE '%US30%' OR symbol LIKE '%DJ30%' OR symbol LIKE '%WS30%' OR symbol LIKE '%NAS100%' OR symbol LIKE '%US100%' OR symbol LIKE '%NDX%' OR symbol LIKE '%US500%' OR symbol LIKE '%GER30%' OR symbol LIKE '%UK100%' OR symbol LIKE '%USTEC%'")
-            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%US30%' OR symbol_pair LIKE '%DJ30%' OR symbol_pair LIKE '%WS30%' OR symbol_pair LIKE '%NAS100%' OR symbol_pair LIKE '%US100%' OR symbol_pair LIKE '%NDX%' OR symbol_pair LIKE '%US500%' OR symbol_pair LIKE '%GER30%' OR symbol_pair LIKE '%UK100%' OR symbol_pair LIKE '%USTEC%'")
-            cur.execute("DELETE FROM smc_telemetry WHERE symbol_pair LIKE '%US30%' OR symbol_pair LIKE '%DJ30%' OR symbol_pair LIKE '%WS30%' OR symbol_pair LIKE '%NAS100%' OR symbol_pair LIKE '%US100%' OR symbol_pair LIKE '%NDX%' OR symbol_pair LIKE '%US500%' OR symbol_pair LIKE '%GER30%' OR symbol_pair LIKE '%UK100%' OR symbol_pair LIKE '%USTEC%'")
+            cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (symbol LIKE '%%US30%%' OR symbol LIKE '%%DJ30%%' OR symbol LIKE '%%WS30%%' OR symbol LIKE '%%NAS100%%' OR symbol LIKE '%%US100%%' OR symbol LIKE '%%NDX%%' OR symbol LIKE '%%US500%%' OR symbol LIKE '%%GER30%%' OR symbol LIKE '%%UK100%%' OR symbol LIKE '%%USTEC%%')", (login_val,))
+            cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%US30%%' OR symbol_pair LIKE '%%DJ30%%' OR symbol_pair LIKE '%%WS30%%' OR symbol_pair LIKE '%%NAS100%%' OR symbol_pair LIKE '%%US100%%' OR symbol_pair LIKE '%%NDX%%' OR symbol_pair LIKE '%%US500%%' OR symbol_pair LIKE '%%GER30%%' OR symbol_pair LIKE '%%UK100%%' OR symbol_pair LIKE '%%USTEC%%')", (login_val,))
+            cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (symbol_pair LIKE '%%US30%%' OR symbol_pair LIKE '%%DJ30%%' OR symbol_pair LIKE '%%WS30%%' OR symbol_pair LIKE '%%NAS100%%' OR symbol_pair LIKE '%%US100%%' OR symbol_pair LIKE '%%NDX%%' OR symbol_pair LIKE '%%US500%%' OR symbol_pair LIKE '%%GER30%%' OR symbol_pair LIKE '%%UK100%%' OR symbol_pair LIKE '%%USTEC%%')", (login_val,))
 
-        # Keep indices strictly limited to US30 and NAS100 (purge retired US500/SPX entries)
-        cur.execute("DELETE FROM fvg_zones WHERE symbol LIKE '%US500%' OR symbol LIKE '%SPX%'")
-        cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%US500%' OR symbol_pair LIKE '%SPX%'")
-        cur.execute("DELETE FROM smc_telemetry WHERE symbol_pair LIKE '%US500%' OR symbol_pair LIKE '%SPX%'")
+        cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (symbol LIKE '%%US500%%' OR symbol LIKE '%%SPX%%')", (login_val,))
+        cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%US500%%' OR symbol_pair LIKE '%%SPX%%')", (login_val,))
+        cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (symbol_pair LIKE '%%US500%%' OR symbol_pair LIKE '%%SPX%%')", (login_val,))
 
         if not stocks_enabled:
-            cur.execute("DELETE FROM fvg_zones WHERE symbol LIKE '%AAPL%' OR symbol LIKE '%MSFT%' OR symbol LIKE '%GOOGL%' OR symbol LIKE '%TSLA%' OR symbol LIKE '%NVDA%' OR symbol LIKE '%AMD%' OR symbol LIKE '%META%' OR symbol LIKE '%AMZN%'")
-            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%AAPL%' OR symbol_pair LIKE '%MSFT%' OR symbol_pair LIKE '%GOOGL%' OR symbol_pair LIKE '%TSLA%' OR symbol_pair LIKE '%NVDA%' OR symbol_pair LIKE '%AMD%' OR symbol_pair LIKE '%META%' OR symbol_pair LIKE '%AMZN%'")
-            cur.execute("DELETE FROM smc_telemetry WHERE symbol_pair LIKE '%AAPL%' OR symbol_pair LIKE '%MSFT%' OR symbol_pair LIKE '%GOOGL%' OR symbol_pair LIKE '%TSLA%' OR symbol_pair LIKE '%NVDA%' OR symbol_pair LIKE '%AMD%' OR symbol_pair LIKE '%META%' OR symbol_pair LIKE '%AMZN%'")
+            cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (symbol LIKE '%%AAPL%%' OR symbol LIKE '%%MSFT%%' OR symbol LIKE '%%GOOGL%%' OR symbol LIKE '%%TSLA%%' OR symbol LIKE '%%NVDA%%' OR symbol LIKE '%%AMD%%' OR symbol LIKE '%%META%%' OR symbol LIKE '%%AMZN%%')", (login_val,))
+            cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%AAPL%%' OR symbol_pair LIKE '%%MSFT%%' OR symbol_pair LIKE '%%GOOGL%%' OR symbol_pair LIKE '%%TSLA%%' OR symbol_pair LIKE '%%NVDA%%' OR symbol_pair LIKE '%%AMD%%' OR symbol_pair LIKE '%%META%%' OR symbol_pair LIKE '%%AMZN%%')", (login_val,))
+            cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (symbol_pair LIKE '%%AAPL%%' OR symbol_pair LIKE '%%MSFT%%' OR symbol_pair LIKE '%%GOOGL%%' OR symbol_pair LIKE '%%TSLA%%' OR symbol_pair LIKE '%%NVDA%%' OR symbol_pair LIKE '%%AMD%%' OR symbol_pair LIKE '%%META%%' OR symbol_pair LIKE '%%AMZN%%')", (login_val,))
 
         conn.commit()
         cur.close()
@@ -735,18 +975,24 @@ def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indic
         if conn:
             conn.close()
 
-def purge_all_broker_telemetry():
-    """Clears cross-broker zones, scanner telemetry, and SMC sequence tables on MT5 account/server switch."""
+def purge_all_broker_telemetry(login_id=None):
+    """Clears zones, scanner telemetry, and SMC sequence tables for THIS account login only."""
+    login_val = resolve_active_login(login_id)
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("DELETE FROM fvg_zones")
-        cur.execute("DELETE FROM scanned_assets")
-        cur.execute("DELETE FROM smc_telemetry")
+        if login_val > 0:
+            cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s", (login_val,))
+            cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s", (login_val,))
+            cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s", (login_val,))
+        else:
+            cur.execute("DELETE FROM fvg_zones")
+            cur.execute("DELETE FROM scanned_assets")
+            cur.execute("DELETE FROM smc_telemetry")
         conn.commit()
         cur.close()
-        print("🧹 [BROKER CACHE PURGE] Cleared stale fvg_zones, scanned_assets, and smc_telemetry across account switch.")
+        print(f"🧹 [BROKER CACHE PURGE] Cleared stale telemetry for account #{login_val}.")
     except Exception as e:
         print(f"Error purging broker telemetry: {e}")
         if conn:
@@ -755,8 +1001,9 @@ def purge_all_broker_telemetry():
         if conn:
             conn.close()
 
-def purge_symbol_telemetry(symbol: str, symbol_pair: str = None):
-    """Deletes stale zones/telemetry for an instrument not offered on the active broker account."""
+def purge_symbol_telemetry(symbol: str, symbol_pair: str = None, login_id=None):
+    """Deletes stale zones/telemetry for an instrument scoped to login_id."""
+    login_val = resolve_active_login(login_id) or 530316
     conn = None
     try:
         conn = get_connection()
@@ -767,10 +1014,10 @@ def purge_symbol_telemetry(symbol: str, symbol_pair: str = None):
             alias_list = SYMBOL_ALIASES.get(sym_u, [sym_u])
             for alias_tok in alias_list:
                 sym_like = f"%{alias_tok}%"
-                cur.execute("DELETE FROM fvg_zones WHERE UPPER(symbol) = %s OR UPPER(symbol) LIKE %s", (alias_tok, sym_like))
+                cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (UPPER(symbol) = %s OR UPPER(symbol) LIKE %s)", (login_val, alias_tok, sym_like))
         if symbol_pair:
-            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s", (symbol_pair,))
-            cur.execute("DELETE FROM smc_telemetry WHERE symbol_pair = %s", (symbol_pair,))
+            cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND symbol_pair = %s", (login_val, symbol_pair))
+            cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND symbol_pair = %s", (login_val, symbol_pair))
         conn.commit()
         cur.close()
     except Exception as e:
@@ -781,11 +1028,14 @@ def purge_symbol_telemetry(symbol: str, symbol_pair: str = None):
         if conn:
             conn.close()
 
-def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price=None, sl=None, tp=None, signal_lots=None, execution_mode=None, signal_status=None):
-    """Logs a generated mathematical signal with exact entry, sl, tp, lots, and mode. Returns the signal ID."""
+def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price=None, sl=None, tp=None, signal_lots=None, execution_mode=None, signal_status=None, mt5_login=None, account_label=None):
+    """Logs a generated signal tagged with its owning mt5_login and account_label. Returns signal ID."""
+    login_val, resolved_lbl, _, _ = get_account_branding(mt5_login)
+    eff_login = login_val if login_val > 0 else None
+    eff_lbl = account_label or (resolved_lbl if eff_login else None)
     query = """
-        INSERT INTO signals (symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price, sl, tp, signal_lots, execution_mode, signal_status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO signals (symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price, sl, tp, signal_lots, execution_mode, signal_status, mt5_login, account_label)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id
     """
     conn = None
@@ -804,6 +1054,8 @@ def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, 
             float(signal_lots) if signal_lots is not None else None,
             str(execution_mode) if execution_mode else None,
             str(signal_status) if signal_status else None,
+            eff_login,
+            eff_lbl,
         ))
         row = cur.fetchone()
         conn.commit()
@@ -818,22 +1070,34 @@ def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, 
             conn.close()
     return None
 
-def get_open_signal_only_trades(lookback_hours=48):
-    """Fetches Signal-Only entries awaiting SL/TP resolution within lookback window."""
-    query = """
-        SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode
-        FROM signals
-        WHERE signal_status = 'OPEN'
-          AND sl IS NOT NULL
-          AND tp IS NOT NULL
-          AND timestamp >= (CURRENT_TIMESTAMP - (%s || ' hours')::INTERVAL)
-        ORDER BY timestamp ASC
-    """
+def get_open_signal_only_trades(lookback_hours=48, login_id=None):
+    """Fetches Signal-Only entries awaiting SL/TP resolution scoped cleanly to login_id."""
+    login_val = resolve_active_login(login_id)
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute(query, (str(int(lookback_hours)),))
+        if login_val > 0:
+            cur.execute("""
+                SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode
+                FROM signals
+                WHERE signal_status = 'OPEN'
+                  AND sl IS NOT NULL
+                  AND tp IS NOT NULL
+                  AND mt5_login = %s
+                  AND timestamp >= (CURRENT_TIMESTAMP - (%s || ' hours')::INTERVAL)
+                ORDER BY timestamp ASC
+            """, (login_val, str(int(lookback_hours))))
+        else:
+            cur.execute("""
+                SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode
+                FROM signals
+                WHERE signal_status = 'OPEN'
+                  AND sl IS NOT NULL
+                  AND tp IS NOT NULL
+                  AND timestamp >= (CURRENT_TIMESTAMP - (%s || ' hours')::INTERVAL)
+                ORDER BY timestamp ASC
+            """, (str(int(lookback_hours)),))
         rows = cur.fetchall()
         cur.close()
         return rows
@@ -876,11 +1140,10 @@ def close_signal_only_trade(signal_id, status, close_price=None, simulated_profi
         if conn:
             conn.close()
 
-def send_discord_message(content):
-    """Sends a general plain text message or embed to the Discord Webhook."""
-    import os
+def send_discord_message(content, login_id=None):
+    """Sends a general plain text message or embed to the Discord Webhook (per-login optional)."""
     import requests
-    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    webhook_url = get_discord_webhook_url(login_id)
     if not webhook_url:
         return False
     try:
@@ -891,17 +1154,10 @@ def send_discord_message(content):
         print(f"Error sending general Discord notification: {e}")
         return False
 
-def log_trade_entry(ticket, symbol, order_type, lots, entry_price, entry_time, comment="", signal_id=None, sl=0.0, tp=0.0, mt5_login=None):
-    """Logs the entry of a trade."""
-    login_val = int(mt5_login) if mt5_login else None
-    if login_val is None:
-        try:
-            import MetaTrader5 as mt5
-            acc_info = mt5.account_info()
-            if acc_info and getattr(acc_info, "login", 0):
-                login_val = int(acc_info.login)
-        except Exception:
-            pass
+def log_trade_entry(ticket, symbol, order_type, lots, entry_price, entry_time, comment="", signal_id=None, sl=0.0, tp=0.0, mt5_login=None, suppress_discord=False):
+    """Logs the entry of a trade isolated to its mt5_login."""
+    login_val = resolve_active_login(mt5_login)
+    eff_login = login_val if login_val > 0 else None
 
     query = """
         INSERT INTO trades (ticket, symbol, order_type, lots, entry_price, entry_time, status, comment, signal_id, sl, tp, mt5_login)
@@ -922,55 +1178,53 @@ def log_trade_entry(ticket, symbol, order_type, lots, entry_price, entry_time, c
     try:
         conn = get_connection()
         cur = conn.cursor()
-        if login_val is None:
-            try:
-                cur.execute("SELECT mt5_login FROM bot_state WHERE id = 1")
-                bs_row = cur.fetchone()
-                if bs_row and bs_row[0]:
-                    login_val = int(bs_row[0])
-            except Exception:
-                pass
         cur.execute(query, (
             int(ticket), symbol, order_type,
             float(lots), float(entry_price), entry_time, comment,
             int(signal_id) if signal_id is not None else None,
             float(sl) if sl else None,
             float(tp) if tp else None,
-            login_val
+            eff_login
         ))
         conn.commit()
         cur.close()
 
-        # Send Discord OPEN position notification
-        time_str = format_pkt_time(entry_time, "%Y-%m-%d %I:%M:%S %p")
-        open_msg = (
-            f"🚀 **JANE STREET POSITION OPENED** 🚀\n\n"
-            f"🎫 **Ticket:** `{ticket}`\n"
-            f"💱 **Symbol:** `{symbol}` ({order_type} {float(lots):.2f} lots)\n"
-            f"📥 **Entry Price:** `{float(entry_price):.5f}`\n"
-            f"⏱ **Open Time:** `{time_str}`\n"
-            f"📝 **Comment:** `{comment}`\n"
-        )
-        send_discord_message(open_msg)
+        if not suppress_discord:
+            _, _, _, acct_banner = get_account_branding(eff_login)
+            time_str = format_pkt_time(entry_time, "%Y-%m-%d %I:%M:%S %p")
+            open_msg = (
+                f"{acct_banner}\n"
+                f"🚀 **JANE STREET POSITION OPENED** 🚀\n\n"
+                f"🎫 **Ticket:** `{ticket}`\n"
+                f"💱 **Symbol:** `{symbol}` ({order_type} {float(lots):.2f} lots)\n"
+                f"📥 **Entry Price:** `{float(entry_price):.5f}`\n"
+                f"⏱ **Open Time:** `{time_str}`\n"
+                f"📝 **Comment:** `{comment}`\n"
+            )
+            send_discord_message(open_msg, login_id=eff_login)
     except Exception as e:
         print(f"Error logging trade entry: {e}")
     finally:
         if conn:
             conn.close()
 
-def get_open_trades_count(symbol=None):
-    """Returns the number of currently open trades in the database."""
+def get_open_trades_count(symbol=None, login_id=None):
+    """Returns the number of currently open trades in the database for login_id."""
+    login_val = resolve_active_login(login_id)
     query = "SELECT COUNT(*) FROM trades WHERE status = 'OPEN'"
-    params = ()
+    params = []
+    if login_val > 0:
+        query += " AND mt5_login = %s"
+        params.append(login_val)
     if symbol:
         query += " AND symbol = %s"
-        params = (symbol,)
+        params.append(symbol)
     conn = None
     count = 0
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute(query, params)
+        cur.execute(query, tuple(params))
         count = cur.fetchone()[0]
         cur.close()
     except Exception as e:
@@ -980,13 +1234,13 @@ def get_open_trades_count(symbol=None):
             conn.close()
     return count
 
-def log_trade_exit(ticket, close_price, profit, close_time):
-    """Updates a trade when it is closed and sends a Discord exit notification."""
+def log_trade_exit(ticket, close_price, profit, close_time, suppress_discord=False):
+    """Updates a trade when it is closed and sends a Discord exit notification with account badge."""
     query = """
         UPDATE trades
         SET close_price = %s, profit = %s, close_time = %s, status = 'CLOSED'
         WHERE ticket = %s
-        RETURNING symbol, order_type, lots, entry_price
+        RETURNING symbol, order_type, lots, entry_price, mt5_login
     """
     conn = None
     try:
@@ -1003,6 +1257,8 @@ def log_trade_exit(ticket, close_price, profit, close_time):
         symbol_str = row[0] if row else "N/A"
         dir_str = row[1] if row else "TRADE"
         lots_val = float(row[2]) if row else 0.0
+        trade_login = int(row[4]) if (row and len(row) > 4 and row[4] is not None) else resolve_active_login()
+        _, _, _, acct_banner = get_account_branding(trade_login)
         
         pnl_val = float(profit)
         pnl_emoji = "🟢" if pnl_val >= 0 else "🔴"
@@ -1010,19 +1266,20 @@ def log_trade_exit(ticket, close_price, profit, close_time):
         close_time_str = format_pkt_time(close_time_utc, "%Y-%m-%d %I:%M:%S %p")
         
         print("================================================================================")
-        print(f"🏁 [TRADE CLOSED] Symbol: {symbol_str} | Ticket #{ticket} | Close Price: {close_price} | Realized PnL: {pnl_sign}${pnl_val:.2f} USD {pnl_emoji}")
+        print(f"🏁 [TRADE CLOSED | #{trade_login}] Symbol: {symbol_str} | Ticket #{ticket} | Close Price: {close_price} | Realized PnL: {pnl_sign}${pnl_val:.2f} USD {pnl_emoji}")
         print("================================================================================")
         
-        # Send Discord exit notification
-        disc_msg = (
-            f"🏁 **JANE STREET POSITION CLOSED** 🏁\n\n"
-            f"🎫 **Ticket:** `{ticket}`\n"
-            f"💱 **Symbol:** `{symbol_str}` ({dir_str} {lots_val:.2f} lots)\n"
-            f"💵 **Close Price:** `{close_price:.5f}`\n"
-            f"💰 **Realized PnL:** `{pnl_sign}${pnl_val:.2f} USD` {pnl_emoji}\n"
-            f"⏱ **Close Time:** `{close_time_str}`\n"
-        )
-        send_discord_message(disc_msg)
+        if not suppress_discord:
+            disc_msg = (
+                f"{acct_banner}\n"
+                f"🏁 **JANE STREET POSITION CLOSED** 🏁\n\n"
+                f"🎫 **Ticket:** `{ticket}`\n"
+                f"💱 **Symbol:** `{symbol_str}` ({dir_str} {lots_val:.2f} lots)\n"
+                f"💵 **Close Price:** `{close_price:.5f}`\n"
+                f"💰 **Realized PnL:** `{pnl_sign}${pnl_val:.2f} USD` {pnl_emoji}\n"
+                f"⏱ **Close Time:** `{close_time_str}`\n"
+            )
+            send_discord_message(disc_msg, login_id=trade_login)
     except Exception as e:
         print(f"Error logging trade exit: {e}")
     finally:
@@ -1067,11 +1324,12 @@ def update_daily_metrics(date_obj, start_equity, current_equity, max_dd, trades_
     except Exception as e:
         print(f"Error updating daily metrics: {e}")
 
-def update_scanned_asset(symbol_pair, price_a, price_b, win_rate, z_score, action):
+def update_scanned_asset(symbol_pair, price_a, price_b, win_rate, z_score, action, login_id=None):
+    login_val = resolve_active_login(login_id) or 530316
     query = """
-        INSERT INTO scanned_assets (symbol_pair, price_a, price_b, win_rate, z_score, action, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-        ON CONFLICT (symbol_pair) DO UPDATE
+        INSERT INTO scanned_assets (mt5_login, symbol_pair, price_a, price_b, win_rate, z_score, action, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        ON CONFLICT (mt5_login, symbol_pair) DO UPDATE
         SET price_a = EXCLUDED.price_a,
             price_b = EXCLUDED.price_b,
             win_rate = EXCLUDED.win_rate,
@@ -1084,7 +1342,7 @@ def update_scanned_asset(symbol_pair, price_a, price_b, win_rate, z_score, actio
         conn = get_connection()
         cur = conn.cursor()
         cur.execute(query, (
-            symbol_pair,
+            login_val, symbol_pair,
             float(price_a), float(price_b),
             float(win_rate), float(z_score),
             action
@@ -1189,13 +1447,23 @@ def reset_database_metrics_for_new_account(login_id, equity):
                 ON CONFLICT (trading_date, mt5_login) DO NOTHING
             """, (today, login_val, daily_start_eq, current_equity_val))
 
-        # Update main bot_state table with restored account values
+        # Update bot_state row strictly for THIS login (never touches other running accounts!)
+        cur.execute("SELECT id FROM bot_state WHERE mt5_login = %s LIMIT 1", (login_val,))
+        if not cur.fetchone():
+            conn.commit()
+            cur.close()
+            conn.close()
+            conn = None
+            ensure_bot_state_for_login(login_val, initial_balance=initial_balance_val)
+            conn = get_connection()
+            cur = conn.cursor()
+
         cur.execute("""
             UPDATE bot_state 
-            SET initial_balance = %s, max_equity_peak = %s, mt5_login = %s, equity = %s, 
+            SET initial_balance = %s, max_equity_peak = %s, equity = %s, 
                 drawdown_percent = %s, trades_today = %s, overall_drawdown = %s, updated_at = CURRENT_TIMESTAMP 
-            WHERE id = 1
-        """, (initial_balance_val, max_equity_peak_val, login_val, current_equity_val, daily_max_dd, trades_cnt, overall_drawdown_val))
+            WHERE mt5_login = %s
+        """, (initial_balance_val, max_equity_peak_val, current_equity_val, daily_max_dd, trades_cnt, overall_drawdown_val, login_val))
 
         print(f"Restored/Synced account {login_val}: Initial=${initial_balance_val:.2f}, Peak=${max_equity_peak_val:.2f}, OverallDD={overall_drawdown_val:.2f}%, DailyDD={daily_max_dd:.2f}%, TradesToday={trades_cnt}")
 
@@ -1219,20 +1487,27 @@ def reset_database_metrics_for_new_account(login_id, equity):
 
 
 
-def update_bot_volatility_toggles(vol_enabled: bool, knife_enabled: bool):
+def update_bot_volatility_toggles(vol_enabled: bool, knife_enabled: bool, login_id=None):
     """
-    Updates volatility_filter_enabled and knife_protection_enabled in bot_state table
-    when Auto-Adaptive Market Volatility Detector (AAMD) triggers on a market spike.
+    Updates volatility_filter_enabled and knife_protection_enabled in bot_state table for login_id.
     """
+    login_val = resolve_active_login(login_id)
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("""
-            UPDATE bot_state 
-            SET volatility_filter_enabled = %s, knife_protection_enabled = %s, updated_at = CURRENT_TIMESTAMP 
-            WHERE id = 1
-        """, (bool(vol_enabled), bool(knife_enabled)))
+        if login_val > 0:
+            cur.execute("""
+                UPDATE bot_state 
+                SET volatility_filter_enabled = %s, knife_protection_enabled = %s, updated_at = CURRENT_TIMESTAMP 
+                WHERE mt5_login = %s
+            """, (bool(vol_enabled), bool(knife_enabled), login_val))
+        else:
+            cur.execute("""
+                UPDATE bot_state 
+                SET volatility_filter_enabled = %s, knife_protection_enabled = %s, updated_at = CURRENT_TIMESTAMP 
+                WHERE id = (SELECT MIN(id) FROM bot_state)
+            """, (bool(vol_enabled), bool(knife_enabled)))
         conn.commit()
         cur.close()
     except Exception as e:
@@ -1259,21 +1534,23 @@ def update_smc_telemetry(
     s6_status: str = "FAIL ⚪",
     s7_status: str = "FAIL ⚪",
     s8_status: str = "FAIL ⚪",
-    s9_status: str = "FAIL ⚪"
+    s9_status: str = "FAIL ⚪",
+    login_id=None
 ):
-    """Upserts real-time 9-step Pure SMC telemetry for web dashboard HUD visualization."""
+    """Upserts real-time 9-step Pure SMC telemetry scoped by (mt5_login, symbol_pair)."""
+    login_val = resolve_active_login(login_id) or 530316
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
         cur.execute("""
             INSERT INTO smc_telemetry (
-                symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
+                mt5_login, symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
                 fvg_status, fvg_bounds_json, rejection_status, action, retest_status, 
                 s6_status, s7_status, s8_status, s9_status, updated_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (symbol_pair) DO UPDATE SET
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (mt5_login, symbol_pair) DO UPDATE SET
                 m15_bias = EXCLUDED.m15_bias,
                 sweep_status = EXCLUDED.sweep_status,
                 sweep_price = EXCLUDED.sweep_price,
@@ -1290,7 +1567,7 @@ def update_smc_telemetry(
                 s9_status = EXCLUDED.s9_status,
                 updated_at = CURRENT_TIMESTAMP
         """, (
-            symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
+            login_val, symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
             fvg_status, fvg_bounds_json, rejection_status, action, retest_status, 
             s6_status, s7_status, s8_status, s9_status
         ))
@@ -1303,29 +1580,50 @@ def update_smc_telemetry(
         if conn:
             conn.close()
 
-def get_smc_telemetry(symbol_pair: str) -> dict:
-    """Fetches latest 9-step Pure SMC telemetry for chart overlay and HUD widget."""
+def get_smc_telemetry(symbol_pair: str, login_id=None) -> dict:
+    """Fetches latest 9-step Pure SMC telemetry scoped by login_id."""
+    login_val = resolve_active_login(login_id)
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("""
-            SELECT symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
-                   fvg_status, fvg_bounds_json, rejection_status, action, updated_at,
-                   retest_status, s6_status, s7_status, s8_status, s9_status
-            FROM smc_telemetry
-            WHERE symbol_pair = %s OR symbol_pair ILIKE %s
-            ORDER BY updated_at DESC LIMIT 1
-        """, (symbol_pair, f"%{symbol_pair}%"))
-        row = cur.fetchone()
-        if not row:
+        if login_val > 0:
             cur.execute("""
                 SELECT symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
                        fvg_status, fvg_bounds_json, rejection_status, action, updated_at,
                        retest_status, s6_status, s7_status, s8_status, s9_status
                 FROM smc_telemetry
+                WHERE mt5_login = %s AND (symbol_pair = %s OR symbol_pair ILIKE %s)
                 ORDER BY updated_at DESC LIMIT 1
-            """)
+            """, (login_val, symbol_pair, f"%{symbol_pair}%"))
+        else:
+            cur.execute("""
+                SELECT symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
+                       fvg_status, fvg_bounds_json, rejection_status, action, updated_at,
+                       retest_status, s6_status, s7_status, s8_status, s9_status
+                FROM smc_telemetry
+                WHERE symbol_pair = %s OR symbol_pair ILIKE %s
+                ORDER BY updated_at DESC LIMIT 1
+            """, (symbol_pair, f"%{symbol_pair}%"))
+        row = cur.fetchone()
+        if not row:
+            if login_val > 0:
+                cur.execute("""
+                    SELECT symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
+                           fvg_status, fvg_bounds_json, rejection_status, action, updated_at,
+                           retest_status, s6_status, s7_status, s8_status, s9_status
+                    FROM smc_telemetry
+                    WHERE mt5_login = %s
+                    ORDER BY updated_at DESC LIMIT 1
+                """, (login_val,))
+            else:
+                cur.execute("""
+                    SELECT symbol_pair, m15_bias, sweep_status, sweep_price, choch_status, choch_price, 
+                           fvg_status, fvg_bounds_json, rejection_status, action, updated_at,
+                           retest_status, s6_status, s7_status, s8_status, s9_status
+                    FROM smc_telemetry
+                    ORDER BY updated_at DESC LIMIT 1
+                """)
             row = cur.fetchone()
         cur.close()
         if row:
@@ -1390,9 +1688,10 @@ def get_mt5_accounts():
     try:
         cur = conn.cursor()
         cur.execute("""
-            SELECT id, login, server, account_name, account_type, is_active, balance, equity, currency, company, updated_at
+            SELECT id, login, server, account_name, account_type, is_active, balance, equity, currency, company,
+                   updated_at, account_label, capital_usd, terminal_path
             FROM mt5_accounts
-            ORDER BY is_active DESC, updated_at DESC
+            ORDER BY capital_usd DESC NULLS LAST, is_active DESC, updated_at DESC
         """)
         rows = cur.fetchall()
         accounts = []
@@ -1408,7 +1707,10 @@ def get_mt5_accounts():
                 "equity": float(r[7] or 0.0),
                 "currency": r[8] or "USD",
                 "company": r[9] or "",
-                "updated_at": str(r[10]) if r[10] else ""
+                "updated_at": str(r[10]) if r[10] else "",
+                "account_label": r[11] or r[3] or f"MT5 #{r[1]}",
+                "capital_usd": float(r[12] or r[6] or 10000.0),
+                "terminal_path": r[13] or "",
             })
         cur.close()
         return accounts
@@ -1418,15 +1720,15 @@ def get_mt5_accounts():
     finally:
         if conn: conn.close()
 
-def save_or_update_mt5_account(login, server, password="", account_name="MT5 Account", account_type="DEMO", is_active=False, balance=0.0, equity=0.0, currency="USD", company=""):
+def save_or_update_mt5_account(login, server, password="", account_name="MT5 Account", account_type="DEMO", is_active=False, balance=0.0, equity=0.0, currency="USD", company="", account_label=None, capital_usd=None, terminal_path=None, deactivate_others=False):
     conn = get_connection()
     try:
         cur = conn.cursor()
-        if is_active:
+        if is_active and deactivate_others:
             cur.execute("UPDATE mt5_accounts SET is_active = FALSE WHERE is_active = TRUE AND login != %s", (int(login),))
         cur.execute("""
-            INSERT INTO mt5_accounts (login, server, password, account_name, account_type, is_active, balance, equity, currency, company, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+            INSERT INTO mt5_accounts (login, server, password, account_name, account_type, is_active, balance, equity, currency, company, account_label, capital_usd, terminal_path, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
             ON CONFLICT (login) DO UPDATE SET
                 server = EXCLUDED.server,
                 password = CASE WHEN EXCLUDED.password IS NOT NULL AND EXCLUDED.password != '' THEN EXCLUDED.password ELSE mt5_accounts.password END,
@@ -1437,8 +1739,15 @@ def save_or_update_mt5_account(login, server, password="", account_name="MT5 Acc
                 equity = EXCLUDED.equity,
                 currency = EXCLUDED.currency,
                 company = EXCLUDED.company,
+                account_label = COALESCE(NULLIF(EXCLUDED.account_label, ''), mt5_accounts.account_label),
+                capital_usd = COALESCE(NULLIF(EXCLUDED.capital_usd, 0), mt5_accounts.capital_usd),
+                terminal_path = COALESCE(NULLIF(EXCLUDED.terminal_path, ''), mt5_accounts.terminal_path),
                 updated_at = CURRENT_TIMESTAMP
-        """, (int(login), server, password, account_name, account_type, is_active, float(balance), float(equity), currency, company))
+        """, (
+            int(login), server, password, account_name, account_type, is_active,
+            float(balance), float(equity), currency, company,
+            account_label, float(capital_usd) if capital_usd else None, terminal_path
+        ))
         conn.commit()
         cur.close()
     except Exception as e:
@@ -1446,11 +1755,15 @@ def save_or_update_mt5_account(login, server, password="", account_name="MT5 Acc
     finally:
         if conn: conn.close()
 
-def set_target_mt5_login(login: int):
+def set_target_mt5_login(login: int, for_login=None):
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("UPDATE bot_state SET target_login = %s WHERE id = 1", (int(login),))
+        scope_login = resolve_active_login(for_login)
+        if scope_login > 0:
+            cur.execute("UPDATE bot_state SET target_login = %s WHERE mt5_login = %s", (int(login), scope_login))
+        else:
+            cur.execute("UPDATE bot_state SET target_login = %s WHERE id = (SELECT MIN(id) FROM bot_state)", (int(login),))
         conn.commit()
         cur.close()
     except Exception as e:
@@ -1458,11 +1771,15 @@ def set_target_mt5_login(login: int):
     finally:
         if conn: conn.close()
 
-def get_target_mt5_login():
+def get_target_mt5_login(login_id=None):
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT target_login FROM bot_state WHERE id = 1")
+        scope_login = resolve_active_login(login_id)
+        if scope_login > 0:
+            cur.execute("SELECT target_login FROM bot_state WHERE mt5_login = %s LIMIT 1", (scope_login,))
+        else:
+            cur.execute("SELECT target_login FROM bot_state ORDER BY id ASC LIMIT 1")
         row = cur.fetchone()
         cur.close()
         return int(row[0]) if (row and row[0] is not None) else None
@@ -1472,11 +1789,15 @@ def get_target_mt5_login():
     finally:
         if conn: conn.close()
 
-def clear_target_mt5_login():
+def clear_target_mt5_login(login_id=None):
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("UPDATE bot_state SET target_login = NULL WHERE id = 1")
+        scope_login = resolve_active_login(login_id)
+        if scope_login > 0:
+            cur.execute("UPDATE bot_state SET target_login = NULL WHERE mt5_login = %s", (scope_login,))
+        else:
+            cur.execute("UPDATE bot_state SET target_login = NULL WHERE id = (SELECT MIN(id) FROM bot_state)")
         conn.commit()
         cur.close()
     except Exception as e:
@@ -1484,11 +1805,15 @@ def clear_target_mt5_login():
     finally:
         if conn: conn.close()
 
-def get_bot_running_state() -> bool:
+def get_bot_running_state(login_id=None) -> bool:
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("SELECT is_bot_running FROM bot_state WHERE id = 1")
+        scope_login = resolve_active_login(login_id)
+        if scope_login > 0:
+            cur.execute("SELECT is_bot_running FROM bot_state WHERE mt5_login = %s LIMIT 1", (scope_login,))
+        else:
+            cur.execute("SELECT is_bot_running FROM bot_state ORDER BY id ASC LIMIT 1")
         row = cur.fetchone()
         cur.close()
         return bool(row[0]) if (row and row[0] is not None) else True
@@ -1497,12 +1822,16 @@ def get_bot_running_state() -> bool:
     finally:
         if conn: conn.close()
 
-def set_bot_running_state(is_running: bool):
+def set_bot_running_state(is_running: bool, login_id=None):
     conn = get_connection()
     try:
         cur = conn.cursor()
+        scope_login = resolve_active_login(login_id)
         status_txt = "RUNNING (Active)" if is_running else "ENGINE STOPPED 🛑 (Standby)"
-        cur.execute("UPDATE bot_state SET is_bot_running = %s, system_status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = 1", (bool(is_running), status_txt))
+        if scope_login > 0:
+            cur.execute("UPDATE bot_state SET is_bot_running = %s, system_status = %s, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s", (bool(is_running), status_txt, scope_login))
+        else:
+            cur.execute("UPDATE bot_state SET is_bot_running = %s, system_status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = (SELECT MIN(id) FROM bot_state)", (bool(is_running), status_txt))
         conn.commit()
         cur.close()
     except Exception as e:

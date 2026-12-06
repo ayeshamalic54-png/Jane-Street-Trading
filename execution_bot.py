@@ -3,7 +3,7 @@ import datetime
 import logging
 import os
 import time
-from database import log_trade_entry, log_trade_exit, get_connection, utc_now_naive
+from database import log_trade_entry, log_trade_exit, get_connection, utc_now_naive, resolve_active_login, get_account_branding, send_discord_message
 
 logger = logging.getLogger("SMC_Forex_Bot")
 MAGIC_NUMBER = 992026           # Unique magic number for Jane Street system trades
@@ -266,8 +266,8 @@ def send_order(symbol, order_type, price, volume, sl, tp, comment, max_risk_usd=
             free_m = acc.margin_free if acc else 0.0
             req_m = mt5.order_calc_margin(request["action"], symbol, request["volume"], price) or 1.0
             if req_m > 0 and free_m > 0:
-                # If part of a 3-part trade (JS_TP1/2/3), use 26% of free margin per part (78% total), else 80% max margin per Blue Guardian rules
-                margin_fraction = 0.26 if "JS_TP" in str(comment) else 0.80
+                # 2-part split ("JS_TP") uses 39% per leg (78% combined); single/netting uses max 78% under Blue Guardian's 80% margin cap
+                margin_fraction = 0.39 if "JS_TP" in str(comment) else 0.78
                 scaled_vol = request["volume"] * (free_m * margin_fraction / req_m)
                 scaled_vol = max(min_vol, round(scaled_vol / step_vol) * step_vol)
                 scaled_vol = round(scaled_vol, 2)
@@ -545,6 +545,7 @@ def modify_position_sl(ticket, symbol, new_sl):
 
 
 _SPLIT_ROLE_BY_TICKET = {}
+_NETTING_TP1_TARGETS = {}
 
 
 def register_split_tickets(tp1_ticket=None, tp2_ticket=None):
@@ -556,6 +557,23 @@ def register_split_tickets(tp1_ticket=None, tp2_ticket=None):
         _SPLIT_ROLE_BY_TICKET[int(tp1_ticket)] = "TP1"
     if tp2_ticket:
         _SPLIT_ROLE_BY_TICKET[int(tp2_ticket)] = "TP2"
+
+
+def register_netting_tp1_target(ticket, symbol, tp1_price, tp1_lots, is_long, entry_price):
+    """Tracks a synthetic TP1 partial-close target for Netting MT5 accounts (1 MT5 position == 1 DB row)."""
+    global _NETTING_TP1_TARGETS
+    if not ticket or float(tp1_price or 0.0) <= 0 or float(tp1_lots or 0.0) <= 0:
+        return
+    if len(_NETTING_TP1_TARGETS) > 100:
+        _NETTING_TP1_TARGETS = dict(list(_NETTING_TP1_TARGETS.items())[-50:])
+    _NETTING_TP1_TARGETS[int(ticket)] = {
+        "symbol": str(symbol),
+        "tp1_price": float(tp1_price),
+        "tp1_lots": float(tp1_lots),
+        "is_long": bool(is_long),
+        "entry_price": float(entry_price),
+        "completed": False,
+    }
 
 
 def _get_ticket_role(pos) -> str:
@@ -572,9 +590,13 @@ def _get_ticket_role(pos) -> str:
     if tid in _SPLIT_ROLE_BY_TICKET:
         return _SPLIT_ROLE_BY_TICKET[tid]
     try:
+        login_val = resolve_active_login()
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("SELECT comment FROM trades WHERE ticket = %s LIMIT 1", (tid,))
+        if login_val > 0:
+            cur.execute("SELECT comment FROM trades WHERE ticket = %s AND mt5_login = %s LIMIT 1", (tid, login_val))
+        else:
+            cur.execute("SELECT comment FROM trades WHERE ticket = %s LIMIT 1", (tid,))
         row = cur.fetchone()
         cur.close()
         conn.close()
@@ -588,13 +610,92 @@ def _get_ticket_role(pos) -> str:
     return "SINGLE"
 
 
-def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_floating_profit=0.0, modify_fn=None):
+def manage_netting_tp1_partial_and_be(active_positions, modify_fn=None, login_id=None):
+    """
+    On Netting accounts (1 combined MT5 position), automatically closes 50% at TP1 price,
+    updates remaining volume in DB, promotes ticket role to TP2, and moves SL to Breakeven.
+    """
+    if not active_positions or not _NETTING_TP1_TARGETS:
+        return False
+
+    any_partial = False
+    active_by_ticket = {int(getattr(p, "ticket", 0) or 0): p for p in active_positions}
+    login_val = resolve_active_login(login_id)
+    _, _, _, acct_banner = get_account_branding(login_val)
+
+    for tid, target in list(_NETTING_TP1_TARGETS.items()):
+        pos = active_by_ticket.get(tid)
+        if pos is None:
+            _NETTING_TP1_TARGETS.pop(tid, None)
+            continue
+        if target.get("completed"):
+            continue
+
+        sym = str(getattr(pos, "symbol", target["symbol"]))
+        tick = mt5.symbol_info_tick(sym) if mt5 else None
+        if tick is None:
+            continue
+
+        curr_p = float(tick.bid if target["is_long"] else tick.ask)
+        tp1_p = float(target["tp1_price"])
+        hit_tp1 = (curr_p >= tp1_p) if target["is_long"] else (curr_p <= tp1_p)
+        if not hit_tp1:
+            continue
+
+        info = mt5.symbol_info(sym) if mt5 else None
+        min_vol = float(getattr(info, "volume_min", 0.01) or 0.01) if info else 0.01
+        pos_vol = float(getattr(pos, "volume", 0.0) or 0.0)
+        partial_vol = min(float(target["tp1_lots"]), round(pos_vol - min_vol, 2))
+        if partial_vol < min_vol or pos_vol <= min_vol:
+            target["completed"] = True
+            _SPLIT_ROLE_BY_TICKET[tid] = "TP2"
+            continue
+
+        closed_ok = close_position_by_ticket(sym, tid, partial_vol, check_closed=False)
+        if closed_ok:
+            target["completed"] = True
+            _SPLIT_ROLE_BY_TICKET[tid] = "TP2"
+            any_partial = True
+            rem_vol = max(min_vol, round(pos_vol - partial_vol, 2))
+            try:
+                conn = get_connection()
+                cur = conn.cursor()
+                if login_val > 0:
+                    cur.execute("UPDATE trades SET lots = %s, comment = 'JS_TP2_NETTING' WHERE ticket = %s AND mt5_login = %s", (rem_vol, tid, login_val))
+                else:
+                    cur.execute("UPDATE trades SET lots = %s, comment = 'JS_TP2_NETTING' WHERE ticket = %s", (rem_vol, tid))
+                conn.commit()
+                cur.close()
+                conn.close()
+            except Exception as e_db:
+                logger.warning(f"Failed updating netting partial volume in DB for #{tid}: {e_db}")
+
+            logger.info(f"💰 [NETTING TP1 PARTIAL CLOSED] {acct_banner} Ticket #{tid} ({sym}) | Closed {partial_vol:.2f} lots @ {curr_p:.5f} | Remaining: {rem_vol:.2f} lots -> Promoting SL to Breakeven")
+            try:
+                send_discord_message(
+                    f"{acct_banner}\n"
+                    f"💰 **[ TP1 PARTIAL BOOKED — 50% SECURED ]**\n"
+                    f"📊 **ASSET:** `{sym}` | **Ticket:** `#{tid}`\n"
+                    f"📦 **BOOKED:** `{partial_vol:.2f} Lots` @ `{curr_p:.5f}` | **Runner:** `{rem_vol:.2f} Lots` (SL Moving to BE 🛡️)",
+                    login_id=login_val,
+                )
+            except Exception:
+                pass
+
+    if any_partial:
+        refreshed = mt5.positions_get() if mt5 else active_positions
+        apply_pure_breakeven_guard(refreshed or active_positions, modify_fn=modify_fn, login_id=login_val)
+
+    return any_partial
+
+
+def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_floating_profit=0.0, modify_fn=None, login_id=None):
     """
     Post-TP1 & High-R Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation Guard):
     1. While JS_TP1 is still open on the same symbol, neither leg moves SL prematurely (TP1 hits cleanly).
     2. The moment JS_TP1 closes in profit (no longer in active_positions), JS_TP2 runner SL moves IMMEDIATELY
        to Entry +/- fee buffer cleanly (handling broker comment stripping & stops_level clamping).
-    3. Unsplit SINGLE fallback trades shift SL at >= BREAKEVEN_TRIGGER_PROFIT_USD ($72+ / ~1.4R+).
+    3. Unsplit SINGLE fallback trades shift SL proportionally at >= 1.4R+ ($72 on 10K / $180 on 25K).
     Returns True if any position currently sits risk-free at/past Breakeven SL.
     """
     if not active_positions:
@@ -602,7 +703,11 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
 
     import risk_safeguards
     is_be_enabled = getattr(risk_safeguards, "BREAKEVEN_GUARD_ENABLED", True)
-    be_trigger_usd = float(getattr(risk_safeguards, "BREAKEVEN_TRIGGER_PROFIT_USD", 72.0))
+    risk_prof = risk_safeguards.get_account_risk_profile(login_id)
+    be_trigger_usd = float(risk_prof["be_trigger_usd"])
+    acct_scale = float(risk_prof["scale"])
+    acct_banner = risk_prof["banner"]
+    acct_login = risk_prof["login"]
     gold_buf = float(getattr(risk_safeguards, "BREAKEVEN_GOLD_BUFFER", 0.25))
     fx_buf = float(getattr(risk_safeguards, "BREAKEVEN_FX_BUFFER", 0.00020))
     is_stag_enabled = bool(getattr(risk_safeguards, "STAGNATION_GUARD_ENABLED", False))
@@ -649,8 +754,8 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
         pos_type = int(getattr(p, "type", 0))
         is_buy = (pos_type == getattr(mt5, "ORDER_TYPE_BUY", 0))
 
-        # High-R (~1.40R+) threshold prevents 1:1R ($50) premature stopouts on normal structural retests
-        eff_be_trigger = max(be_trigger_usd, 72.0) if (is_metals or is_indices) else be_trigger_usd
+        # Proportional High-R (~1.40R+) fallback threshold ($72 on 10K, $180 on 25K)
+        eff_be_trigger = max(be_trigger_usd, round(72.0 * acct_scale, 2)) if (is_metals or is_indices) else be_trigger_usd
 
         if is_buy:
             target_sl = round(entry_p + be_buf, digits)
@@ -675,7 +780,7 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
             and pos_profit >= 0.50
         )
 
-        # Unsplit single trades move to BE only at High-R ($72+ / ~1.40R+)
+        # Unsplit single trades move to BE only at proportional High-R ($72+ 10K / $180+ 25K)
         profit_hit = is_be_enabled and (pos_role == "SINGLE") and (
             pos_profit >= eff_be_trigger
             or floating_profit >= eff_be_trigger
@@ -701,9 +806,20 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
             if sl_modifier(p.ticket, sym, target_sl):
                 any_be_active = True
                 logger.info(
-                    f"🛡️ [PURE BREAKEVEN LOCKED 🟢] Ticket #{p.ticket} ({sym}) | {reason} | "
+                    f"🛡️ [PURE BREAKEVEN LOCKED 🟢] {acct_banner} Ticket #{p.ticket} ({sym}) | {reason} | "
                     f"SL moved ONCE to {target_sl:.{digits}f} (No Trailing — TP Untouched)"
                 )
+                try:
+                    send_discord_message(
+                        f"{acct_banner}\n"
+                        f"🛡️ **[ RISK-FREE BREAKEVEN LOCKED ]**\n"
+                        f"📊 **ASSET:** `{sym}` | **Ticket:** `#{p.ticket}`\n"
+                        f"📝 **TRIGGER:** `{reason}`\n"
+                        f"🔒 **NEW SL:** `{target_sl:.{digits}f}` *(Zero-Risk Runner Active)*",
+                        login_id=acct_login,
+                    )
+                except Exception:
+                    pass
 
     return any_be_active
 
@@ -745,17 +861,22 @@ def modify_sl_for_trade(symbol, new_sl):
                     err_msg = res.comment if res else "No response"
                     logger.error(f"Failed to modify SL for position ticket {pos.ticket}: {err_msg}")
 
-def check_closed_trades(symbol):
+def check_closed_trades(symbol, login_id=None):
     """
-    Checks if any open trades in the database have been closed in MT5.
-    Queries the MT5 history deals to log close price and profit to the database.
+    Checks if any open trades in the database have been closed in MT5 for the active account.
+    Queries MT5 history deals to log close price and profit strictly to that account.
     """
+    login_val = resolve_active_login(login_id)
+    _, _, _, acct_banner = get_account_branding(login_val)
     conn = None
     open_tickets = []
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("SELECT ticket FROM trades WHERE status = 'OPEN' AND symbol = %s", (symbol,))
+        if login_val > 0:
+            cur.execute("SELECT ticket FROM trades WHERE status = 'OPEN' AND symbol = %s AND mt5_login = %s", (symbol, login_val))
+        else:
+            cur.execute("SELECT ticket FROM trades WHERE status = 'OPEN' AND symbol = %s", (symbol,))
         open_tickets = [row[0] for row in cur.fetchall()]
         cur.close()
     except Exception as e:
@@ -777,7 +898,7 @@ def check_closed_trades(symbol):
     for ticket in open_tickets:
         if ticket not in active_tickets:
             # Trade is closed. Let's find exit deal details in MT5 history
-            logger.info(f"Detected closed trade ticket: {ticket}. Fetching details from MT5 history...")
+            logger.info(f"Detected closed trade ticket: {ticket} ({acct_banner}). Fetching details from MT5 history...")
             
             # Primary method: Get deals by position ID directly (timezone and date range independent)
             history_deals = mt5.history_deals_get(position=ticket)
@@ -820,7 +941,10 @@ def check_closed_trades(symbol):
                     try:
                         conn_db = get_connection()
                         cur_db = conn_db.cursor()
-                        cur_db.execute("SELECT entry_price, lots, order_type FROM trades WHERE ticket = %s", (int(ticket),))
+                        if login_val > 0:
+                            cur_db.execute("SELECT entry_price, lots, order_type FROM trades WHERE ticket = %s AND mt5_login = %s", (int(ticket), login_val))
+                        else:
+                            cur_db.execute("SELECT entry_price, lots, order_type FROM trades WHERE ticket = %s", (int(ticket),))
                         row = cur_db.fetchone()
                         cur_db.close()
                         conn_db.close()
@@ -833,14 +957,17 @@ def check_closed_trades(symbol):
                     except Exception as fe:
                         logger.error(f"Failed to calculate fallback MT5 profit: {fe}")
 
-            log_trade_exit(ticket, close_price, profit, close_time)
-            logger.info(f"Logged closed trade ticket {ticket} | Exit: {close_price:.5f} | Profit: ${profit:.2f}")
+            log_trade_exit(ticket, close_price, profit, close_time, login_id=login_val, suppress_discord=True)
+            logger.info(f"Logged closed trade ticket {ticket} ({acct_banner}) | Exit: {close_price:.5f} | Profit: ${profit:.2f}")
 
-            # Send Discord exit notification
+            # Send single unified Discord exit notification with account banner
             try:
                 conn_info = get_connection()
                 cur_info = conn_info.cursor()
-                cur_info.execute("SELECT symbol, order_type, lots, comment FROM trades WHERE ticket = %s", (int(ticket),))
+                if login_val > 0:
+                    cur_info.execute("SELECT symbol, order_type, lots, comment FROM trades WHERE ticket = %s AND mt5_login = %s", (int(ticket), login_val))
+                else:
+                    cur_info.execute("SELECT symbol, order_type, lots, comment FROM trades WHERE ticket = %s", (int(ticket),))
                 row_info = cur_info.fetchone()
                 cur_info.close()
                 conn_info.close()
@@ -850,6 +977,7 @@ def check_closed_trades(symbol):
                     pnl_word = "PROFIT" if profit >= 0 else "LOSS"
                     
                     disc_msg = (
+                        f"{acct_banner}\n"
                         f"⏹ **JANE STREET POSITION CLOSED** ⏹\n\n"
                         f"🎫 **Ticket:** `{ticket}`\n"
                         f"💱 **Symbol:** `{sym_name}` ({cmt})\n"
@@ -857,8 +985,7 @@ def check_closed_trades(symbol):
                         f"💵 **Exit Price:** `{close_price:.5f}`\n"
                         f"{pnl_emoji} **P&L:** **${profit:+.2f}** ({pnl_word})\n"
                     )
-                    from database import send_discord_message
-                    send_discord_message(disc_msg)
+                    send_discord_message(disc_msg, login_id=login_val)
             except Exception as e_disc:
                 logger.error(f"Error sending Discord exit message: {e_disc}")
 
@@ -878,7 +1005,7 @@ def get_filling_modes_for_symbol(symbol):
     return modes
 
 
-def close_position_by_ticket(symbol, ticket, volume_to_close):
+def close_position_by_ticket(symbol, ticket, volume_to_close, check_closed=True):
     """Closes a specific MT5 position by its ticket (fully or partially). Handles FOK/IOC/RETURN filling modes and market closed status."""
     mt5.symbol_select(symbol, True)
     positions = mt5.positions_get(ticket=int(ticket))
@@ -911,7 +1038,7 @@ def close_position_by_ticket(symbol, ticket, volume_to_close):
             conn.close()
             if row and row[0] == 'OPEN':
                 logger.info(f"Ticket {ticket} open in DB but missing in MT5. Marking as CLOSED.")
-                log_trade_exit(ticket, 0.0, 0.0, utc_now_naive())
+                log_trade_exit(ticket, 0.0, 0.0, utc_now_naive(), suppress_discord=True)
             return False
         
     pos = positions[0]
@@ -949,7 +1076,8 @@ def close_position_by_ticket(symbol, ticket, volume_to_close):
         res = mt5.order_send(request)
         if is_retcode_success(res):
             logger.info(f"🔴 [TRADE EXIT EXECUTED] Ticket #{ticket} | Symbol: {symbol} | Volume: {vol} Lots | Execution Mode: {mode}")
-            check_closed_trades(symbol)
+            if check_closed:
+                check_closed_trades(symbol)
             return True
         elif res and res.retcode in (10018, 10021): # Market is closed
             logger.warning(f"Market is closed for {symbol} (Ticket {ticket}). Deferring close until market reopens.")

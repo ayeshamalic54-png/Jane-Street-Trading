@@ -9,7 +9,7 @@ import time
 logger = logging.getLogger("SMC_Forex_Bot")
 
 def load_env():
-    """Loads env variables from a local .env file."""
+    """Loads env variables from a local .env file without clobbering explicit process overrides."""
     env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     if os.path.exists(env_path):
         with open(env_path, "r") as f:
@@ -23,39 +23,100 @@ def load_env():
                     val = parts[1].strip()
                     if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
                         val = val[1:-1]
-                    os.environ[key] = val
+                    if key not in os.environ or not os.environ[key]:
+                        os.environ[key] = val
 
-def initialize_mt5():
-    """Initializes MetaTrader 5 terminal and connection, performing login if credentials exist."""
+
+def initialize_mt5(login_override=None, password_override=None, server_override=None, terminal_path_override=None):
+    """
+    Initializes MetaTrader 5 terminal and connection for one specific worker login & terminal path.
+    Priority: explicit args -> BOT_MT5_* env vars -> DB mt5_accounts credentials -> .env MT5_* defaults.
+    """
     load_env()
-    terminal_path = "C:\\Program Files\\MetaTrader 5\\terminal64.exe"
-    
-    login = os.getenv("MT5_LOGIN")
-    password = os.getenv("MT5_PASSWORD")
-    server = os.getenv("MT5_SERVER")
-    
+    default_terminal = r"C:\Program Files\MetaTrader 5\terminal64.exe"
+    terminal_path = (
+        terminal_path_override
+        or os.getenv("BOT_MT5_TERMINAL_PATH")
+        or os.getenv("MT5_TERMINAL_PATH")
+        or default_terminal
+    )
+
+    login = (
+        login_override
+        or os.getenv("BOT_MT5_LOGIN")
+        or os.getenv("MT5_LOGIN")
+    )
+    password = password_override or os.getenv("BOT_MT5_PASSWORD") or os.getenv("MT5_PASSWORD")
+    server = server_override or os.getenv("BOT_MT5_SERVER") or os.getenv("MT5_SERVER")
+
+    # Fetch stored server / terminal_path / password from DB mt5_accounts when booting a secondary login worker
+    if login:
+        try:
+            import database
+            login_int_probe = int(login)
+            conn = database.get_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT server, password, terminal_path FROM mt5_accounts WHERE login = %s LIMIT 1",
+                (login_int_probe,),
+            )
+            row = cur.fetchone()
+            cur.close()
+            conn.close()
+            if row:
+                if not server and row[0]:
+                    server = str(row[0]).strip()
+                if (not password or os.getenv("BOT_MT5_LOGIN")) and row[1]:
+                    password = str(row[1])
+                if not terminal_path_override and not os.getenv("BOT_MT5_TERMINAL_PATH") and row[2]:
+                    terminal_path = str(row[2]).strip()
+        except Exception as e_db:
+            logger.warning(f"Could not lookup DB terminal config for MT5 login {login}: {e_db}")
+
+    if login and os.getenv(f"MT5_TERMINAL_{login}", "").strip():
+        terminal_path = os.getenv(f"MT5_TERMINAL_{login}").strip()
+
+    logger.info(f"MT5 Terminal Path Selected: {terminal_path} (Target Login: {login or 'ACTIVE'})")
+    if not os.path.exists(terminal_path):
+        logger.warning(f"⚠️ MT5 executable not found at {terminal_path}. Falling back to default {default_terminal} only if same account.")
+        if os.path.exists(default_terminal) and not os.getenv("BOT_MT5_TERMINAL_PATH"):
+            terminal_path = default_terminal
+
     if login and password and server:
         logger.info(f"Attempting programmatic login to Server: {server} Account: {login}...")
         try:
             login_int = int(login)
             if not mt5.initialize(path=terminal_path, login=login_int, password=password, server=server, timeout=60000):
-                logger.error(f"MT5 initialization and login failed. Error code: {mt5.last_error()}")
+                logger.error(f"MT5 initialization and login failed for {login}. Error code: {mt5.last_error()}")
                 sys.exit(1)
-            logger.info("Programmatic login successful!")
+            logger.info(f"Programmatic login successful for MT5 #{login_int}!")
         except ValueError:
-            logger.error("MT5_LOGIN in .env must be an integer account number.")
+            logger.error("MT5_LOGIN must be an integer account number.")
             sys.exit(1)
     else:
-        logger.info("Initializing MT5 using currently running terminal instance (no path or credentials provided)")
+        logger.info(f"Initializing MT5 using running terminal instance at {terminal_path}")
         if not mt5.initialize(path=terminal_path, timeout=60000):
             logger.error(f"MT5 initialization failed. Error code: {mt5.last_error()}")
             sys.exit(1)
-            
+
     acc_info = mt5.account_info()
     if acc_info is None:
         logger.error("Failed to retrieve account info. Ensure MT5 terminal is open and logged in.")
         sys.exit(1)
-        
+
+    if login:
+        try:
+            expected_login = int(login)
+            if int(acc_info.login) != expected_login:
+                logger.error(
+                    f"❌ [TERMINAL ISOLATION MISMATCH] Worker requested MT5 #{expected_login}, "
+                    f"but terminal {terminal_path} is logged into #{acc_info.login}! "
+                    f"Use a separate portable MT5 folder (e.g. C:\\MT5_25K_Guardian\\terminal64.exe) for simultaneous dual accounts."
+                )
+                sys.exit(1)
+        except ValueError:
+            pass
+
     logger.info("Successfully connected to MetaTrader 5 Terminal!")
     logger.info(f"Login: {acc_info.login} | Server: {acc_info.server} | Balance: ${acc_info.balance:.2f} | Equity: ${acc_info.equity:.2f}")
     return acc_info

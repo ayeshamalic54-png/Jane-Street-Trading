@@ -5,6 +5,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useState } from "react";
 import { cn, formatPktTime } from "@/lib/utils";
 import { TrendingUp, TrendingDown, Minus } from "lucide-react";
+import { useAccount } from "@/contexts/account-context";
 
 type Category = "all" | "forex" | "metals" | "stocks";
 
@@ -32,10 +33,11 @@ function formatPrice(price: number, category: string): string {
 
 export default function Markets() {
   const [category, setCategory] = useState<Category>("all");
+  const { selectedLogin } = useAccount();
 
   const { data: prices, isLoading, dataUpdatedAt } = useGetPrices(
     { category },
-    { query: { queryKey: getGetPricesQueryKey({ category }), refetchInterval: 10000 } }
+    { query: { queryKey: [...getGetPricesQueryKey({ category }), selectedLogin], refetchInterval: 10000 } }
   );
 
   const grouped: Record<string, typeof prices> = {};

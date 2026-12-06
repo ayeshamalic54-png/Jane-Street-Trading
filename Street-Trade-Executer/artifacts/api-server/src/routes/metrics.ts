@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
-import { dailyMetricsTable, tradesTable, botStateTable } from "@workspace/db";
-import { desc, eq, sql } from "drizzle-orm";
+import { dailyMetricsTable, tradesTable } from "@workspace/db";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { extractRequestLogin, getAccountBrandingMeta, resolveScopedBotState } from "../lib/accountScope";
 
 const router = Router();
 
@@ -55,22 +56,22 @@ interface ClosedSetup {
   comment: string;
 }
 
-async function loadClosedSetupsAndState(daysParam: number) {
+async function loadClosedSetupsAndState(daysParam: number, requestedLogin?: number | null) {
   await ensureMetricsColumns();
+  const { botState, effectiveLogin } = await resolveScopedBotState(requestedLogin);
+  const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
 
-  const [botRows, allClosedRows, allOpenRows, dmRows] = await Promise.all([
-    db.select().from(botStateTable).where(eq(botStateTable.id, 1)).limit(1),
+  const [allClosedRows, allOpenRows, dmRows] = await Promise.all([
     db
       .select()
       .from(tradesTable)
-      .where(eq(tradesTable.status, "CLOSED"))
+      .where(and(eq(tradesTable.status, "CLOSED"), eq(tradesTable.mt5Login, effectiveLogin)))
       .orderBy(desc(tradesTable.closeTime)),
-    db.select().from(tradesTable).where(eq(tradesTable.status, "OPEN")),
-    db.select().from(dailyMetricsTable).orderBy(desc(dailyMetricsTable.tradingDate)),
+    db.select().from(tradesTable).where(and(eq(tradesTable.status, "OPEN"), eq(tradesTable.mt5Login, effectiveLogin))),
+    db.select().from(dailyMetricsTable).where(eq(dailyMetricsTable.mt5Login, effectiveLogin)).orderBy(desc(dailyMetricsTable.tradingDate)),
   ]);
 
-  const botState = botRows[0];
-  const activeLogin = Number(botState?.mt5Login ?? 0);
+  const activeLogin = effectiveLogin;
   const resetAt: Date | null = botState?.metricsResetAt ? new Date(botState.metricsResetAt) : null;
 
   let accStateRow: { initial_balance?: any; max_equity_peak?: any; overall_drawdown?: any } | null = null;
@@ -145,6 +146,8 @@ async function loadClosedSetupsAndState(daysParam: number) {
 
   return {
     botState,
+    effectiveLogin,
+    brandMeta,
     accStateRow,
     resetAt,
     setups: filteredSetups,
@@ -157,16 +160,17 @@ async function loadClosedSetupsAndState(daysParam: number) {
 router.post("/metrics/reset", async (req, res) => {
   try {
     await ensureMetricsColumns();
+    const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const upd = await db.execute(sql`
       UPDATE bot_state
       SET metrics_reset_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
           updated_at = NOW()
-      WHERE id = (SELECT MIN(id) FROM bot_state)
+      WHERE mt5_login = ${effectiveLogin}
       RETURNING metrics_reset_at
     `);
     const row = ((upd as any).rows || [])[0];
     const ts = row?.metrics_reset_at ? new Date(String(row.metrics_reset_at) + " UTC").toISOString() : new Date().toISOString();
-    return res.json({ status: "success", metricsResetAt: ts });
+    return res.json({ status: "success", mt5Login: effectiveLogin, metricsResetAt: ts });
   } catch (err) {
     req.log.error({ err }, "Failed to reset metrics baseline");
     return res.status(500).json({ error: "Failed to reset metrics baseline" });
@@ -178,11 +182,11 @@ router.get("/metrics", async (req, res) => {
     const rawDays = req.query.days !== undefined ? Number(req.query.days) : 14;
     const days = Number.isFinite(rawDays) && rawDays >= 0 ? Math.min(365, Math.floor(rawDays)) : 14;
 
-    const { botState, resetAt, setups, dmRows, cutoffStr } = await loadClosedSetupsAndState(days);
+    const { botState, effectiveLogin, brandMeta, resetAt, setups, dmRows, cutoffStr } = await loadClosedSetupsAndState(days, extractRequestLogin(req));
     const todayPktStr = toPktDateStr(new Date());
-    const activeLogin = Number(botState?.mt5Login ?? 0);
-    const liveEquity = Number(botState?.equity ?? 0);
-    const baseInitialEq = Number(botState?.initialBalance ?? 10000);
+    const activeLogin = effectiveLogin;
+    const liveEquity = Number(botState?.equity ?? brandMeta.capitalUsd ?? 0);
+    const baseInitialEq = Number(botState?.initialBalance ?? brandMeta.capitalUsd ?? 10000);
 
     // Aggregate real closed setups strictly by PKT trading date (only post-reset setups)
     const setupsByDate = new Map<string, ClosedSetup[]>();
@@ -266,7 +270,7 @@ router.get("/metrics/summary", async (req, res) => {
     const rawDays = req.query.days !== undefined ? Number(req.query.days) : 30;
     const days = Number.isFinite(rawDays) && rawDays >= 0 ? Math.min(365, Math.floor(rawDays)) : 30;
 
-    const { botState, accStateRow, resetAt, setups, openRows, dmRows, cutoffStr } = await loadClosedSetupsAndState(days);
+    const { botState, effectiveLogin, brandMeta, accStateRow, resetAt, setups, openRows, dmRows, cutoffStr } = await loadClosedSetupsAndState(days, extractRequestLogin(req));
 
     const profits = setups.map((s) => s.profit);
     const totalTrades = profits.length;
@@ -278,7 +282,7 @@ router.get("/metrics/summary", async (req, res) => {
     const profitFactor = grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : grossWin > 0 ? 9.99 : 0;
 
     // Chronological cumulative realized P&L curve for Metrics Chart
-    const baseEquity = Number(accStateRow?.initial_balance ?? botState?.initialBalance ?? 10000) || 10000;
+    const baseEquity = Number(accStateRow?.initial_balance ?? botState?.initialBalance ?? brandMeta.capitalUsd ?? 10000) || 10000;
     const chronoSetups = [...setups].sort((a, b) => a.closeTime.getTime() - b.closeTime.getTime());
     let cum = 0;
     let peak = 0;
@@ -327,8 +331,8 @@ router.get("/metrics/summary", async (req, res) => {
       })
       .reduce((max, r) => Math.max(max, Number(r.maxDrawdownPercent ?? 0)), 0);
 
-    const liveEqVal = Number(botState?.equity ?? 0);
-    const accInitialBal = Number(accStateRow?.initial_balance ?? botState?.initialBalance ?? 10000) || 10000;
+    const liveEqVal = Number(botState?.equity ?? brandMeta.capitalUsd ?? 0);
+    const accInitialBal = Number(accStateRow?.initial_balance ?? botState?.initialBalance ?? brandMeta.capitalUsd ?? 10000) || 10000;
     const accMaxPeak = Number(accStateRow?.max_equity_peak ?? botState?.maxEquityPeak ?? accInitialBal) || accInitialBal;
     const accNetProfit = Number((liveEqVal - accInitialBal).toFixed(2));
     const accNetPct = accInitialBal > 0 ? Number(((accNetProfit / accInitialBal) * 100).toFixed(2)) : 0;
@@ -343,6 +347,9 @@ router.get("/metrics/summary", async (req, res) => {
         : 0;
 
     res.json({
+      mt5Login: effectiveLogin,
+      accountLabel: brandMeta.accountLabel,
+      capitalUsd: brandMeta.capitalUsd,
       days,
       totalTrades,
       winningTrades: winning.length,
@@ -364,7 +371,6 @@ router.get("/metrics/summary", async (req, res) => {
       dailyDrawdown: Number(botState?.drawdownPercent ?? 0),
       floatingProfit: Number(botState?.floatingProfit ?? 0),
       openTradesCount: openRows.length,
-      mt5Login: Number(botState?.mt5Login ?? 0),
       systemStatus: botState?.systemStatus ?? "BOT OFFLINE",
       lastHeartbeat: botState?.lastHeartbeat ? botState.lastHeartbeat.toISOString() : null,
       metricsResetAt: resetAt ? resetAt.toISOString() : null,

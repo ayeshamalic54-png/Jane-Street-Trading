@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { useToast } from "@/hooks/use-toast";
 import { useQueryClient } from "@tanstack/react-query";
 import { getGetConfigQueryKey, getGetDashboardQueryKey } from "@workspace/api-client-react";
+import { withAccountLogin } from "@/contexts/account-context";
 
 export interface SessionGuardState {
   enabled: boolean;
@@ -114,7 +115,7 @@ export function SessionGuardCard({ data, isReadOnly = false, onSynced }: Session
     setDraft(next);
     setIsSaving(true);
     try {
-      const res = await fetch("/api/toggle-session-guard", {
+      const res = await fetch(withAccountLogin("/api/toggle-session-guard"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

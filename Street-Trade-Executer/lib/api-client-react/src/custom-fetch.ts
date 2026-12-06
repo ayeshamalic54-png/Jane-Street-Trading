@@ -322,11 +322,51 @@ async function parseSuccessBody(
   }
 }
 
+export function getSelectedMt5Login(): number | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem("active_mt5_login");
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setSelectedMt5Login(login: number | null): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (login && Number.isInteger(login) && login > 0) {
+      window.localStorage.setItem("active_mt5_login", String(login));
+    } else {
+      window.localStorage.removeItem("active_mt5_login");
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function applyAccountScopeToInput(input: RequestInfo | URL, selectedLogin: number | null): RequestInfo | URL {
+  if (!selectedLogin) return input;
+  const rawUrl = resolveUrl(input);
+  if (!rawUrl.includes("/api/") || rawUrl.includes("/api/login") || rawUrl.includes("/api/backup") || rawUrl.includes("/api/mt5/accounts")) {
+    return input;
+  }
+  if (/[?&]login=/.test(rawUrl)) return input;
+  const sep = rawUrl.includes("?") ? "&" : "?";
+  const scopedUrl = `${rawUrl}${sep}login=${encodeURIComponent(String(selectedLogin))}`;
+  if (typeof input === "string") return scopedUrl;
+  if (isUrl(input)) return new URL(scopedUrl);
+  return new Request(scopedUrl, input as Request);
+}
+
 export async function customFetch<T = unknown>(
   input: RequestInfo | URL,
   options: CustomFetchOptions = {},
 ): Promise<T> {
-  input = applyBaseUrl(input);
+  const selectedLogin = getSelectedMt5Login();
+  input = applyBaseUrl(applyAccountScopeToInput(input, selectedLogin));
   const { responseType = "auto", headers: headersInit, ...init } = options;
 
   const method = resolveMethod(input, init.method);
@@ -336,6 +376,9 @@ export async function customFetch<T = unknown>(
   }
 
   const headers = mergeHeaders(isRequest(input) ? input.headers : undefined, headersInit);
+  if (selectedLogin && !headers.has("x-mt5-login")) {
+    headers.set("x-mt5-login", String(selectedLogin));
+  }
 
   if (
     typeof init.body === "string" &&

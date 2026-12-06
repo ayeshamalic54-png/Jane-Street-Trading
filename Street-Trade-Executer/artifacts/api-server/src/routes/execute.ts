@@ -2,7 +2,8 @@ import { Router } from "express";
 import { db } from "@workspace/db";
 import { tradeCommandsTable } from "@workspace/db";
 import { ExecuteTradeBody } from "@workspace/api-zod";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { extractRequestLogin, resolveScopedBotState } from "../lib/accountScope";
 
 const router = Router();
 
@@ -14,11 +15,13 @@ router.post("/execute-trade", async (req, res) => {
       return;
     }
 
+    const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const { symbol, direction, lots, slPips, tpPips, comment } = parsed.data;
 
     const [cmd] = await db
       .insert(tradeCommandsTable)
       .values({
+        mt5Login: effectiveLogin,
         symbol: symbol.toUpperCase(),
         direction,
         lots: lots.toString(),
@@ -31,11 +34,12 @@ router.post("/execute-trade", async (req, res) => {
 
     res.json({
       commandId: cmd!.id,
+      mt5Login: effectiveLogin,
       symbol: cmd!.symbol,
       direction: cmd!.direction,
       lots: Number(cmd!.lots),
       status: cmd!.status,
-      message: `Trade command queued — bot will execute within 2-3 seconds when online`,
+      message: `Trade command queued for #${effectiveLogin} — bot will execute within 2-3 seconds when online`,
     });
   } catch (err) {
     req.log.error({ err }, "Failed to queue trade command");
@@ -45,10 +49,11 @@ router.post("/execute-trade", async (req, res) => {
 
 router.get("/commands/pending", async (req, res) => {
   try {
+    const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const rows = await db
       .select()
       .from(tradeCommandsTable)
-      .where(eq(tradeCommandsTable.status, "PENDING"))
+      .where(and(eq(tradeCommandsTable.status, "PENDING"), eq(tradeCommandsTable.mt5Login, effectiveLogin)))
       .limit(10);
 
     res.json(

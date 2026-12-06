@@ -4,10 +4,13 @@ import { db } from "@workspace/db";
 import { botStateTable, tradesTable, fvgZonesTable, scannedAssetsTable, smcTelemetryTable } from "@workspace/db";
 import { desc, eq } from "drizzle-orm";
 import { logger } from "./logger";
-import { ensureSessionGuardColumns, extractSessionGuardFields } from "./sessionGuard";
+import { extractSessionGuardFields } from "./sessionGuard";
 import { buildEnrichedScannedAssets, formatSmcTelemetryPayload } from "./smcTelemetrySummary";
+import { getAccountBrandingMeta, parseLoginParam, resolveScopedBotState } from "./accountScope";
 
 let wss: WebSocketServer | null = null;
+
+type ScopedWs = WebSocket & { selectedLogin?: number | null };
 
 const ZONE_META: Record<string, { label: string; bullish: boolean }> = {
   bullish_ob:      { label: "OB",      bullish: true },
@@ -23,47 +26,71 @@ const ZONE_META: Record<string, { label: string; bullish: boolean }> = {
 export function initWsServer(server: http.Server) {
   wss = new WebSocketServer({ server, path: "/api/ws" });
 
-  wss.on("connection", (ws) => {
-    logger.info("WS client connected");
+  wss.on("connection", (ws: ScopedWs, req) => {
+    try {
+      const urlObj = new URL(req.url || "/api/ws", "http://localhost");
+      ws.selectedLogin = parseLoginParam(urlObj.searchParams.get("login"));
+    } catch {
+      ws.selectedLogin = null;
+    }
+    logger.info({ login: ws.selectedLogin }, "WS client connected");
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(String(raw));
+        if (msg?.type === "select_account") {
+          ws.selectedLogin = parseLoginParam(msg.login);
+          void sendSnapshot(ws);
+        }
+      } catch {
+        // ignore non-JSON messages
+      }
+    });
     ws.on("close", () => logger.info("WS client disconnected"));
     ws.on("error", (err) => logger.warn({ err }, "WS client error"));
     void sendSnapshot(ws);
   });
 
   setInterval(() => { void broadcastAll(); }, 1000);
-  logger.info("WebSocket server active on /api/ws — broadcasting every 1s");
+  logger.info("WebSocket server active on /api/ws — broadcasting per-account snapshots every 1s");
 }
 
-let cachedRecentTrades: any = null;
-let lastTradesFetch = 0;
+const cachedRecentTradesByLogin = new Map<number, { ts: number; rows: any[] }>();
+const cachedZoneRowsByLogin = new Map<number, { ts: number; rows: any[] }>();
 
-let cachedZoneRows: any = null;
-let lastZonesFetch = 0;
-
-async function buildDashboardPayload() {
-  await ensureSessionGuardColumns();
+async function buildDashboardPayload(requestedLogin?: number | null) {
+  const { botState, effectiveLogin } = await resolveScopedBotState(requestedLogin);
+  const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
   const now = Date.now();
 
-  // Fetch recent trades every 3 seconds
-  if (!cachedRecentTrades || now - lastTradesFetch > 3000) {
-    cachedRecentTrades = await db.select().from(tradesTable).orderBy(desc(tradesTable.entryTime)).limit(5);
-    lastTradesFetch = now;
+  const cachedT = cachedRecentTradesByLogin.get(effectiveLogin);
+  let recentTradesRows = cachedT?.rows;
+  if (!recentTradesRows || now - (cachedT?.ts ?? 0) > 3000) {
+    recentTradesRows = await db
+      .select()
+      .from(tradesTable)
+      .where(eq(tradesTable.mt5Login, effectiveLogin))
+      .orderBy(desc(tradesTable.entryTime))
+      .limit(10);
+    cachedRecentTradesByLogin.set(effectiveLogin, { ts: now, rows: recentTradesRows });
   }
 
-  // Fetch FVG zones every 10 seconds
-  if (!cachedZoneRows || now - lastZonesFetch > 10000) {
-    cachedZoneRows = await db.select().from(fvgZonesTable).orderBy(desc(fvgZonesTable.updatedAt)).limit(30);
-    lastZonesFetch = now;
+  const cachedZ = cachedZoneRowsByLogin.get(effectiveLogin);
+  let cachedZoneRows = cachedZ?.rows;
+  if (!cachedZoneRows || now - (cachedZ?.ts ?? 0) > 10000) {
+    cachedZoneRows = await db
+      .select()
+      .from(fvgZonesTable)
+      .where(eq(fvgZonesTable.mt5Login, effectiveLogin))
+      .orderBy(desc(fvgZonesTable.updatedAt))
+      .limit(30);
+    cachedZoneRowsByLogin.set(effectiveLogin, { ts: now, rows: cachedZoneRows });
   }
 
-  // Bot state & SMC Telemetry fetched fresh (every 1s)
-  const [botStateRows, scannedAssetsRows, smcTelRows] = await Promise.all([
-    db.select().from(botStateTable).where(eq(botStateTable.id, 1)).limit(1),
-    db.select().from(scannedAssetsTable).orderBy(desc(scannedAssetsTable.winRate)),
-    db.select().from(smcTelemetryTable).orderBy(desc(smcTelemetryTable.updatedAt)),
+  const [scannedAssetsRows, smcTelRows] = await Promise.all([
+    db.select().from(scannedAssetsTable).where(eq(scannedAssetsTable.mt5Login, effectiveLogin)).orderBy(desc(scannedAssetsTable.winRate)),
+    db.select().from(smcTelemetryTable).where(eq(smcTelemetryTable.mt5Login, effectiveLogin)).orderBy(desc(smcTelemetryTable.updatedAt)),
   ]);
 
-  const botState = botStateRows[0];
   const forexOn = botState?.forexEnabled ?? true;
   const metalsOn = botState?.metalsEnabled ?? true;
   const indicesOn = botState?.indicesEnabled ?? true;
@@ -91,7 +118,7 @@ async function buildDashboardPayload() {
     botState?.lastHeartbeat != null &&
     Date.now() - new Date(botState.lastHeartbeat).getTime() < 30_000;
 
-  const openPositions = cachedRecentTrades
+  const openPositions = recentTradesRows
     .filter((t: any) => t.status === "OPEN")
     .map((t: any) => ({
       ticket: Number(t.ticket),
@@ -107,7 +134,7 @@ async function buildDashboardPayload() {
       tp: t.tp != null ? Number(t.tp) : 0,
     }));
 
-  const rawPair = botState?.activePair ?? "EURUSD/GBPUSD";
+  const rawPair = botState?.activePair ?? "XAUUSD/XAGUSD";
   const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
   const isRawPairEnabled = isSymbolEnabled(pairSymA);
 
@@ -135,7 +162,7 @@ async function buildDashboardPayload() {
     systemStatus: botState?.systemStatus ?? "BOT OFFLINE",
     currentPair: effectiveCurrentPair,
     lastUpdate: botState?.updatedAt?.toISOString() ?? null,
-    equity: Number(botState?.equity ?? 0),
+    equity: Number(botState?.equity ?? brandMeta.capitalUsd ?? 0),
     drawdownPercent: Number(botState?.drawdownPercent ?? 0),
     floatingProfit: Number(botState?.floatingProfit ?? 0),
     zScore: Number(botState?.zScore ?? 0),
@@ -143,13 +170,18 @@ async function buildDashboardPayload() {
     obiA: Number(botState?.obiA ?? 0),
     obiB: Number(botState?.obiB ?? 0),
     tradesToday: botState?.tradesToday ?? 0,
-    maxTrades: Number(botState?.maxTrades ?? 3),
-    initialBalance: Number(botState?.initialBalance ?? 100000.00),
+    maxTrades: Number(botState?.maxTrades ?? 30),
+    initialBalance: Number(botState?.initialBalance ?? brandMeta.capitalUsd ?? 10000),
     overallDrawdown: Number(botState?.overallDrawdown ?? 0.00),
-    maxEquityPeak: Number(botState?.maxEquityPeak ?? 0.00),
-    mt5Login: botState?.mt5Login ?? 0,
+    maxEquityPeak: Number(botState?.maxEquityPeak ?? brandMeta.capitalUsd ?? 0.00),
+    mt5Login: effectiveLogin,
+    accountLabel: brandMeta.accountLabel,
+    capitalUsd: brandMeta.capitalUsd,
+    maxRiskUsd: brandMeta.maxRiskUsd,
+    beTriggerUsd: brandMeta.beTriggerUsd,
+    floatingCapUsd: brandMeta.floatingCapUsd,
     activePositions: openPositions,
-    recentTrades: cachedRecentTrades.map((t: any) => ({
+    recentTrades: recentTradesRows.slice(0, 5).map((t: any) => ({
       ticket: Number(t.ticket),
       symbol: t.symbol,
       orderType: t.orderType,
@@ -165,43 +197,55 @@ async function buildDashboardPayload() {
     activeZones,
     scannedAssets: buildEnrichedScannedAssets(scannedAssetsRows || [], smcTelRows || [], isSymbolEnabled),
     botOnline: isOnline,
-    autoExecute: botState?.autoExecute ?? true,
-    cryptoEnabled: botState?.cryptoEnabled ?? true,
+    isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean((botState as any)?.is_bot_running ?? (botState as any)?.isBotRunning ?? true),
+    autoExecute: botState?.autoExecute ?? false,
+    cryptoEnabled: botState?.cryptoEnabled ?? false,
     metalsEnabled: botState?.metalsEnabled ?? true,
     forexEnabled: botState?.forexEnabled ?? true,
     indicesEnabled: botState?.indicesEnabled ?? true,
-    stocksEnabled: botState?.stocksEnabled ?? true,
-    m1LtfEnabled: Boolean((botState as any)?.m1LtfEnabled ?? (botState as any)?.m1_ltf_enabled ?? true),
-    halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? (botState as any)?.halt_drawdown_limit ?? 0.83),
-    max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? (botState as any)?.max_drawdown_limit ?? 3.30),
+    stocksEnabled: botState?.stocksEnabled ?? false,
+    m1LtfEnabled: Boolean((botState as any)?.m1LtfEnabled ?? (botState as any)?.m1_ltf_enabled ?? false),
+    halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? (botState as any)?.halt_drawdown_limit ?? 1.00),
+    max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? (botState as any)?.max_drawdown_limit ?? 2.50),
     ...extractSessionGuardFields(botState),
     smcTelemetry: smcTelemetryPayload,
     smcTelemetryAll,
   };
 }
 
-async function sendSnapshot(ws: WebSocket) {
+async function sendSnapshot(ws: ScopedWs) {
   if (ws.readyState !== WebSocket.OPEN) return;
   try {
-    const data = await buildDashboardPayload();
+    const data = await buildDashboardPayload(ws.selectedLogin);
     ws.send(JSON.stringify({ type: "dashboard", data }));
   } catch (err) {
     logger.warn({ err }, "WS snapshot error");
   }
 }
 
-export function broadcastDashboardNow() {
-  return broadcastAll();
+export function broadcastDashboardNow(loginId?: number | null) {
+  return broadcastAll(loginId);
 }
 
-async function broadcastAll() {
+async function broadcastAll(onlyLogin?: number | null) {
   if (!wss) return;
-  const clients = [...wss.clients].filter((c) => c.readyState === WebSocket.OPEN);
+  const clients = ([...wss.clients] as ScopedWs[]).filter((c) => c.readyState === WebSocket.OPEN);
   if (!clients.length) return;
   try {
-    const data = await buildDashboardPayload();
-    const msg = JSON.stringify({ type: "dashboard", data });
-    clients.forEach((c) => c.send(msg));
+    const payloadCache = new Map<string, string>();
+    for (const c of clients) {
+      const key = String(c.selectedLogin ?? "default");
+      if (onlyLogin != null && c.selectedLogin != null && Number(c.selectedLogin) !== Number(onlyLogin)) {
+        continue;
+      }
+      let encoded = payloadCache.get(key);
+      if (!encoded) {
+        const data = await buildDashboardPayload(c.selectedLogin);
+        encoded = JSON.stringify({ type: "dashboard", data });
+        payloadCache.set(key, encoded);
+      }
+      c.send(encoded);
+    }
   } catch (err) {
     logger.warn({ err }, "WS broadcast error");
   }

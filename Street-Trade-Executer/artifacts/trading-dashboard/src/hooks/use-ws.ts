@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { getSelectedMt5Login } from "@workspace/api-client-react";
 
 export interface WsDashboardData {
   systemStatus: string;
@@ -62,6 +63,11 @@ export interface WsDashboardData {
   overallDrawdown?: number;
   maxEquityPeak?: number;
   mt5Login?: number;
+  accountLabel?: string;
+  capitalUsd?: number;
+  maxRiskUsd?: number;
+  beTriggerUsd?: number;
+  floatingCapUsd?: number;
   halt_drawdown_limit?: number;
   max_drawdown_limit?: number;
   sessionGuardEnabled?: boolean;
@@ -84,8 +90,9 @@ export function useLiveDashboard() {
   const connect = useCallback(() => {
     if (!mountedRef.current) return;
 
+    const selectedLogin = getSelectedMt5Login() ?? 530316;
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${protocol}//${window.location.host}/api/ws`);
+    const ws = new WebSocket(`${protocol}//${window.location.host}/api/ws?login=${selectedLogin}`);
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -119,7 +126,20 @@ export function useLiveDashboard() {
   useEffect(() => {
     mountedRef.current = true;
     connect();
+
+    const handleAccountChange = (ev: Event) => {
+      const nextLogin = (ev as CustomEvent)?.detail?.login ?? getSelectedMt5Login() ?? 530316;
+      setData(null);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: "select_account", login: nextLogin }));
+      } else {
+        wsRef.current?.close();
+      }
+    };
+
+    window.addEventListener("mt5-account-changed", handleAccountChange);
     return () => {
+      window.removeEventListener("mt5-account-changed", handleAccountChange);
       mountedRef.current = false;
       if (reconnectRef.current) clearTimeout(reconnectRef.current);
       wsRef.current?.close();

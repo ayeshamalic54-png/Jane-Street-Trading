@@ -14,6 +14,7 @@ import {
   Database,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useAccount } from "@/contexts/account-context";
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -22,6 +23,12 @@ interface LayoutProps {
 export function Layout({ children }: LayoutProps) {
   const [location] = useLocation();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const { selectedLogin, accounts, selectAccount } = useAccount();
+
+  const quickAccounts = accounts.length > 0
+    ? accounts.filter((a) => Number(a.login) === 530316 || Number(a.login) === 649570 || a.is_bot_online)
+    : [];
+  const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 2);
 
   const navItems = [
     { href: "/", label: "Dashboard", icon: LayoutDashboard },
@@ -43,16 +50,41 @@ export function Layout({ children }: LayoutProps) {
     <div className="flex flex-col lg:flex-row min-h-screen bg-background text-foreground dark overflow-x-hidden">
       
       {/* ── MOBILE HEADER (Visible only on screens < lg) ── */}
-      <div className="lg:hidden flex items-center justify-between px-4 py-3 bg-zinc-950 border-b border-zinc-900 shrink-0 sticky top-0 z-30">
-        <div>
+      <div className="lg:hidden flex items-center justify-between gap-2 px-4 py-3 bg-zinc-950 border-b border-zinc-900 shrink-0 sticky top-0 z-30">
+        <div className="min-w-0">
           <h1 className="font-extrabold text-sm bg-gradient-to-r from-blue-400 to-indigo-500 bg-clip-text text-transparent tracking-tight">
             JANE STREET QUANT
           </h1>
           <div className="text-[8px] text-zinc-500 uppercase tracking-widest font-mono">Terminal Engine</div>
         </div>
+        {switcherAccounts.length > 0 && (
+          <div className="flex items-center gap-1 overflow-x-auto">
+            {switcherAccounts.map((acc) => {
+              const isSel = Number(acc.login) === Number(selectedLogin);
+              const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570;
+              return (
+                <button
+                  key={acc.login}
+                  onClick={() => void selectAccount(Number(acc.login))}
+                  className={cn(
+                    "px-2 py-1 rounded text-[10px] font-mono font-bold border whitespace-nowrap transition-all flex items-center gap-1",
+                    isSel
+                      ? isTitan
+                        ? "bg-amber-500/20 text-amber-300 border-amber-500/60"
+                        : "bg-emerald-500/20 text-emerald-300 border-emerald-500/60"
+                      : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:border-zinc-700"
+                  )}
+                >
+                  <span className={cn("h-1.5 w-1.5 rounded-full", acc.is_bot_online ? "bg-emerald-400" : "bg-zinc-600")} />
+                  {acc.account_label || `#${acc.login}`}
+                </button>
+              );
+            })}
+          </div>
+        )}
         <button
           onClick={() => setIsMobileMenuOpen(true)}
-          className="p-1 rounded bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-foreground"
+          className="p-1 rounded bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-foreground shrink-0"
         >
           <Menu className="h-5 w-5" />
         </button>
@@ -122,6 +154,40 @@ export function Layout({ children }: LayoutProps) {
             JANE STREET QUANT
           </h1>
           <div className="text-[10px] text-zinc-500 uppercase tracking-widest font-mono mt-1">Terminal Engine</div>
+
+          {switcherAccounts.length > 0 && (
+            <div className="mt-3 space-y-1.5">
+              <div className="text-[9px] text-zinc-500 uppercase tracking-wider font-mono">Active Account View</div>
+              {switcherAccounts.map((acc) => {
+                const isSel = Number(acc.login) === Number(selectedLogin);
+                const cap = Number(acc.capital_usd || 10000);
+                const isTitan = cap >= 20000 || Number(acc.login) === 649570;
+                return (
+                  <button
+                    key={acc.login}
+                    onClick={() => void selectAccount(Number(acc.login))}
+                    className={cn(
+                      "w-full text-left px-2.5 py-2 rounded-md border transition-all font-mono",
+                      isSel
+                        ? isTitan
+                          ? "bg-amber-500/15 border-amber-500/60 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.12)]"
+                          : "bg-emerald-500/15 border-emerald-500/60 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.12)]"
+                        : "bg-zinc-900/50 border-zinc-800/80 text-zinc-400 hover:text-zinc-200 hover:border-zinc-700"
+                    )}
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-bold">
+                      <span className="truncate">{isTitan ? "💎" : "🔷"} {acc.account_label || `MT5 #${acc.login}`}</span>
+                      <span className={cn("h-2 w-2 rounded-full shrink-0", acc.is_bot_online ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" : "bg-zinc-600")} />
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400 mt-0.5">
+                      <span>#{acc.login}</span>
+                      <span className="text-zinc-300 font-semibold">${Number(acc.equity || cap).toLocaleString("en-US", { maximumFractionDigits: 0 })}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
         <nav className="flex-1 p-3 space-y-1.5">
           {navItems.map((item) => (

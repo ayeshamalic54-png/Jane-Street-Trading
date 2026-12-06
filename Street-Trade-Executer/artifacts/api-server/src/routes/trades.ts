@@ -1,8 +1,9 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
 import { tradesTable } from "@workspace/db";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { GetTradesQueryParams } from "@workspace/api-zod";
+import { extractRequestLogin, resolveScopedBotState } from "../lib/accountScope";
 
 const router = Router();
 
@@ -11,11 +12,19 @@ router.get("/trades", async (req, res) => {
     const parsed = GetTradesQueryParams.safeParse(req.query);
     const limit = parsed.success ? (parsed.data.limit ?? 50) : 50;
     const status = parsed.success ? (parsed.data.status ?? "ALL") : "ALL";
+    const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
 
-    const query = db.select().from(tradesTable);
-    const rows = status === "ALL"
-      ? await query.orderBy(desc(tradesTable.entryTime)).limit(limit)
-      : await query.where(eq(tradesTable.status, status)).orderBy(desc(tradesTable.entryTime)).limit(limit);
+    const whereCond =
+      status === "ALL"
+        ? eq(tradesTable.mt5Login, effectiveLogin)
+        : and(eq(tradesTable.mt5Login, effectiveLogin), eq(tradesTable.status, status));
+
+    const rows = await db
+      .select()
+      .from(tradesTable)
+      .where(whereCond)
+      .orderBy(desc(tradesTable.entryTime))
+      .limit(limit);
 
     const filtered = rows;
 

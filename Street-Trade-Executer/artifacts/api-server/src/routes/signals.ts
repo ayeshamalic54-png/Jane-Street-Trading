@@ -1,8 +1,9 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
 import { signalsTable, tradesTable } from "@workspace/db";
-import { desc, inArray } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { GetSignalsQueryParams } from "@workspace/api-zod";
+import { extractRequestLogin, getAccountBrandingMeta, resolveScopedBotState } from "../lib/accountScope";
 
 const router = Router();
 
@@ -10,15 +11,20 @@ router.get("/signals", async (req, res) => {
   try {
     const parsed = GetSignalsQueryParams.safeParse(req.query);
     const limit = parsed.success ? (parsed.data.limit ?? 30) : 30;
+    const { botState, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
+    const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
 
     const rows = await db
       .select()
       .from(signalsTable)
+      .where(eq(signalsTable.mt5Login, effectiveLogin))
       .orderBy(desc(signalsTable.timestamp))
       .limit(limit);
 
-    const signalIds = rows.map((s) => s.id);
-    const trades = await db.select().from(tradesTable);
+    const trades = await db
+      .select()
+      .from(tradesTable)
+      .where(eq(tradesTable.mt5Login, effectiveLogin));
 
     res.json(
       rows.map((s) => {
@@ -40,17 +46,16 @@ router.get("/signals", async (req, res) => {
           : null;
 
         const symA = (s.symbolA ?? "").toUpperCase();
-        let defaultCatLots = 0.51; // default forex
+        const acctScale = brandMeta.scale;
+        let defaultCatLots = Number((0.51 * acctScale).toFixed(2)); // proportional forex fallback
         if (["XAU", "XAG", "XPT", "XPD", "GOLD", "SILVER"].some(x => symA.includes(x))) {
-          defaultCatLots = 0.07; // Metals lot size for SMC setup
+          defaultCatLots = Number((0.07 * acctScale).toFixed(2)); // proportional Metals
         } else if (["US500", "US30", "NAS100", "GER30", "UK100", "USTEC"].some(x => symA.includes(x))) {
-          defaultCatLots = 0.60; // Indices
+          defaultCatLots = Number((0.60 * acctScale).toFixed(2)); // proportional Indices
         } else if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some(x => symA.includes(x))) {
-          defaultCatLots = 0.10; // Stocks
+          defaultCatLots = 0.10;
         } else if (symA.includes("BTC") || symA.includes("ETH") || symA.includes("SOL") || symA.includes("USDT")) {
-          defaultCatLots = 0.01; // Crypto
-        } else {
-          defaultCatLots = 0.51; // Forex
+          defaultCatLots = 0.01;
         }
 
         const executedTrade = tradesForSignal.find(t => t.sl != null) || tradesForSignal[0];
@@ -63,6 +68,8 @@ router.get("/signals", async (req, res) => {
 
         return {
           id: s.id,
+          mt5Login: Number(s.mt5Login ?? effectiveLogin),
+          accountLabel: s.accountLabel ?? brandMeta.accountLabel,
           timestamp: s.timestamp?.toISOString() ?? new Date().toISOString(),
           symbolA: s.symbolA,
           symbolB: s.symbolB,

@@ -2,16 +2,16 @@ import MetaTrader5 as mt5
 import datetime
 import logging
 import time
-from database import update_daily_metrics, get_connection
+from database import update_daily_metrics, get_connection, resolve_active_login, get_account_branding
 
 logger = logging.getLogger("SMC_Forex_Bot")
 
-# Maximum daily drawdown allowed before halting trading (Dynamic Halt Limit / Max Loss Cap)
+# Maximum daily drawdown allowed before halting trading (Dynamic Halt Limit / Blue Guardian Nano 3.0% DLL Guard)
 HALT_DAILY_DRAWDOWN_PCT = 1.00
-MAX_DAILY_DRAWDOWN_PCT = 3.30
+MAX_DAILY_DRAWDOWN_PCT = 3.00
 MAX_DAILY_LOSS_PERCENT = 1.00
 
-MAX_FLOATING_LOSS_USD = 330.0
+MAX_FLOATING_LOSS_USD = 250.0        # Base 10K 2.50% floating cap (25K dynamically scales to $625.00 via get_account_risk_profile)
 # Maximum number of trades allowed per day
 MAX_DAILY_TRADES = 30
 # Risk percentage per trade (e.g. 1.0% of account equity = $100 USD on $10k)
@@ -32,9 +32,9 @@ SESSION2_START_HOUR = 18.0  # 06:00 PM PKT (NY Overlap Open)
 SESSION2_END_HOUR = 22.0    # 10:00 PM PKT (NY Overlap Close)
 
 # Smart Risk-Capped Lot Sizing & Post-TP1 / 1.4R+ Pure Risk-Free Breakeven Protection (NO Trailing Stop, NO Stagnation)
-MAX_METALS_RISK_USD = 52.0           # Hard max USD risk per Metals trade ($10 SL -> 0.05 lot = $50; <=$7.42 SL -> 0.07 lot)
+MAX_METALS_RISK_USD = 52.0           # Base 10K max USD risk per trade (25K dynamically scales 2.5x = $130.00)
 BREAKEVEN_GUARD_ENABLED = True
-BREAKEVEN_TRIGGER_PROFIT_USD = 72.0  # ~1.40R+ fallback BE trigger (prevents 1:1R $50 pullback stopouts); split TP2 moves to BE right after TP1 fills
+BREAKEVEN_TRIGGER_PROFIT_USD = 72.0  # Base 10K ~1.40R+ fallback BE trigger (25K dynamically scales 2.5x = $180.00)
 BREAKEVEN_GOLD_BUFFER = 0.25         # $0.25 Gold buffer past Entry (covers spread/commission)
 BREAKEVEN_FX_BUFFER = 0.00020        # 2.0 pips Forex buffer past Entry
 
@@ -43,6 +43,36 @@ STAGNATION_GUARD_ENABLED = False
 STAGNATION_BE_MINUTES = 0
 STAGNATION_FORCE_CLOSE_ENABLED = False
 MAX_SCALP_HOLDING_MINUTES = 0
+
+
+def get_account_risk_profile(login_id=None, fallback_equity=None):
+    """
+    Computes strictly proportional Blue Guardian Nano Step-2 risk parameters per account:
+    - 10K (#530316): scale=1.00x | max_risk=$52.00 (0.52%) | be_trigger=$72.00 | floating_cap=-$250.00 (2.5%) | max_margin=78%
+    - 25K (#649570): scale=2.50x | max_risk=$130.00 (0.52%) | be_trigger=$180.00 | floating_cap=-$625.00 (2.5%) | max_margin=78%
+    """
+    resolved_login, label, capital_usd, banner = get_account_branding(login_id)
+    cap = float(capital_usd or 0.0)
+    if cap <= 0.0 and fallback_equity:
+        cap = 25000.0 if float(fallback_equity) >= 20000.0 else 10000.0
+    if cap <= 0.0:
+        cap = 10000.0
+
+    scale = round(cap / 10000.0, 4)
+    return {
+        "login": resolved_login,
+        "label": label,
+        "banner": banner,
+        "capital_usd": cap,
+        "scale": scale,
+        "max_risk_usd": round(float(MAX_METALS_RISK_USD) * scale, 2),
+        "be_trigger_usd": round(float(BREAKEVEN_TRIGGER_PROFIT_USD) * scale, 2),
+        "floating_loss_cap_usd": round(cap * 0.025, 2),
+        "max_daily_dd_pct": 3.00,
+        "max_margin_frac": 0.78,
+        "max_fx_metals_lot": round(0.51 * scale, 2),
+        "max_indices_lot": round(5.00 * scale, 2),
+    }
 
 def is_session_time_allowed(
     start_hour=12.0,
@@ -101,6 +131,7 @@ _cached_start_equity_date = None
 
 _cached_trades_count = None
 _cached_trades_count_date = None
+_cached_trades_count_login = None
 _cached_last_login = None
 
 _last_metrics_update_time = 0
@@ -139,13 +170,7 @@ def get_or_create_daily_start_equity(current_equity):
     global _cached_start_equity, _cached_start_equity_date, _cached_last_login
     today = get_broker_today_date()
     
-    current_login = 0
-    try:
-        acc = mt5.account_info()
-        if acc:
-            current_login = int(acc.login)
-    except Exception:
-        pass
+    current_login = resolve_active_login()
 
     if _cached_last_login != current_login:
         _cached_last_login = current_login
@@ -160,7 +185,10 @@ def get_or_create_daily_start_equity(current_equity):
         cur = conn.cursor()
         
         # Check if database has initial_balance for current login
-        cur.execute("SELECT initial_balance FROM bot_state WHERE id = 1 AND mt5_login = %s", (current_login,))
+        if current_login > 0:
+            cur.execute("SELECT initial_balance FROM bot_state WHERE mt5_login = %s LIMIT 1", (current_login,))
+        else:
+            cur.execute("SELECT initial_balance FROM bot_state ORDER BY id ASC LIMIT 1")
         state_row = cur.fetchone()
         db_initial_balance = None
         if state_row and state_row[0] is not None and float(state_row[0]) > 0:
@@ -180,16 +208,27 @@ def get_or_create_daily_start_equity(current_equity):
                 "UPDATE daily_metrics SET current_equity = %s WHERE trading_date = %s AND mt5_login = %s",
                 (current_equity, today, current_login)
             )
-            cur.execute(
-                """
-                UPDATE bot_state SET 
-                    mt5_login = %s, 
-                    equity = %s, 
-                    drawdown_percent = GREATEST(drawdown_percent, %s)
-                WHERE id = 1
-                """,
-                (current_login, current_equity, existing_dd)
-            )
+            if current_login > 0:
+                cur.execute(
+                    """
+                    UPDATE bot_state SET 
+                        equity = %s, 
+                        drawdown_percent = GREATEST(COALESCE(drawdown_percent, 0), %s)
+                    WHERE mt5_login = %s
+                    """,
+                    (current_equity, existing_dd, current_login)
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE bot_state SET 
+                        mt5_login = %s, 
+                        equity = %s, 
+                        drawdown_percent = GREATEST(COALESCE(drawdown_percent, 0), %s)
+                    WHERE id = (SELECT MIN(id) FROM bot_state)
+                    """,
+                    (current_login, current_equity, existing_dd)
+                )
             conn.commit()
 
         else:
@@ -206,17 +245,29 @@ def get_or_create_daily_start_equity(current_equity):
                 """,
                 (today, current_login, start_equity, current_equity)
             )
-            cur.execute(
-                """
-                UPDATE bot_state SET 
-                    initial_balance = COALESCE(NULLIF(initial_balance, 0), %s), 
-                    mt5_login = %s, 
-                    equity = %s,
-                    max_equity_peak = GREATEST(COALESCE(max_equity_peak, 0), %s)
-                WHERE id = 1
-                """,
-                (start_equity, current_login, current_equity, start_equity)
-            )
+            if current_login > 0:
+                cur.execute(
+                    """
+                    UPDATE bot_state SET 
+                        initial_balance = COALESCE(NULLIF(initial_balance, 0), %s), 
+                        equity = %s,
+                        max_equity_peak = GREATEST(COALESCE(max_equity_peak, 0), %s)
+                    WHERE mt5_login = %s
+                    """,
+                    (start_equity, current_equity, start_equity, current_login)
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE bot_state SET 
+                        initial_balance = COALESCE(NULLIF(initial_balance, 0), %s), 
+                        mt5_login = %s, 
+                        equity = %s,
+                        max_equity_peak = GREATEST(COALESCE(max_equity_peak, 0), %s)
+                    WHERE id = (SELECT MIN(id) FROM bot_state)
+                    """,
+                    (start_equity, current_login, current_equity, start_equity)
+                )
             conn.commit()
             logger.info(f"Initialized session for account {current_login}. Starting equity: ${start_equity:.2f}")
 
@@ -245,13 +296,7 @@ def check_drawdown_limit(current_equity):
     global _last_metrics_update_time, _cached_last_login, _PEAK_DAILY_DRAWDOWN_PCT, _PEAK_DAILY_DRAWDOWN_DATE, _PEAK_DAILY_DRAWDOWN_LOGIN
     start_equity = get_or_create_daily_start_equity(current_equity)
     
-    current_login = 0
-    try:
-        acc = mt5.account_info()
-        if acc:
-            current_login = int(acc.login)
-    except Exception:
-        pass
+    current_login = resolve_active_login()
 
     today = get_broker_today_date()
     if _PEAK_DAILY_DRAWDOWN_DATE != today or _PEAK_DAILY_DRAWDOWN_LOGIN != current_login:
@@ -314,12 +359,13 @@ def check_drawdown_limit(current_equity):
 
 
 
-def get_trades_count_today():
-    """Returns the number of trades taken today with caching."""
-    global _cached_trades_count, _cached_trades_count_date
+def get_trades_count_today(login_id=None):
+    """Returns the number of trades taken today with per-login caching."""
+    global _cached_trades_count, _cached_trades_count_date, _cached_trades_count_login
     today = get_broker_today_date()
+    login_val = resolve_active_login(login_id)
     
-    if _cached_trades_count is not None and _cached_trades_count_date == today:
+    if _cached_trades_count is not None and _cached_trades_count_date == today and _cached_trades_count_login == login_val:
         return _cached_trades_count
         
     conn = None
@@ -327,19 +373,29 @@ def get_trades_count_today():
     try:
         conn = get_connection()
         cur = conn.cursor()
-        # Count distinct spread signals executed today
-        cur.execute("""
-            SELECT COUNT(DISTINCT signal_id) 
-            FROM trades 
-            WHERE entry_time >= (CURRENT_DATE - INTERVAL '12 hours')
-               OR CAST(entry_time AS DATE) = CURRENT_DATE
-        """)
+        # Count distinct spread signals executed today scoped strictly to this MT5 login
+        if login_val > 0:
+            cur.execute("""
+                SELECT COUNT(DISTINCT COALESCE(CAST(signal_id AS TEXT), CAST(ticket AS TEXT)))
+                FROM trades 
+                WHERE mt5_login = %s
+                  AND (entry_time >= (CURRENT_DATE - INTERVAL '12 hours')
+                   OR CAST(entry_time AS DATE) = CURRENT_DATE)
+            """, (login_val,))
+        else:
+            cur.execute("""
+                SELECT COUNT(DISTINCT COALESCE(CAST(signal_id AS TEXT), CAST(ticket AS TEXT)))
+                FROM trades 
+                WHERE entry_time >= (CURRENT_DATE - INTERVAL '12 hours')
+                   OR CAST(entry_time AS DATE) = CURRENT_DATE
+            """)
         row = cur.fetchone()
         count = row[0] if row else 0
         cur.close()
         
         _cached_trades_count = count
         _cached_trades_count_date = today
+        _cached_trades_count_login = login_val
     except Exception as e:
         logger.error(f"Error fetching trades count: {e}")
     finally:

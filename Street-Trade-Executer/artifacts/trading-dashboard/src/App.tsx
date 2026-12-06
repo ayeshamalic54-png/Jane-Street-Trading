@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Layout } from "@/components/layout";
+import { AccountProvider } from "@/contexts/account-context";
 import React, { useEffect, useState, Component, ErrorInfo, ReactNode } from "react";
 import Dashboard from "@/pages/dashboard";
 import Trades from "@/pages/trades";
@@ -164,9 +165,11 @@ function App() {
               }}
             />
           ) : (
-            <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
-              <Router />
-            </WouterRouter>
+            <AccountProvider>
+              <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
+                <Router />
+              </WouterRouter>
+            </AccountProvider>
           )}
           <Toaster />
         </TooltipProvider>

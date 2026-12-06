@@ -16,6 +16,7 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import { Zap, ZapOff } from "lucide-react";
+import { useAccount, withAccountLogin } from "@/contexts/account-context";
 
 const configSchema = z.object({
   activePair: z.string().min(1, "Pair is required"),
@@ -178,12 +179,13 @@ export default function Config() {
     }
   };
   const queryClient = useQueryClient();
+  const { selectedLogin, activeAccount } = useAccount();
   const [activeCategory, setActiveCategory] = useState<Category>("forex");
   const [customA, setCustomA] = useState("");
   const [customB, setCustomB] = useState("");
 
   const { data: config, isLoading } = useGetConfig({
-    query: { queryKey: getGetConfigQueryKey() },
+    query: { queryKey: [...getGetConfigQueryKey(), selectedLogin] },
   });
 
 
@@ -263,19 +265,19 @@ export default function Config() {
     form.setValue("m1LtfEnabled", checked, { shouldDirty: true, shouldTouch: true });
     setM1Saving(true);
     try {
-      const res = await fetch("/api/toggle-m1-ltf", {
+      const res = await fetch(withAccountLogin("/api/toggle-m1-ltf", selectedLogin), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: checked }),
+        body: JSON.stringify({ enabled: checked, login: selectedLogin }),
       });
       if (!res.ok) throw new Error("Failed to toggle M1 LTF");
       const json = await res.json();
       const confirmed = Boolean(json?.m1LtfEnabled ?? checked);
-      queryClient.setQueryData(getGetConfigQueryKey(), (old: any) =>
+      queryClient.setQueryData([...getGetConfigQueryKey(), selectedLogin], (old: any) =>
         old ? { ...old, m1LtfEnabled: confirmed } : old
       );
-      queryClient.invalidateQueries({ queryKey: getGetConfigQueryKey() });
-      queryClient.invalidateQueries({ queryKey: getGetDashboardQueryKey() });
+      queryClient.invalidateQueries({ queryKey: [...getGetConfigQueryKey(), selectedLogin] });
+      queryClient.invalidateQueries({ queryKey: [...getGetDashboardQueryKey(), selectedLogin] });
       toast({
         title: confirmed ? "M1 LTF Execution ON" : "M1 LTF Execution OFF",
         description: confirmed
@@ -297,10 +299,13 @@ export default function Config() {
   const onSubmit = (data: ConfigFormValues) => {
     updateConfig.mutate({ data }, {
       onSuccess: (savedData: any) => {
-        queryClient.setQueryData(getGetConfigQueryKey(), (old: any) => ({ ...old, ...savedData, m1LtfEnabled: data.m1LtfEnabled }));
-        toast({ title: "Configuration saved", description: `Active pair: ${data.activePair}` });
-        queryClient.invalidateQueries({ queryKey: getGetConfigQueryKey() });
-        queryClient.invalidateQueries({ queryKey: getGetDashboardQueryKey() });
+        queryClient.setQueryData([...getGetConfigQueryKey(), selectedLogin], (old: any) => ({ ...old, ...savedData, m1LtfEnabled: data.m1LtfEnabled }));
+        toast({
+          title: `Configuration saved (${activeAccount?.account_label || `#${selectedLogin}`})`,
+          description: `Active pair: ${data.activePair} · Only affects #${selectedLogin}`,
+        });
+        queryClient.invalidateQueries({ queryKey: [...getGetConfigQueryKey(), selectedLogin] });
+        queryClient.invalidateQueries({ queryKey: [...getGetDashboardQueryKey(), selectedLogin] });
       },
       onError: () => {
         toast({ title: "Update failed", variant: "destructive" });
@@ -331,11 +336,26 @@ export default function Config() {
           </div>
         </Alert>
       )}
-      <div className="space-y-1">
-        <h2 className="text-xl sm:text-2xl font-bold tracking-tight">Bot Configuration</h2>
-        <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-          Active trading pair · execution parameters · safety filters · Blue Guardian rules
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight">Bot Configuration</h2>
+          <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
+            Active trading pair · execution parameters · safety filters · Blue Guardian rules
+          </p>
+        </div>
+        <Badge
+          variant="outline"
+          className={cn(
+            "font-mono text-xs px-3 py-1.5 font-bold",
+            (Number(activeAccount?.capital_usd || 0) >= 20000 || selectedLogin === 649570)
+              ? "bg-amber-500/15 text-amber-300 border-amber-500/50"
+              : "bg-emerald-500/15 text-emerald-300 border-emerald-500/50"
+          )}
+        >
+          {(Number(activeAccount?.capital_usd || 0) >= 20000 || selectedLogin === 649570) ? "💎" : "🔷"}{" "}
+          {activeAccount?.account_label || (selectedLogin === 649570 ? "BG-25K TITAN" : "BG-10K CORE")} (#{selectedLogin})
+          {" · "}Max Risk ${((Number(activeAccount?.capital_usd || (selectedLogin === 649570 ? 25000 : 10000)) / 10000) * 52).toFixed(0)}/trade
+        </Badge>
       </div>
 
       <Form {...form}>

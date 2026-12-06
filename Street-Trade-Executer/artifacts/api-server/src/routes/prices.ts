@@ -96,6 +96,8 @@ async function fetchForexPrices(): Promise<Map<string, number>> {
 router.get("/prices", async (req, res) => {
   try {
     const category = (req.query["category"] as string) ?? "all";
+    const reqLoginRaw = req.query?.login;
+    const reqLogin = reqLoginRaw ? Number(reqLoginRaw) : null;
     const prices: Array<{
       symbol: string;
       price: number;
@@ -108,9 +110,12 @@ router.get("/prices", async (req, res) => {
 
     const seenSymbols = new Set<string>();
 
-    // 1. Fetch live prices from database scanned_assets
+    // 1. Fetch live prices from database scanned_assets (scoped by login when specified)
     try {
-      const dbAssets = await db.select().from(scannedAssetsTable);
+      const { eq } = await import("drizzle-orm");
+      const dbAssets = reqLogin && Number.isInteger(reqLogin) && reqLogin > 0
+        ? await db.select().from(scannedAssetsTable).where(eq(scannedAssetsTable.mt5Login, reqLogin))
+        : await db.select().from(scannedAssetsTable);
       for (const asset of dbAssets) {
         const parts = asset.symbolPair.split('/');
         if (parts.length === 2) {

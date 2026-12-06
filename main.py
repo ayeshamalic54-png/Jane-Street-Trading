@@ -1,8 +1,26 @@
 import warnings
 import os
+import sys
+import argparse
 from database import load_env
 # Forex App Engine - Production Ready (Z_ENTRY_THRESHOLD = 3.00, Risk Limits Enforced, Discord Signals Enabled)
 load_env()
+
+def _parse_worker_cli():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--login", type=int, default=None, help="Target MT5 account login for this worker")
+    parser.add_argument("--terminal", type=str, default=None, help="Path to dedicated MT5 terminal64.exe")
+    parser.add_argument("--label", type=str, default=None, help="Display label for this account")
+    args, _ = parser.parse_known_args()
+    return args
+
+_CLI_ARGS = _parse_worker_cli()
+if _CLI_ARGS.login:
+    os.environ["BOT_MT5_LOGIN"] = str(_CLI_ARGS.login)
+if _CLI_ARGS.terminal:
+    os.environ["BOT_MT5_TERMINAL_PATH"] = str(_CLI_ARGS.terminal)
+if _CLI_ARGS.label:
+    os.environ["BOT_MT5_LABEL"] = str(_CLI_ARGS.label)
 
 import MetaTrader5 as mt5
 import time
@@ -20,16 +38,19 @@ import requests
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
 from data_ingestion import initialize_mt5, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
-from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES
+from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES, get_account_risk_profile
 from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strategy_signal
 from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
 
 
-from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd, register_split_tickets
+from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd, register_split_tickets, register_netting_tp1_target, manage_netting_tp1_partial_and_be
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
-from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time
+from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login
+
+if os.getenv("BOT_MT5_LOGIN"):
+    set_active_bot_context(os.getenv("BOT_MT5_LOGIN"), os.getenv("BOT_MT5_LABEL"))
 from news_guard import check_pair_news_block, check_post_news_stability
 try:
     from binance_execution import (
@@ -141,8 +162,10 @@ if not logger.handlers:
     ch.setFormatter(formatter)
     logger.addHandler(ch)
     
-    # Rotating File Handler (trading_system.log capped at 10MB x 2 backups so VPS disk never fills)
-    log_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_system.log")
+    # Rotating File Handler (scoped per worker login so multiple live bots never fight over one log file)
+    _log_login_suffix = os.getenv("BOT_MT5_LOGIN", "").strip()
+    _log_fname = f"trading_system_{_log_login_suffix}.log" if _log_login_suffix else "trading_system.log"
+    log_file_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), _log_fname)
     _trim_oversized_log(log_file_path)
     fh = RotatingFileHandler(log_file_path, maxBytes=10 * 1024 * 1024, backupCount=2, encoding='utf-8')
     fh.setLevel(logging.INFO)
@@ -152,7 +175,11 @@ if not logger.handlers:
 # ==============================================================================
 # GLOBAL STATE & PERSISTENCE
 # ==============================================================================
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared_config.json")
+_cfg_login_suffix = os.getenv("BOT_MT5_LOGIN", "").strip()
+CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    f"shared_config_{_cfg_login_suffix}.json" if _cfg_login_suffix else "shared_config.json",
+)
 
 # BUG FIX 1: Default to EURUSD/GBPUSD (was EURUSD/EURUSD causing z-score ~0)
 GLOBAL_CONFIG = {
@@ -229,12 +256,13 @@ def save_config(pair_str):
     except Exception as e:
         logger.error(f"Error saving config: {e}")
 
-def fetch_db_config():
+def fetch_db_config(login_id=None):
     """
     Reads active_pair, sl_pips, tp_pips, smc_enabled, and auto_execute directly from the postgres database
-    to avoid HTTP dependency and connection issues.
+    strictly scoped to the worker's MT5 login so two live accounts NEVER overwrite each other's toggles.
     """
-    query = """
+    login_val = resolve_active_login(login_id)
+    base_cols = """
         SELECT active_pair, sl_pips, tp_pips, smc_enabled, auto_execute,
                crypto_enabled, metals_enabled, forex_enabled, indices_enabled,
                risk_limits_enabled, z_entry_threshold, default_lots, max_trades,
@@ -244,14 +272,21 @@ def fetch_db_config():
                session2_enabled, session2_start_hour, session2_end_hour,
                m1_ltf_enabled
         FROM bot_state
-        WHERE id = 1
     """
     conn = None
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute(query)
-        row = cur.fetchone()
+        if login_val > 0:
+            cur.execute(base_cols + " WHERE mt5_login = %s LIMIT 1", (login_val,))
+            row = cur.fetchone()
+            if row is None:
+                ensure_bot_state_for_login(login_val)
+                cur.execute(base_cols + " WHERE mt5_login = %s LIMIT 1", (login_val,))
+                row = cur.fetchone()
+        else:
+            cur.execute(base_cols + " ORDER BY id ASC LIMIT 1")
+            row = cur.fetchone()
         if row:
             raw_active = row[0] or "EURUSD/GBPUSD"
             c_on = bool(row[5]) if row[5] is not None else False
@@ -272,13 +307,16 @@ def fetch_db_config():
                     active_pair = "US30/NAS100"
                 elif s_on:
                     active_pair = "AAPL/MSFT"
-                cur.execute("UPDATE bot_state SET active_pair = %s WHERE id = 1", (active_pair,))
+                if login_val > 0:
+                    cur.execute("UPDATE bot_state SET active_pair = %s WHERE mt5_login = %s", (active_pair, login_val))
+                else:
+                    cur.execute("UPDATE bot_state SET active_pair = %s WHERE id = (SELECT MIN(id) FROM bot_state)", (active_pair,))
                 conn.commit()
                 save_config(active_pair)
                 logger.info(f"Aligned active_pair with enabled category: {active_pair}")
                 
             try:
-                purge_disabled_category_zones(forex_enabled=f_on, metals_enabled=m_on, indices_enabled=i_on, stocks_enabled=s_on)
+                purge_disabled_category_zones(forex_enabled=f_on, metals_enabled=m_on, indices_enabled=i_on, stocks_enabled=s_on, login_id=login_val)
             except Exception as pe:
                 logger.warning(f"Error purging disabled category zones: {pe}")
 
@@ -310,7 +348,7 @@ def fetch_db_config():
                 bool(row[22] if len(row) > 22 and row[22] is not None else True),
                 float(row[23]) if len(row) > 23 and row[23] is not None else 18.0,
                 float(row[24]) if len(row) > 24 and row[24] is not None else 22.0,
-                bool(row[25]) if len(row) > 25 and row[25] is not None else True,
+                bool(row[25]) if len(row) > 25 and row[25] is not None else False,
             )
         else:
             cur.close()
@@ -463,15 +501,24 @@ def poll_manual_commands(tick_a, tick_b, sl_pips: float):
     and executes them via MT5/Binance. Acks each command back directly via SQL update.
     """
     conn = None
+    login_val = resolve_active_login()
     try:
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("""
-            SELECT id, symbol, direction, lots, sl_pips, tp_pips, comment 
-            FROM trade_commands 
-            WHERE status = 'PENDING'
-            ORDER BY id ASC
-        """)
+        if login_val > 0:
+            cur.execute("""
+                SELECT id, symbol, direction, lots, sl_pips, tp_pips, comment 
+                FROM trade_commands 
+                WHERE status = 'PENDING' AND (mt5_login = %s OR (mt5_login IS NULL AND %s = 530316))
+                ORDER BY id ASC
+            """, (login_val, login_val))
+        else:
+            cur.execute("""
+                SELECT id, symbol, direction, lots, sl_pips, tp_pips, comment 
+                FROM trade_commands 
+                WHERE status = 'PENDING'
+                ORDER BY id ASC
+            """)
         commands = cur.fetchall()
         
         for row in commands:
@@ -764,35 +811,69 @@ def get_blue_guardian_lots(
     order_type=None,
     entry_price: float = 0.0,
     sl_price: float = 0.0,
-    max_risk_usd: float = 52.0,
+    max_risk_usd: float = None,
 ) -> float:
     """
-    Smart $52 Max-Risk Institutional Prop Firm Lot Sizing Engine:
-    - Gold / Silver: Base 0.07 lots max; auto-scales down dynamically so SL loss <= $52.00 USD.
-    - Indices (US30, NAS100): Exact <= $52.00 risk sizing using live MT5 tick_value & order_calc_profit
-      (never rounds up to volume_min if min_vol would breach max_risk_usd -> returns 0.0).
-    - Forex: Up to 0.51 lots max, auto-scaled down dynamically via live MT5 tick_value & order_calc_profit
-      (or standard 100k FX fallback offline) so per-trade SL loss NEVER exceeds $52.00 USD.
+    Proportional Institutional Prop Firm Lot Sizing Engine (0.52% Risk + <= 78% Blue Guardian Margin Cap):
+    - 10K (#530316): max_risk = $52.00 | Metals max 0.07 | FX max 0.51 | Indices max 5.00
+    - 25K (#649570): max_risk = $130.00 (2.5x) | Metals max 0.18 | FX max 1.28 | Indices max 12.50
+    Enforces strict margin cap (<= 78% of free margin using actual order_type) across ALL asset classes.
     """
     import math
-    risk_budget = float(max_risk_usd or 52.0)
+    if max_risk_usd is None:
+        risk_budget = float(get_account_risk_profile()["max_risk_usd"])
+    else:
+        risk_budget = float(max_risk_usd)
+    acct_scale = max(1.0, risk_budget / 52.0)
+
     sym_upper = symbol.upper()
     is_gold = ("XAU" in sym_upper) or ("GOLD" in sym_upper)
     is_silver = ("XAG" in sym_upper) or ("SILVER" in sym_upper)
+    resolved_sym = symbol
+    mt5_ot = order_type if order_type is not None else getattr(mt5, "ORDER_TYPE_BUY", 0)
+
     if is_gold or is_silver or category == "metals":
-        max_lot = 0.07
+        max_lot = round(0.07 * acct_scale, 2)
         if sl_dist_price and sl_dist_price > 0:
             contract_sz = 5000.0 if is_silver else 100.0
+            if 0.01 * float(sl_dist_price) * contract_sz > risk_budget + 1e-6:
+                return 0.0
             safe_lot = math.floor((risk_budget / (float(sl_dist_price) * contract_sz)) * 100.0 + 1e-9) / 100.0
-            return round(max(0.01, min(max_lot, safe_lot)), 2)
-        return max_lot
+            safe_lot = round(max(0.01, min(max_lot, safe_lot)), 2)
+        else:
+            safe_lot = max_lot
+
+        try:
+            if mt5.initialize():
+                resolved_sym = resolve_broker_symbol(symbol)
+                acc = mt5.account_info()
+                tick_now = mt5.symbol_info_tick(resolved_sym)
+                info_m = mt5.symbol_info(resolved_sym)
+                if acc and tick_now and acc.margin_free > 0:
+                    ref_px = float((tick_now.ask if mt5_ot == 0 else tick_now.bid) or tick_now.ask or tick_now.bid or 0.0)
+                    v_min = float(getattr(info_m, "volume_min", 0.01) or 0.01) if info_m else 0.01
+                    v_step = float(getattr(info_m, "volume_step", 0.01) or 0.01) if info_m else 0.01
+                    if ref_px > 0:
+                        max_safe_margin = acc.margin_free * 0.78
+                        while safe_lot >= v_min:
+                            req_m = mt5.order_calc_margin(mt5_ot, resolved_sym, safe_lot, ref_px)
+                            if req_m is None or req_m <= max_safe_margin:
+                                break
+                            next_lot = round(safe_lot - v_step, 2)
+                            if next_lot >= safe_lot:
+                                break
+                            safe_lot = next_lot
+                        if safe_lot < v_min:
+                            return 0.0
+        except Exception:
+            pass
+        return round(safe_lot, 2)
 
     is_idx = (
         category == "indices"
         or any(x in sym_upper for x in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX"))
     )
 
-    resolved_sym = symbol
     info = None
     try:
         if mt5.initialize():
@@ -808,6 +889,9 @@ def get_blue_guardian_lots(
         eff_sl_dist = abs(float(entry_price) - float(sl_price))
     if eff_sl_dist <= 0:
         eff_sl_dist = 50.0 if is_idx else (0.20 if "JPY" in sym_upper else 0.0020)
+
+    max_fx_lot = round(0.51 * acct_scale, 2)
+    max_idx_lot = round(5.0 * acct_scale, 2)
 
     if info is None:
         if is_idx:
@@ -825,7 +909,7 @@ def get_blue_guardian_lots(
         safe_fx = math.floor(raw_fx * 100.0 + 1e-9) / 100.0
         if safe_fx < 0.01:
             return 0.0 if (0.01 * eff_sl_dist * usd_per_unit > risk_budget + 1e-6) else 0.01
-        return round(min(0.51, safe_fx), 2)
+        return round(min(max_fx_lot, safe_fx), 2)
 
     vol_min = float(getattr(info, "volume_min", 0.01) or 0.01)
     vol_max = float(getattr(info, "volume_max", 25.0) or 25.0)
@@ -844,7 +928,6 @@ def get_blue_guardian_lots(
     if tick_val > 0 and tick_sz > 0:
         usd_rates.append(tick_val / tick_sz)
 
-    mt5_ot = order_type if order_type is not None else getattr(mt5, "ORDER_TYPE_BUY", 0)
     if float(entry_price or 0.0) > 0 and float(sl_price or 0.0) > 0 and hasattr(mt5, "order_calc_profit"):
         try:
             pnl_1lot = mt5.order_calc_profit(mt5_ot, resolved_sym, 1.0, float(entry_price), float(sl_price))
@@ -860,13 +943,13 @@ def get_blue_guardian_lots(
         return 0.01
 
     usd_per_pt_1lot = max(usd_rates)
-    max_cat_lot = min(vol_max, 5.0 if is_idx else 0.51)
+    max_cat_lot = min(vol_max, max_idx_lot if is_idx else max_fx_lot)
     raw_lot = risk_budget / (eff_sl_dist * usd_per_pt_1lot)
 
     steps = math.floor((raw_lot / vol_step) + 1e-9)
     safe_lot = round(min(max_cat_lot, steps * vol_step), step_dec)
 
-    # NEVER round UP to vol_min if vol_min itself exceeds the $52 max risk cap
+    # NEVER round UP to vol_min if vol_min itself exceeds the account's max_risk_usd cap
     if safe_lot < vol_min or steps <= 0:
         min_loss = vol_min * eff_sl_dist * usd_per_pt_1lot
         if min_loss <= risk_budget + 1e-6:
@@ -896,16 +979,16 @@ def get_blue_guardian_lots(
         logger.warning(f"🛑 [MAX ${risk_budget:.0f} RISK GUARD] {resolved_sym} stepped below min_vol={vol_min}. Trade ABORTED.")
         return 0.0
 
-    # Free margin safety cap (never exceed 80% of available free margin)
+    # Free margin safety cap (never exceed 78% of available free margin per Blue Guardian 80% rule)
     try:
         acc = mt5.account_info()
         tick_now = mt5.symbol_info_tick(resolved_sym)
         if acc and tick_now and acc.margin_free > 0:
-            ref_px = float(tick_now.ask or tick_now.bid or 0.0)
+            ref_px = float((tick_now.ask if mt5_ot == 0 else tick_now.bid) or tick_now.ask or tick_now.bid or 0.0)
             if ref_px > 0:
-                max_safe_margin = acc.margin_free * 0.80
+                max_safe_margin = acc.margin_free * 0.78
                 while safe_lot >= vol_min:
-                    req_m = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, resolved_sym, safe_lot, ref_px)
+                    req_m = mt5.order_calc_margin(mt5_ot, resolved_sym, safe_lot, ref_px)
                     if req_m is None or req_m <= max_safe_margin:
                         break
                     next_lot = round(safe_lot - vol_step, step_dec)
@@ -933,19 +1016,24 @@ def execute_mt5_smc_order(
     fallback_tick,
     best_sig: dict,
     signal_id,
-    max_risk_usd: float = 52.0,
+    max_risk_usd: float = None,
 ):
     """
     Single unified BUY/SELL MT5 execution gate enforcing:
     1. Live fresh-tick SL side & max SL cap sanity check.
-    2. Exact $52.00 max risk lot calculation (NEVER forces lot up to broker volume_min).
-    3. Single-trade lock verification right before order_send.
-    4. Execution + retcode 10014 protection via send_order(..., max_risk_usd=max_risk_usd).
+    2. Proportional max risk lot calculation ($52 10K / $130 25K) + strict <= 78% combined margin cap.
+    3. True 1:1 MT5-to-DB sync on both Hedging (TP1+TP2 split or merge detect) and Netting (single order + automatic 50% TP1 partial close + BE lock).
+    4. Single unified Discord Open alert with account banner.
     """
+    login_val = resolve_active_login()
+    risk_prof = get_account_risk_profile(login_val)
+    eff_max_risk = float(max_risk_usd if max_risk_usd is not None else risk_prof["max_risk_usd"])
+    acct_banner = risk_prof["banner"]
+
     pre_cnt, _, pre_syms = get_active_pairs_and_symbols()
     side_str = "BUY" if is_long else "SELL"
     if pre_cnt >= MAX_CONCURRENT_TRADES or len(pre_syms) > 0:
-        logger.warning(f"🛡️ [PRE-ORDER SINGLE TRADE LOCK] Aborting {side_str} on {symbol_resolved} — MT5 already has active trade/order ({pre_syms}).")
+        logger.warning(f"🛡️ [PRE-ORDER SINGLE TRADE LOCK] {acct_banner} Aborting {side_str} on {symbol_resolved} — MT5 already has active trade/order ({pre_syms}).")
         return None
 
     tick_now = mt5.symbol_info_tick(symbol_resolved) or fallback_tick
@@ -982,18 +1070,18 @@ def execute_mt5_smc_order(
         order_type=trade_type,
         entry_price=exec_entry,
         sl_price=sl_val,
-        max_risk_usd=max_risk_usd,
+        max_risk_usd=eff_max_risk,
     )
     info_a = mt5.symbol_info(symbol_resolved)
     min_vol_a = float(getattr(info_a, "volume_min", 0.01) or 0.01) if info_a else 0.01
     if lots_a <= 0 or lots_a < min_vol_a:
-        logger.error(f"🛑 [MAX ${max_risk_usd:.0f} RISK GUARD] Aborted {side_str} on {symbol_resolved}: safe lots={lots_a} < broker min_vol={min_vol_a} at SL dist={exec_sl_dist:.2f}.")
+        logger.error(f"🛑 [MAX ${eff_max_risk:.0f} RISK GUARD] {acct_banner} Aborted {side_str} on {symbol_resolved}: safe lots={lots_a} < broker min_vol={min_vol_a} at SL dist={exec_sl_dist:.2f}.")
         return None
 
     est_loss = estimate_sl_loss_usd(symbol_resolved, trade_type, lots_a, exec_entry, sl_val, info=info_a)
     if category_a in ("metals", "indices"):
-        if est_loss is None or est_loss > float(max_risk_usd) + 1e-6:
-            logger.error(f"🛑 [MAX ${max_risk_usd:.0f} RISK GUARD] Aborted {side_str} on {symbol_resolved}: estimated SL loss ({est_loss}) exceeds ${max_risk_usd:.2f}!")
+        if est_loss is None or est_loss > eff_max_risk + 1e-6:
+            logger.error(f"🛑 [MAX ${eff_max_risk:.0f} RISK GUARD] {acct_banner} Aborted {side_str} on {symbol_resolved}: estimated SL loss ({est_loss}) exceeds ${eff_max_risk:.2f}!")
             return None
 
     vol_step = float(getattr(info_a, "volume_step", 0.01) or 0.01) if info_a else 0.01
@@ -1006,20 +1094,31 @@ def execute_mt5_smc_order(
     netting_mode = getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_NETTING", 0)
     is_hedging_acc = (acc_chk is None) or (int(getattr(acc_chk, "margin_mode", 2)) != int(netting_mode))
 
-    can_split_dual = (
-        is_hedging_acc
-        and float(tp1_val or 0.0) > 0
+    # Strict <= 78% Combined Margin Guard across full planned volume BEFORE firing Leg 1
+    if acc_chk and float(getattr(acc_chk, "margin_free", 0.0) or 0.0) > 0 and hasattr(mt5, "order_calc_margin"):
+        try:
+            tot_margin_est = mt5.order_calc_margin(trade_type, symbol_resolved, lots_a, exec_entry)
+            max_allowed_m = float(acc_chk.margin_free) * 0.78
+            if tot_margin_est is not None and tot_margin_est > max_allowed_m:
+                logger.warning(f"🛑 [COMBINED MARGIN GUARD] {acct_banner} {symbol_resolved} {lots_a} lots requires ${tot_margin_est:.2f} > 78% free margin (${max_allowed_m:.2f}). Aborting entry.")
+                return None
+        except Exception:
+            pass
+
+    has_valid_tp1 = (
+        float(tp1_val or 0.0) > 0
         and abs(float(tp_val) - float(tp1_val)) > min_tp_sep
         and ((is_long and float(tp1_val) > exec_entry) or ((not is_long) and float(tp1_val) < exec_entry))
         and lots_tp1 >= min_vol_a
         and lots_tp2 >= min_vol_a
     )
+    can_split_dual = bool(is_hedging_acc and has_valid_tp1)
 
-    risk_arg = max_risk_usd if category_a in ("metals", "indices") else None
+    risk_arg = eff_max_risk if category_a in ("metals", "indices") else None
     filled_legs = []
 
     if can_split_dual:
-        budget_1 = round(float(max_risk_usd) * (lots_tp1 / max(lots_a, 1e-9)), 2) if risk_arg is not None else None
+        budget_1 = round(eff_max_risk * (lots_tp1 / max(lots_a, 1e-9)), 2) if risk_arg is not None else None
         res_1 = send_order(
             symbol_resolved, trade_type, exec_entry, lots_tp1, sl_val, tp1_val, "JS_TP1",
             max_risk_usd=budget_1,
@@ -1028,10 +1127,10 @@ def execute_mt5_smc_order(
             v1 = float(getattr(res_1, "volume", 0.0) or lots_tp1)
             px1 = float(getattr(res_1, "price", 0.0) or exec_entry)
             r1 = estimate_sl_loss_usd(symbol_resolved, trade_type, v1, px1, sl_val, info=info_a) or 0.0
-            log_trade_entry(res_1.order, symbol_resolved, side_str, v1, px1, utc_now_naive(), "JS_TP1", signal_id)
+            log_trade_entry(res_1.order, symbol_resolved, side_str, v1, px1, utc_now_naive(), "JS_TP1", signal_id, login_id=login_val, sl=sl_val, tp=tp1_val, suppress_discord=True)
             filled_legs.append(("TP1", res_1, v1, px1, float(tp1_val), r1))
 
-            rem_risk = round(max(0.0, float(max_risk_usd) - r1), 2) if risk_arg is not None else None
+            rem_risk = round(max(0.0, eff_max_risk - r1), 2) if risk_arg is not None else None
             min_lot_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, min_vol_a, px1, sl_val, info=info_a)
             if rem_risk is None or (min_lot_risk is not None and min_lot_risk <= rem_risk + 1e-6):
                 res_2 = send_order(
@@ -1042,9 +1141,30 @@ def execute_mt5_smc_order(
                     v2 = float(getattr(res_2, "volume", 0.0) or lots_tp2)
                     px2 = float(getattr(res_2, "price", 0.0) or px1)
                     r2 = estimate_sl_loss_usd(symbol_resolved, trade_type, v2, px2, sl_val, info=info_a) or 0.0
-                    log_trade_entry(res_2.order, symbol_resolved, side_str, v2, px2, utc_now_naive(), "JS_TP2", signal_id)
-                    register_split_tickets(res_1.order, res_2.order)
-                    filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
+                    # Check whether MT5 merged both deals into one position ticket (netting/merge broker behavior)
+                    sym_pos_now = mt5.positions_get(symbol=symbol_resolved) or ()
+                    merged_pos = next((p for p in sym_pos_now if int(p.ticket) == int(res_1.order) and float(p.volume) >= (v1 + v2 - 0.005)), None)
+                    if len(sym_pos_now) == 1 and (int(res_2.order) == int(res_1.order) or merged_pos is not None):
+                        comb_vol = round(v1 + v2, step_dec)
+                        comb_px = (v1 * px1 + v2 * px2) / max(comb_vol, 1e-9)
+                        try:
+                            conn_m = get_connection()
+                            cur_m = conn_m.cursor()
+                            cur_m.execute(
+                                "UPDATE trades SET lots = %s, entry_price = %s, tp = %s, comment = 'JS_SMC_NETTED' WHERE ticket = %s AND mt5_login = %s",
+                                (comb_vol, comb_px, float(tp_val), int(res_1.order), login_val),
+                            )
+                            conn_m.commit()
+                            cur_m.close()
+                            conn_m.close()
+                        except Exception:
+                            pass
+                        register_netting_tp1_target(res_1.order, symbol_resolved, tp1_val, v1, is_long, comb_px)
+                        filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
+                    else:
+                        log_trade_entry(res_2.order, symbol_resolved, side_str, v2, px2, utc_now_naive(), "JS_TP2", signal_id, login_id=login_val, sl=sl_val, tp=tp_val, suppress_discord=True)
+                        register_split_tickets(res_1.order, res_2.order)
+                        filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
         else:
             # Split failed on leg 1 -> clean fallback to single structural order at primary target
             can_split_dual = False
@@ -1058,7 +1178,9 @@ def execute_mt5_smc_order(
             filled_vol = float(getattr(res_order, "volume", 0.0) or lots_a)
             filled_px = float(getattr(res_order, "price", 0.0) or exec_entry)
             verified_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, filled_vol, filled_px, sl_val, info=info_a) or 0.0
-            log_trade_entry(res_order.order, symbol_resolved, side_str, filled_vol, filled_px, utc_now_naive(), "JS_SMC_STRUCTURE", signal_id)
+            log_trade_entry(res_order.order, symbol_resolved, side_str, filled_vol, filled_px, utc_now_naive(), "JS_SMC_STRUCTURE", signal_id, login_id=login_val, sl=sl_val, tp=tp_val, suppress_discord=True)
+            if has_valid_tp1 and not is_hedging_acc:
+                register_netting_tp1_target(res_order.order, symbol_resolved, tp1_val, lots_tp1, is_long, filled_px)
             filled_legs.append(("SINGLE", res_order, filled_vol, filled_px, float(tp_val), verified_risk))
     else:
         res_order = filled_legs[0][1] if filled_legs else None
@@ -1090,8 +1212,8 @@ def execute_mt5_smc_order(
         dot_emoji = "🟢" if is_long else "🔴"
         tickets_lbl = ", ".join(f"#{leg[1].order}({leg[0]}:{leg[2]:.2f})" for leg in filled_legs)
         logger.info("================================================================================")
-        logger.info("🎉 [ALL REQUIREMENTS FILLED — ORDER EXECUTED!] 🚀")
-        logger.info(f"{dot_emoji} Symbol: {symbol_resolved} | Action: {side_str} | Lots: {tot_vol:.2f} | Avg Price: {avg_px:.5f} | SL: {sl_val:.5f} (Dist: {exec_sl_dist:.2f}, Risk: ${tot_risk:.2f} <= ${max_risk_usd:.2f}) | TP1: {tp1_val:.5f} | TP2: {tp_val:.5f} | {tickets_lbl}")
+        logger.info(f"🎉 [ALL REQUIREMENTS FILLED — ORDER EXECUTED!] {acct_banner} 🚀")
+        logger.info(f"{dot_emoji} Symbol: {symbol_resolved} | Action: {side_str} | Lots: {tot_vol:.2f} | Avg Price: {avg_px:.5f} | SL: {sl_val:.5f} (Dist: {exec_sl_dist:.2f}, Risk: ${tot_risk:.2f} <= ${eff_max_risk:.2f}) | TP1: {tp1_val:.5f} | TP2: {tp_val:.5f} | {tickets_lbl}")
         logger.info("================================================================================")
     return res_order
 
@@ -1188,24 +1310,27 @@ def simulate_win_rate_for_pair(symbol_a: str, symbol_b: str, z_entry=2.0, z_exit
         logger.warning(f"Error simulating win rate for {symbol_a}/{symbol_b}: {e}")
         return 50.0
 
-def cleanup_disabled_scanned_assets(crypto_on, metals_on, forex_on, indices_on, stocks_on=True):
+def cleanup_disabled_scanned_assets(crypto_on, metals_on, forex_on, indices_on, stocks_on=True, login_id=None):
     try:
+        login_val = resolve_active_login(login_id)
         conn = get_connection()
         cur = conn.cursor()
+        scope_sql = " AND mt5_login = %s" if login_val > 0 else ""
+        scope_arg = (login_val,) if login_val > 0 else ()
         if not crypto_on:
-            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%USDT%'")
+            cur.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%USDT%'" + scope_sql, scope_arg)
         if not metals_on:
             for s_a, s_b in CANDIDATE_PAIRS["metals"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s", (f"{s_a}/{s_b}",))
+                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
         if not forex_on:
             for s_a, s_b in CANDIDATE_PAIRS["forex"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s", (f"{s_a}/{s_b}",))
+                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
         if not stocks_on:
             for s_a, s_b in CANDIDATE_PAIRS["stocks"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s", (f"{s_a}/{s_b}",))
+                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
         if not indices_on:
             for s_a, s_b in CANDIDATE_PAIRS["indices"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s", (f"{s_a}/{s_b}",))
+                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
         conn.commit()
         cur.close()
         conn.close()
@@ -1379,9 +1504,13 @@ def sync_mt5_open_positions_with_db():
             base = p.symbol.upper().split('.')[0]
             active_volume_by_base_symbol[base] = active_volume_by_base_symbol.get(base, 0.0) + float(p.volume)
 
+        login_val = resolve_active_login()
         conn = get_connection()
         cur = conn.cursor()
-        cur.execute("SELECT ticket, symbol, lots, entry_price, order_type, entry_time FROM trades WHERE status = 'OPEN'")
+        if login_val > 0:
+            cur.execute("SELECT ticket, symbol, lots, entry_price, order_type, entry_time FROM trades WHERE status = 'OPEN' AND mt5_login = %s", (login_val,))
+        else:
+            cur.execute("SELECT ticket, symbol, lots, entry_price, order_type, entry_time FROM trades WHERE status = 'OPEN'")
         db_open_trades = cur.fetchall()
         db_tickets = {r[0] for r in db_open_trades}
 
@@ -1390,7 +1519,7 @@ def sync_mt5_open_positions_with_db():
         for p in positions:
             if p.ticket not in db_tickets:
                 dir_str = "BUY" if p.type == mt5.ORDER_TYPE_BUY else "SELL"
-                log_trade_entry(p.ticket, p.symbol, dir_str, float(p.volume), float(p.price_open), mt5_epoch_to_utc_naive(getattr(p, "time", None), p.symbol), "MT5_AUTO_IMPORTED", sl=float(p.sl), tp=float(p.tp))
+                log_trade_entry(p.ticket, p.symbol, dir_str, float(p.volume), float(p.price_open), mt5_epoch_to_utc_naive(getattr(p, "time", None), p.symbol), "MT5_AUTO_IMPORTED", sl=float(p.sl), tp=float(p.tp), login_id=login_val, suppress_discord=True)
                 logger.info(f"📥 [MT5 AUTO-IMPORT] Active MT5 Ticket #{p.ticket} ({p.symbol} {dir_str} {p.volume} lots @ {p.price_open}) auto-imported to DB & Dashboard!")
 
         for ticket, symbol, lots, entry_price, order_type, entry_time in db_open_trades:
@@ -1464,7 +1593,7 @@ def sync_mt5_open_positions_with_db():
                     mult = 10.0 if ("XAU" in symbol.upper() or "XAG" in symbol.upper()) else 10.0
                     profit = pips * mult * float(lots)
 
-            log_trade_exit(ticket, close_price, profit, close_time)
+            log_trade_exit(ticket, close_price, profit, close_time, login_id=login_val, suppress_discord=True)
             logger.info(f"🏁 [MT5 SYNC CLOSE] Ticket #{ticket} ({symbol}) closed. Exit: {close_price:.5f} | PnL: ${profit:.2f}")
             send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Trade Closed (MT5 / Manual Exit)")
 
@@ -1514,21 +1643,27 @@ def _compute_signal_mode_profit(symbol_resolved: str, is_long: bool, lots: float
 
 def monitor_open_signal_only_trades():
     """
-    Tracks active Signals-Only alerts against live MT5 M1 candles & ticks so when TP or SL hits,
-    the Signals Page updates (HIT/SL + simulated PnL) and Discord receives a Close Signal notification.
+    Tracks active Signals-Only alerts against live MT5 M1 candles & ticks scoped to this account
+    so when TP or SL hits, the Signals Page updates (HIT/SL + simulated PnL) and Discord receives a Close Signal notification.
     """
     try:
         if not mt5.initialize():
             return
-        open_sigs = get_open_signal_only_trades(lookback_hours=48)
+        login_val = resolve_active_login()
+        risk_prof = get_account_risk_profile(login_val)
+        acct_scale = float(risk_prof["scale"])
+        open_sigs = get_open_signal_only_trades(lookback_hours=48, login_id=login_val)
         if not open_sigs:
             return
 
-        # Check if any signal ID already corresponds to a real MT5 trade in DB
+        # Check if any signal ID already corresponds to a real MT5 trade in DB for this account
         conn = get_connection()
         cur = conn.cursor()
         sig_ids = [int(r[0]) for r in open_sigs]
-        cur.execute("SELECT DISTINCT signal_id FROM trades WHERE signal_id = ANY(%s)", (sig_ids,))
+        if login_val > 0:
+            cur.execute("SELECT DISTINCT signal_id FROM trades WHERE signal_id = ANY(%s) AND mt5_login = %s", (sig_ids, login_val))
+        else:
+            cur.execute("SELECT DISTINCT signal_id FROM trades WHERE signal_id = ANY(%s)", (sig_ids,))
         executed_ids = {int(r[0]) for r in cur.fetchall() if r[0] is not None}
         cur.close()
         conn.close()
@@ -1551,7 +1686,7 @@ def monitor_open_signal_only_trades():
 
             sym_resolved = resolve_broker_symbol(symbol_a)
             check_and_subscribe_symbol(sym_resolved, expected_symbol=symbol_a)
-            lots_val = float(sig_lots) if sig_lots is not None and float(sig_lots) > 0 else (0.07 if cat == "metals" else (0.60 if cat == "indices" else 0.51))
+            lots_val = float(sig_lots) if sig_lots is not None and float(sig_lots) > 0 else round((0.07 if cat == "metals" else (0.60 if cat == "indices" else 0.51)) * acct_scale, 2)
             sig_open_utc = sig_ts.replace(tzinfo=None) if hasattr(sig_ts, "tzinfo") and sig_ts.tzinfo else sig_ts
 
             exit_status = None
@@ -1645,11 +1780,11 @@ def _get_discord_condition_labels(execution_mode: str = None):
         return "6-CONDITION M1 LTF ENGINE", "Pure SMC M1 LTF Structure (6-Step Verified) 🟢"
     return "7-CONDITION M5 SMC ENGINE", "Pure SMC M5 Structure (7-Step Verified) 🟢"
 
-def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_a, sl_a, tp1, tp2, tp3, lots_a, entry_b, sl_b, lots_b, side_b, is_signal_only=False, execution_mode=None):
-    import os
+def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_a, sl_a, tp1, tp2, tp3, lots_a, entry_b, sl_b, lots_b, side_b, is_signal_only=False, execution_mode=None, login_id=None):
     import requests
     
-    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    login_val, _, _, acct_banner = get_account_branding(login_id)
+    webhook_url = get_discord_webhook_url(login_val)
     if not webhook_url:
         return
         
@@ -1696,6 +1831,7 @@ def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_
         mode_header = "📢 **[ NEW PURE SMC TRADING SIGNAL ]** 📢\n*(Signals Only Mode — Auto-Execution OFF)*" if is_signal_only else "🚀 **[ NEW OPEN POSITION ]** 🚀"
         message = (
             f"@everyone\n"
+            f"{acct_banner}\n"
             f"📢 **PURE SMC / ICT {engine_title}** 📢\n"
             f"{mode_header}\n\n"
             f"{'🟢' if 'BUY' in act_str else '🔴'} **ACTION:** `{act_str}` ({symbol_a})\n"
@@ -1716,11 +1852,11 @@ def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_
     except Exception as e:
         logger.error(f"Error sending Discord open notification: {e}")
 
-def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Target / SL Hit", is_signal_only=False, execution_mode=None):
-    import os
+def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Target / SL Hit", is_signal_only=False, execution_mode=None, login_id=None):
     import requests
     
-    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    login_val, _, _, acct_banner = get_account_branding(login_id)
+    webhook_url = get_discord_webhook_url(login_val)
     if not webhook_url:
         return
         
@@ -1743,6 +1879,7 @@ def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price
         
         message = (
             f"@everyone\n"
+            f"{acct_banner}\n"
             f"📢 **PURE SMC / ICT {engine_title}** 📢\n"
             f"{close_header}\n\n"
             f"📊 **ASSET:** `{symbol}` ({order_type})\n"
@@ -1765,22 +1902,22 @@ def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price
 
 _DISCARD_ALERT_CACHE = {}
 
-def send_discord_discard_notification(action, symbol_a, symbol_b, reason, sl_price=0.0, tp_price=0.0, entry_price=0.0):
+def send_discord_discard_notification(action, symbol_a, symbol_b, reason, sl_price=0.0, tp_price=0.0, entry_price=0.0, login_id=None):
     """Sends a Discord webhook notification when a valid SMC signal is discarded or blocked."""
-    import os
     import requests
     import time
     
-    # Throttle: Only send each discard reason once every 30 minutes (or once per active block session)
+    login_val, _, _, acct_banner = get_account_branding(login_id)
+    # Throttle: Only send each discard reason once every 30 minutes per account + asset
     clean_reason = reason.split("(")[0].strip()
-    throttle_key = f"{symbol_a}_{clean_reason}"
+    throttle_key = f"{login_val}_{symbol_a}_{clean_reason}"
     now_ts = time.time()
     last_ts = _DISCARD_ALERT_CACHE.get(throttle_key, 0)
     if now_ts - last_ts < 1800:
         logger.info(f"🛡️ [DISCORD THROTTLE] Suppressed repeat discard notification for {symbol_a} ({clean_reason}) - already sent recently.")
         return
 
-    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    webhook_url = get_discord_webhook_url(login_val)
     if not webhook_url:
         return
         
@@ -1802,6 +1939,7 @@ def send_discord_discard_notification(action, symbol_a, symbol_b, reason, sl_pri
         entry_str = f"`{entry_price:.{digits_a}f}`" if (entry_price and entry_price > 0) else "`Live Market Price`"
         message = (
             f"@everyone\n"
+            f"{acct_banner}\n"
             f"📢 **PURE SMC / ICT 7-CONDITION SIGNAL ENGINE** 📢\n"
             f"🚫 **[ SIGNAL DISCARDED / BLOCKED ]** 🚫\n\n"
             f"📊 **SIGNAL:** `{act_str}` ({symbol_a})\n"
@@ -1823,14 +1961,14 @@ def send_discord_discard_notification(action, symbol_a, symbol_b, reason, sl_pri
     except Exception as e:
         logger.error(f"Error sending Discord discard notification: {e}")
 
-def send_discord_general_alert(message_text: str):
-    import os
+def send_discord_general_alert(message_text: str, login_id=None):
     import requests
-    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    login_val, _, _, acct_banner = get_account_branding(login_id)
+    webhook_url = get_discord_webhook_url(login_val)
     if not webhook_url:
         return
     try:
-        payload = {"content": message_text}
+        payload = {"content": f"{acct_banner}\n{message_text}"}
         requests.post(webhook_url, json=payload, timeout=5)
     except Exception as e:
         logger.error(f"Failed to send Discord alert: {e}")
@@ -2668,14 +2806,28 @@ def main():
     initialize_database()
     logger.info("Database ready.")
 
-    # Start background heartbeat thread to keep dashboard online during long loops
+    acc_info = initialize_mt5(
+        login_override=os.getenv("BOT_MT5_LOGIN"),
+        terminal_path_override=os.getenv("BOT_MT5_TERMINAL_PATH"),
+    )
+    boot_login = int(acc_info.login)
+    set_active_bot_context(boot_login, os.getenv("BOT_MT5_LABEL"))
+    ensure_bot_state_for_login(boot_login, account_label=os.getenv("BOT_MT5_LABEL"), initial_balance=acc_info.balance)
+    import risk_safeguards
+    boot_prof = risk_safeguards.get_account_risk_profile(boot_login, acc_info.equity)
+
+    # Start background heartbeat thread strictly scoped to this worker's MT5 login
     def heartbeat_worker():
         import threading
         while True:
             try:
+                hb_login = resolve_active_login()
                 conn = get_connection()
                 cur = conn.cursor()
-                cur.execute("UPDATE bot_state SET last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = 1")
+                if hb_login > 0:
+                    cur.execute("UPDATE bot_state SET last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s", (hb_login,))
+                else:
+                    cur.execute("UPDATE bot_state SET last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = (SELECT MIN(id) FROM bot_state)")
                 conn.commit()
                 cur.close()
                 conn.close()
@@ -2686,9 +2838,9 @@ def main():
     import threading
     h_thread = threading.Thread(target=heartbeat_worker, daemon=True)
     h_thread.start()
-    logger.info("Background heartbeat thread started.")
+    logger.info(f"Background heartbeat thread started for {boot_prof['banner']}.")
     
-    db_cfg = fetch_db_config()
+    db_cfg = fetch_db_config(boot_login)
     if db_cfg:
         new_pair, new_sl, new_tp, new_smc, new_auto_exec, new_crypto, new_metals, new_forex, new_indices, new_risk_limits, new_z_entry, new_def_lots, new_max_trades, new_knife, new_obi, new_vol, new_stocks, new_halt, new_max_dd = db_cfg[:19]
         SL_PIPS = new_sl
@@ -2699,10 +2851,9 @@ def main():
         INDICES_ENABLED = bool(new_indices)
         STOCKS_ENABLED = bool(new_stocks)
         RISK_LIMITS_ENABLED = bool(new_risk_limits)
-        import risk_safeguards
         risk_safeguards.HALT_DAILY_DRAWDOWN_PCT = float(new_halt) if new_halt is not None else 1.00
         risk_safeguards.MAX_DAILY_LOSS_PERCENT = float(new_halt) if new_halt is not None else 1.00
-        risk_safeguards.MAX_DAILY_DRAWDOWN_PCT = float(new_max_dd) if new_max_dd is not None else 3.30
+        risk_safeguards.MAX_DAILY_DRAWDOWN_PCT = float(new_max_dd) if new_max_dd is not None else 3.00
         if len(db_cfg) > 19:
             risk_safeguards.SESSION_GUARD_ENABLED = bool(db_cfg[19])
             risk_safeguards.SESSION_START_HOUR = float(db_cfg[20])
@@ -2712,10 +2863,9 @@ def main():
             risk_safeguards.SESSION2_START_HOUR = float(db_cfg[23])
             risk_safeguards.SESSION2_END_HOUR = float(db_cfg[24])
 
-    # Clean up ONLY genuinely disabled categories after syncing live DB toggles
-    cleanup_disabled_scanned_assets(CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED)
+    # Clean up ONLY genuinely disabled categories for this account after syncing live DB toggles
+    cleanup_disabled_scanned_assets(CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED, login_id=boot_login)
 
-    acc_info = initialize_mt5()
     q_cov, r_cov = get_kf_parameters(GLOBAL_CONFIG["SYMBOL_A"])
     init_beta_val = EXPECTED_BETA_SIGN.get(f"{GLOBAL_CONFIG['SYMBOL_A']}/{GLOBAL_CONFIG['SYMBOL_B']}", 1)
     kf = KalmanFilterRegression(transition_covariance=q_cov, observation_covariance=r_cov, initial_beta=init_beta_val)
@@ -2732,14 +2882,13 @@ def main():
     active_pair_z_score = 0.0
     active_pair_velocity = 0.0
 
-    import risk_safeguards
     logger.info("Quantitative core pipeline active.")
     logger.info(
-        f"[ACTIVE SYSTEM CONFIG] Strategy: PRO MTF SMC (M15 Bias -> M5 Sweep -> M1 LTF Indices Refinement + S8 FVG-Defense SL) "
-        f"| Tight SL Caps: Gold $10.00 / US30 105pt / NAS100 85pt | Max Risk: <= $52.00 USD "
-        f"| BE: +$50.00 Pure Breakeven | S9 Target: M15 Opposing Liquidity (>=1.85R) "
-        f"| Halt Limit: {risk_safeguards.HALT_DAILY_DRAWDOWN_PCT:.2f}% | Max Limit: {risk_safeguards.MAX_DAILY_DRAWDOWN_PCT:.2f}% "
-        f"| Minimum Hold: {risk_safeguards.MINIMUM_HOLD_TIME_SECONDS}s | Metals Lots: {DEFAULT_LOT_SIZES.get('metals')} | Forex Lots: {DEFAULT_LOT_SIZES.get('forex')}"
+        f"[ACTIVE SYSTEM CONFIG] {boot_prof['banner']} | Capital: ${boot_prof['capital_usd']:,.0f} (Scale {boot_prof['scale']:.2f}x) "
+        f"| Max Risk: <= ${boot_prof['max_risk_usd']:.2f} USD | BE Trigger: +${boot_prof['be_trigger_usd']:.2f} "
+        f"| Floating Cap: -${boot_prof['floating_loss_cap_usd']:.2f} (2.50%) | Margin Cap: 78% "
+        f"| Tight SL Caps: Gold $10.00 / US30 105pt / NAS100 85pt | M1 LTF: {M1_LTF_ENABLED} "
+        f"| Halt Limit: {risk_safeguards.HALT_DAILY_DRAWDOWN_PCT:.2f}% | Max Limit: {risk_safeguards.MAX_DAILY_DRAWDOWN_PCT:.2f}%"
     )
 
 
@@ -2756,19 +2905,7 @@ def main():
     aamd_normal_cache = {}
     _purged_missing_pairs = set()
 
-    active_login_id = None
-    try:
-        from database import get_connection
-        conn = get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT mt5_login FROM bot_state WHERE id = 1")
-        row = cur.fetchone()
-        if row and row[0]:
-            active_login_id = int(row[0])
-        cur.close()
-        conn.close()
-    except Exception as e:
-        logger.error(f"Error loading initial mt5_login from database: {e}")
+    active_login_id = boot_login
 
     peak_floating_profit = 0.0
     while True:
@@ -2783,8 +2920,9 @@ def main():
                 continue
 
             current_login = int(acc_info.login)
+            set_active_bot_context(current_login)
             
-            # Auto-sync active MT5 account to mt5_accounts table
+            # Auto-sync this running MT5 account to mt5_accounts WITHOUT deactivating other concurrent workers!
             try:
                 acc_type = "REAL" if acc_info.trade_mode == 2 else ("DEMO" if acc_info.trade_mode == 0 else "CONTEST")
                 save_or_update_mt5_account(
@@ -2796,67 +2934,58 @@ def main():
                     balance=acc_info.balance,
                     equity=acc_info.equity,
                     currency=acc_info.currency,
-                    company=acc_info.company
+                    company=acc_info.company,
+                    deactivate_others=False,
                 )
-            except Exception as ex_acc:
+            except Exception:
                 pass
 
-            # Check if an Account Switch was requested from Dashboard
-            try:
-                target_login_req = get_target_mt5_login()
-                if target_login_req and target_login_req != current_login:
-                    logger.info(f"🔄 [ACCOUNT SWITCH REQUESTED] Switching from #{current_login} to Target Login #{target_login_req}...")
-                    conn_acc = get_connection()
-                    cur_acc = conn_acc.cursor()
-                    cur_acc.execute("SELECT server, password FROM mt5_accounts WHERE login = %s", (target_login_req,))
-                    acc_cred = cur_acc.fetchone()
-                    cur_acc.close()
-                    conn_acc.close()
+            # Only allow legacy in-place terminal switch when NOT pinned by --login worker mode
+            if not os.getenv("BOT_MT5_LOGIN"):
+                try:
+                    target_login_req = get_target_mt5_login(current_login)
+                    if target_login_req and target_login_req != current_login:
+                        logger.info(f"🔄 [ACCOUNT SWITCH REQUESTED] Switching from #{current_login} to Target Login #{target_login_req}...")
+                        conn_acc = get_connection()
+                        cur_acc = conn_acc.cursor()
+                        cur_acc.execute("SELECT server, password FROM mt5_accounts WHERE login = %s", (target_login_req,))
+                        acc_cred = cur_acc.fetchone()
+                        cur_acc.close()
+                        conn_acc.close()
 
-                    if acc_cred:
-                        t_server, t_pwd = acc_cred[0], acc_cred[1]
-                        login_ok = False
-                        if t_pwd and len(str(t_pwd).strip()) > 0:
-                            login_ok = mt5.login(login=int(target_login_req), password=str(t_pwd), server=str(t_server))
+                        if acc_cred:
+                            t_server, t_pwd = acc_cred[0], acc_cred[1]
+                            login_ok = mt5.login(login=int(target_login_req), password=str(t_pwd), server=str(t_server)) if (t_pwd and len(str(t_pwd).strip()) > 0) else mt5.login(login=int(target_login_req), server=str(t_server))
+                            if login_ok:
+                                logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched to MT5 #{target_login_req} ({t_server})!")
+                                clear_target_mt5_login(current_login)
+                                time.sleep(2)
+                                continue
+                            else:
+                                err_c = mt5.last_error()
+                                logger.error(f"❌ [ACCOUNT SWITCH FAILED] MT5 login error: {err_c}")
+                                clear_target_mt5_login(current_login)
                         else:
-                            login_ok = mt5.login(login=int(target_login_req), server=str(t_server))
+                            logger.error(f"❌ Target login #{target_login_req} not found in mt5_accounts registry.")
+                            clear_target_mt5_login(current_login)
+                except Exception as ex_sw:
+                    logger.error(f"Error checking target account switch: {ex_sw}")
 
-                        if login_ok:
-                            logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched to MT5 #{target_login_req} ({t_server})!")
-                            clear_target_mt5_login()
-                            time.sleep(2)
-                            continue
-                        else:
-                            err_c = mt5.last_error()
-                            logger.error(f"❌ [ACCOUNT SWITCH FAILED] MT5 login error: {err_c}")
-                            clear_target_mt5_login()
-                    else:
-                        logger.error(f"❌ Target login #{target_login_req} not found in mt5_accounts registry.")
-                        clear_target_mt5_login()
-            except Exception as ex_sw:
-                logger.error(f"Error checking target account switch: {ex_sw}")
-
-            # Check if there is an account switch OR a startup mismatch on 0 trades today
-            from database import get_connection
+            # Check startup sync scoped strictly to current_login
             startup_mismatch = False
+            db_login = current_login
             try:
                 conn = get_connection()
                 cur = conn.cursor()
-                cur.execute("SELECT mt5_login, initial_balance FROM bot_state WHERE id = 1")
+                cur.execute("SELECT mt5_login, initial_balance FROM bot_state WHERE mt5_login = %s LIMIT 1", (current_login,))
                 state_row = cur.fetchone()
                 db_login = int(state_row[0]) if (state_row and state_row[0] is not None) else 0
-                db_initial = float(state_row[1]) if (state_row and state_row[1] is not None) else 0.0
-                
-                # Check active positions count
-                cur.execute("SELECT COUNT(*) FROM trades WHERE status = 'OPEN'")
-                open_trades_count = cur.fetchone()[0] or 0
                 
                 if db_login > 0 and current_login > 0 and db_login != current_login:
                     startup_mismatch = True
                 
-                # Purge any legacy Platinum/Palladium rows from scanned_assets
                 cur_purge = conn.cursor()
-                cur_purge.execute("DELETE FROM scanned_assets WHERE symbol_pair LIKE '%XPTUSD%' OR symbol_pair LIKE '%XPDUSD%'")
+                cur_purge.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%XPTUSD%' OR symbol_pair LIKE '%XPDUSD%')", (current_login,))
                 conn.commit()
                 cur_purge.close()
                 
@@ -3077,27 +3206,27 @@ def main():
             is_news_halted = is_news_blocked
 
             # ── 1. COMPILE CANDIDATE PAIRS ──
-            # Check Master Bot Engine Running State (Dashboard Toggle)
-            is_engine_active = get_bot_running_state()
+            # Check Master Bot Engine Running State scoped strictly to this account's bot_state row
+            is_engine_active = get_bot_running_state(login_id=current_login)
             if not is_engine_active:
                 try:
                     conn_sb = get_connection()
                     cur_sb = conn_sb.cursor()
-                    cur_sb.execute("UPDATE bot_state SET system_status = 'ENGINE STOPPED 🛑 (Standby)', last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = 1")
+                    cur_sb.execute("UPDATE bot_state SET system_status = 'ENGINE STOPPED 🛑 (Standby)', last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s", (current_login,))
                     conn_sb.commit()
                     cur_sb.close()
                     conn_sb.close()
                 except Exception:
                     pass
                 if win_rate_loop_counter % 20 == 0:
-                    logger.info("⏸️ [ENGINE STOPPED] Trading bot is in Standby mode via Dashboard Toggle. No market scans or trades will be executed.")
+                    logger.info(f"⏸️ [ENGINE STOPPED #{current_login}] Trading bot is in Standby mode via Dashboard Toggle. No market scans or trades will be executed.")
                 time.sleep(3)
                 continue
             else:
                 try:
                     conn_sb = get_connection()
                     cur_sb = conn_sb.cursor()
-                    cur_sb.execute("UPDATE bot_state SET system_status = CASE WHEN auto_execute THEN 'RUNNING (Active)' ELSE 'RUNNING (Signals Only)' END, last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = 1 AND system_status LIKE '%STOPPED%'")
+                    cur_sb.execute("UPDATE bot_state SET system_status = CASE WHEN auto_execute THEN 'RUNNING (Active)' ELSE 'RUNNING (Signals Only)' END, last_heartbeat = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s AND system_status LIKE '%STOPPED%'", (current_login,))
                     conn_sb.commit()
                     cur_sb.close()
                     conn_sb.close()
@@ -3185,16 +3314,18 @@ def main():
             except Exception:
                 pass
 
-            # ── EMERGENCY HARD DRAWDOWN & FLOATING LOSS SAFEGUARD ($175.00 / 1.75% MAX CAP) ──
+            # ── EMERGENCY HARD DRAWDOWN & FLOATING LOSS SAFEGUARD (2.50% Proportional Inside Blue Guardian 3.0% Nano DLL) ──
             if has_positions and active_js_positions:
                 try:
                     from risk_safeguards import get_or_create_daily_start_equity
                     start_eq_guard = get_or_create_daily_start_equity(acc_info.equity)
                     daily_loss_usd = start_eq_guard - acc_info.equity
                     daily_loss_pct = (daily_loss_usd / start_eq_guard) * 100.0 if start_eq_guard > 0 else 0.0
-                    
-                    if RISK_LIMITS_ENABLED and floating_profit <= -330.0:
-                        logger.error(f"[EMERGENCY DRAWDOWN GUARD] Floating loss (${floating_profit:.2f}) breached safety cap (-$330.00). AUTO-CLOSING ALL TRADES IMMEDIATELY!")
+                    acct_guard_prof = get_account_risk_profile(current_login, acc_info.equity)
+                    floating_cap_usd = -abs(float(acct_guard_prof["floating_loss_cap_usd"]))
+
+                    if RISK_LIMITS_ENABLED and floating_profit <= floating_cap_usd:
+                        logger.error(f"🚨 [EMERGENCY DRAWDOWN GUARD] {acct_guard_prof['banner']} Floating loss (${floating_profit:.2f}) breached safety cap (${floating_cap_usd:.2f}). AUTO-CLOSING ALL TRADES IMMEDIATELY!")
                         for pos in active_js_positions:
                             pos_type_str = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
                             close_single_trade(pos.symbol, pos.ticket, pos.volume, pos_type_str)
@@ -3233,8 +3364,8 @@ def main():
                     updated_tickets = set()
                     for pos in positions:
                         cur.execute(
-                            "UPDATE trades SET close_price = %s, profit = %s WHERE ticket = %s AND status = 'OPEN'",
-                            (float(pos.price_current), float(pos.profit), int(pos.ticket))
+                            "UPDATE trades SET close_price = %s, profit = %s WHERE ticket = %s AND status = 'OPEN' AND mt5_login = %s",
+                            (float(pos.price_current), float(pos.profit), int(pos.ticket), current_login)
                         )
                         if cur.rowcount > 0:
                             updated_tickets.add(int(pos.ticket))
@@ -3244,19 +3375,19 @@ def main():
                         if int(pos.ticket) not in updated_tickets:
                             pos_sym_base = pos.symbol.upper().split('.')[0]
                             cur.execute(
-                                "SELECT ticket FROM trades WHERE status = 'OPEN' AND UPPER(SPLIT_PART(symbol, '.', 1)) = %s",
-                                (pos_sym_base,)
+                                "SELECT ticket FROM trades WHERE status = 'OPEN' AND UPPER(SPLIT_PART(symbol, '.', 1)) = %s AND mt5_login = %s",
+                                (pos_sym_base, current_login)
                             )
                             db_tickets = [row[0] for row in cur.fetchall()]
                             if db_tickets:
                                 distributed_profit = float(pos.profit) / len(db_tickets)
                                 for tkt in db_tickets:
                                     cur.execute(
-                                        "UPDATE trades SET close_price = %s, profit = %s WHERE ticket = %s",
-                                        (float(pos.price_current), distributed_profit, int(tkt))
+                                        "UPDATE trades SET close_price = %s, profit = %s WHERE ticket = %s AND mt5_login = %s",
+                                        (float(pos.price_current), distributed_profit, int(tkt), current_login)
                                     )
 
-                cur.execute("SELECT ticket, symbol, order_type, lots, entry_price FROM trades WHERE status = 'OPEN'")
+                cur.execute("SELECT ticket, symbol, order_type, lots, entry_price FROM trades WHERE status = 'OPEN' AND mt5_login = %s", (current_login,))
                 open_trades = cur.fetchall()
                 for ticket, symbol, order_type, lots, entry_price in open_trades:
                     cat = get_symbol_category(symbol)
@@ -3281,7 +3412,7 @@ def main():
             try:
                 conn_open = get_connection()
                 cur_open = conn_open.cursor()
-                cur_open.execute("SELECT DISTINCT symbol FROM trades WHERE status = 'OPEN'")
+                cur_open.execute("SELECT DISTINCT symbol FROM trades WHERE status = 'OPEN' AND mt5_login = %s", (current_login,))
                 open_trade_symbols = {row[0].upper() for row in cur_open.fetchall()}
                 cur_open.close()
                 conn_open.close()
@@ -3913,19 +4044,21 @@ def main():
                         # Extended TP3 reference level
                         tp3_val = entry_a + (tp_dist * 1.5) if is_long else entry_a - (tp_dist * 1.5)
 
+                        acct_exec_prof = get_account_risk_profile(current_login, current_equity)
+                        dyn_max_risk_usd = float(acct_exec_prof["max_risk_usd"])
                         mt5_dir_type = getattr(mt5, "ORDER_TYPE_BUY", 0) if is_long else getattr(mt5, "ORDER_TYPE_SELL", 1)
                         if best_cat_a in ("metals", "indices") or "XAU" in S_A.upper() or "XAG" in S_A.upper():
-                            lots_a = get_blue_guardian_lots(S_A_resolved, best_cat_a, sl_dist_price=sl_dist, order_type=mt5_dir_type, entry_price=entry_a, sl_price=sl_a, max_risk_usd=52.0)
+                            lots_a = get_blue_guardian_lots(S_A_resolved, best_cat_a, sl_dist_price=sl_dist, order_type=mt5_dir_type, entry_price=entry_a, sl_price=sl_a, max_risk_usd=dyn_max_risk_usd)
                         elif DEFAULT_LOTS > 0.05 and DEFAULT_LOTS != 0.01:
                             disable_guard = os.getenv("DISABLE_MARGIN_GUARD", "False").lower() in ("true", "1", "yes")
                             mult = 1.0 if disable_guard else LEVERAGE_FACTORS.get(best_cat_a, 1.0)
                             lots_a = DEFAULT_LOTS * mult
                         else:
-                            lots_a = get_blue_guardian_lots(S_A_resolved, best_cat_a, sl_dist_price=sl_dist, order_type=mt5_dir_type, entry_price=entry_a, sl_price=sl_a, max_risk_usd=52.0)
+                            lots_a = get_blue_guardian_lots(S_A_resolved, best_cat_a, sl_dist_price=sl_dist, order_type=mt5_dir_type, entry_price=entry_a, sl_price=sl_a, max_risk_usd=dyn_max_risk_usd)
                             
                         actual_lots_a = lots_a
                         if (best_cat_a in ("metals", "indices") or "XAU" in S_A.upper() or "XAG" in S_A.upper()) and (sl_dist <= 0 or actual_lots_a <= 0):
-                            logger.warning(f"🛑 [MAX $52 RISK GUARD] Skipping {S_A_resolved} ({best_action}) — SL dist={sl_dist:.2f} invalid or broker min_vol exceeds $52.00 cap.")
+                            logger.warning(f"🛑 [MAX ${dyn_max_risk_usd:.0f} RISK GUARD] {acct_exec_prof['banner']} Skipping {S_A_resolved} ({best_action}) — SL dist={sl_dist:.2f} invalid or broker min_vol exceeds ${dyn_max_risk_usd:.2f} cap.")
                             continue
                         
                         lots_b = get_hedge_quantity(S_A, S_B, actual_lots_a, best_sig["beta"], best_cat_a, best_cat_b)
@@ -3952,36 +4085,41 @@ def main():
                                 signal_lots=actual_lots_a,
                                 execution_mode=sig_exec_mode,
                                 signal_status=("OPEN" if not AUTO_EXECUTE else "EXECUTED"),
+                                login_id=current_login,
+                                account_label=acct_exec_prof["label"],
                             )
-                            logger.info(f"✅ [SIGNAL RECORDED #{signal_id}] {S_A} ({best_action}) | Mode: {sig_exec_mode} | Lots: {actual_lots_a:.2f} | Entry: {entry_a:.5f} | SL: {sl_a:.5f} | TP: {tp2_val:.5f} | Bar: {sig_bar_time}")
-                            try:
-                                send_discord_signal_notification(
-                                    action=best_action,
-                                    symbol_a=S_A,
-                                    symbol_b=S_B,
-                                    z_score=best_sig["z_score"],
-                                    entry_a=entry_a,
-                                    sl_a=sl_a,
-                                    tp1=tp1_val,
-                                    tp2=tp2_val,
-                                    tp3=tp3_val,
-                                    lots_a=actual_lots_a,
-                                    entry_b=entry_b,
-                                    sl_b=sl_b,
-                                    lots_b=lots_b,
-                                    side_b=side_b,
-                                    is_signal_only=(not AUTO_EXECUTE),
-                                    execution_mode=sig_exec_mode,
-                                )
-                            except Exception as e_notify:
-                                logger.error(f"Error preparing Discord notification: {e_notify}")
+                            logger.info(f"✅ [SIGNAL RECORDED #{signal_id}] {acct_exec_prof['banner']} {S_A} ({best_action}) | Mode: {sig_exec_mode} | Lots: {actual_lots_a:.2f} | Entry: {entry_a:.5f} | SL: {sl_a:.5f} | TP: {tp2_val:.5f} | Bar: {sig_bar_time}")
+                            # When Auto-Execute is OFF, send Signals-Only Discord alert once.
+                            # When Auto-Execute is ON, execute_mt5_smc_order sends ONE unified post-fill Discord alert (prevents 2x Discord spam).
+                            if not AUTO_EXECUTE:
+                                try:
+                                    send_discord_signal_notification(
+                                        action=best_action,
+                                        symbol_a=S_A,
+                                        symbol_b=S_B,
+                                        z_score=best_sig["z_score"],
+                                        entry_a=entry_a,
+                                        sl_a=sl_a,
+                                        tp1=tp1_val,
+                                        tp2=tp2_val,
+                                        tp3=tp3_val,
+                                        lots_a=actual_lots_a,
+                                        entry_b=entry_b,
+                                        sl_b=sl_b,
+                                        lots_b=lots_b,
+                                        side_b=side_b,
+                                        is_signal_only=True,
+                                        execution_mode=sig_exec_mode,
+                                    )
+                                except Exception as e_notify:
+                                    logger.error(f"Error preparing Discord notification: {e_notify}")
                         else:
                             signal_id = None
                             logger.info(f"⏳ [SIGNAL DEDUP] Signal {pair_sig_key} for bar {sig_bar_time} already recorded. Skipping duplicate signal.")
 
                         # If Auto-Execution is toggled OFF (Signals Only Mode), stop here!
                         if not AUTO_EXECUTE:
-                            logger.info(f"📢 [SIGNALS ONLY MODE 🟢] {sig_exec_mode} SMC conditions verified. Signal #{signal_id} logged to Dashboard & Discord (tracking TP/SL exit automatically). MT5 order placement SKIPPED per user configuration.")
+                            logger.info(f"📢 [SIGNALS ONLY MODE 🟢] {acct_exec_prof['banner']} {sig_exec_mode} SMC conditions verified. Signal #{signal_id} logged to Dashboard & Discord (tracking TP/SL exit automatically). MT5 order placement SKIPPED per user configuration.")
                             continue
 
                     except Exception as e_sig_prep:
@@ -4028,7 +4166,7 @@ def main():
                                 fallback_tick=best_sig["tick_a"],
                                 best_sig=best_sig,
                                 signal_id=signal_id,
-                                max_risk_usd=52.0,
+                                max_risk_usd=dyn_max_risk_usd,
                             )
 
                     else:
@@ -4070,7 +4208,7 @@ def main():
                                 fallback_tick=best_sig["tick_a"],
                                 best_sig=best_sig,
                                 signal_id=signal_id,
-                                max_risk_usd=52.0,
+                                max_risk_usd=dyn_max_risk_usd,
                             )
                     invalidate_trades_cache()
 
@@ -4088,10 +4226,12 @@ def main():
                 else:
                     be_positions = active_js_positions
                 if len(be_positions) > 0:
+                    manage_netting_tp1_partial_and_be(be_positions, login_id=current_login)
                     be_locked_active = apply_pure_breakeven_guard(
                         be_positions,
                         floating_profit=floating_profit,
                         peak_floating_profit=peak_floating_profit,
+                        login_id=current_login,
                     )
             except Exception as ex_sl:
                 logger.error(f"Error evaluating breakeven guard: {ex_sl}")
@@ -4110,17 +4250,17 @@ def main():
             else:
                 status_str = "RUNNING (Active)" if AUTO_EXECUTE else "RUNNING (Signals Only)"
             
-            # Live telemetry fallback: If active pair Z-Score is still 0.0, fetch from scanned_assets table
+            # Live telemetry fallback scoped strictly to current_login
             if active_pair_z_score == 0.0:
                 try:
                     conn_tel = get_connection()
                     cur_tel = conn_tel.cursor()
-                    cur_tel.execute("SELECT z_score, action FROM scanned_assets WHERE symbol_pair = %s LIMIT 1", (current_pair_context,))
+                    cur_tel.execute("SELECT z_score, action FROM scanned_assets WHERE symbol_pair = %s AND mt5_login = %s LIMIT 1", (current_pair_context, current_login))
                     row_tel = cur_tel.fetchone()
                     if row_tel and row_tel[0] is not None:
                         active_pair_z_score = float(row_tel[0])
                     else:
-                        cur_tel.execute("SELECT z_score FROM scanned_assets ORDER BY updated_at DESC LIMIT 1")
+                        cur_tel.execute("SELECT z_score FROM scanned_assets WHERE mt5_login = %s ORDER BY updated_at DESC LIMIT 1", (current_login,))
                         row_fallback = cur_tel.fetchone()
                         if row_fallback and row_fallback[0] is not None:
                             active_pair_z_score = float(row_fallback[0])
@@ -4142,6 +4282,7 @@ def main():
                 obi_b=active_pair_obi_b,
                 trades_today=trades_today,
                 sl_pips=SL_PIPS,
+                login_id=current_login,
             )
 
             update_daily_metrics(

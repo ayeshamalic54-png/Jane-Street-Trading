@@ -6,18 +6,24 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn, formatPktDateTime } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
+import { useAccount } from "@/contexts/account-context";
 
 export default function Signals() {
   const executeTrade = useExecuteTrade();
   const { toast } = useToast();
+  const { selectedLogin, activeAccount } = useAccount();
   const isReadOnly = localStorage.getItem("wasee_role") === "user";
   const { data: signals, isLoading: isSignalsLoading } = useGetSignals({ limit: 100 }, {
     query: {
-      queryKey: getGetSignalsQueryKey({ limit: 100 })
+      queryKey: [...getGetSignalsQueryKey({ limit: 100 }), selectedLogin]
     }
   });
 
-  const { data: config, isLoading: isConfigLoading } = useGetConfig();
+  const { data: config, isLoading: isConfigLoading } = useGetConfig({
+    query: {
+      queryKey: [...["config"], selectedLogin]
+    }
+  });
 
   const isLoading = isSignalsLoading || isConfigLoading;
 
@@ -35,11 +41,12 @@ export default function Signals() {
     if (sig.signalLots != null && Number(sig.signalLots) > 0) return Number(sig.signalLots);
     if (sig.totalLots != null && Number(sig.totalLots) > 0) return Number(sig.totalLots);
     const cat = getSymbolCategory(sig.symbolA);
-    if (cat === "metals") return 0.07;
-    if (cat === "indices") return 0.60;
+    const scale = (Number(activeAccount?.capital_usd || (selectedLogin === 649570 ? 25000 : 10000)) || 10000) / 10000;
+    if (cat === "metals") return Number((0.07 * scale).toFixed(2));
+    if (cat === "indices") return Number((0.60 * scale).toFixed(2));
     if (cat === "stocks") return 0.10;
     if (cat === "crypto") return 0.01;
-    return 0.51;
+    return Number((0.51 * scale).toFixed(2));
   };
 
   const handleExecuteSignal = (sig: any) => {
@@ -226,7 +233,9 @@ export default function Signals() {
       ? `\n🏁 *RESULT:* \`${pnlVal >= 0 ? "+" : ""}$${pnlVal.toFixed(2)} USD\`${sig.closePrice != null ? ` (Exit: \`${Number(sig.closePrice).toFixed(isMetals || isIndices ? 2 : 5)}\`)` : ""}`
       : "";
 
-    const text = `📢 *PURE SMC / ICT ${condTitle}* 📢\n` +
+    const acctTag = sig.accountLabel || activeAccount?.account_label || (selectedLogin === 649570 ? "BG-25K TITAN" : "BG-10K CORE");
+    const text = `📢 *[ ${acctTag} | #${sig.mt5Login || selectedLogin} ]* 📢\n` +
+      `📢 *PURE SMC / ICT ${condTitle}* 📢\n` +
       `${statusHeader}\n\n` +
       `${isBuy ? "🟢" : "🔴"} *ACTION:* \`${actStr}\` (${sig.symbolA})\n` +
       `⏱ *TIME:* \`${timeStr}\`\n` +
@@ -253,9 +262,23 @@ export default function Signals() {
 
   return (
     <div className="flex flex-col h-full overflow-auto bg-background p-3 sm:p-6 space-y-4 sm:space-y-6">
-      <div>
-        <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">Pure SMC / ICT Signal Log</h2>
-        <p className="text-xs sm:text-sm text-muted-foreground">6-Condition M1 LTF (Indices) &amp; 7-Condition M5 SMC Signal &amp; Execution Log</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">Pure SMC / ICT Signal Log</h2>
+          <p className="text-xs sm:text-sm text-muted-foreground">6-Condition M1 LTF (Indices) &amp; 7-Condition M5 SMC Signal &amp; Execution Log</p>
+        </div>
+        <Badge
+          variant="outline"
+          className={cn(
+            "font-mono text-xs px-3 py-1.5 font-bold",
+            (Number(activeAccount?.capital_usd || 0) >= 20000 || selectedLogin === 649570)
+              ? "bg-amber-500/15 text-amber-300 border-amber-500/50"
+              : "bg-emerald-500/15 text-emerald-300 border-emerald-500/50"
+          )}
+        >
+          {(Number(activeAccount?.capital_usd || 0) >= 20000 || selectedLogin === 649570) ? "💎" : "🔷"}{" "}
+          {activeAccount?.account_label || (selectedLogin === 649570 ? "BG-25K TITAN" : "BG-10K CORE")} (#{selectedLogin})
+        </Badge>
       </div>
 
       <Card className="bg-card border-border">

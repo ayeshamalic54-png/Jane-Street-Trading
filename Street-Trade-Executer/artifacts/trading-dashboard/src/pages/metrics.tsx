@@ -21,6 +21,7 @@ import { Activity, RefreshCw, RotateCcw } from "lucide-react";
 import { cn, formatPktDateTime } from "@/lib/utils";
 import { useLiveDashboard } from "@/hooks/use-ws";
 import { useToast } from "@/hooks/use-toast";
+import { useAccount, withAccountLogin } from "@/contexts/account-context";
 
 interface DailyMetricRow {
   tradingDate: string;
@@ -164,13 +165,14 @@ export default function Metrics() {
   const [isResetting, setIsResetting] = useState(false);
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { selectedLogin, activeAccount } = useAccount();
   const { data: wsData, wsConnected } = useLiveDashboard();
   const isReadOnly = localStorage.getItem("wasee_role")?.toLowerCase() === "user";
 
   const { data: metrics, isLoading: loadingMetrics, isError: errorMetrics, refetch: refetchMetrics } = useQuery<DailyMetricRow[]>({
-    queryKey: ["live-metrics", days],
+    queryKey: ["live-metrics", days, selectedLogin],
     queryFn: async () => {
-      const res = await fetch(`/api/metrics?days=${days}`);
+      const res = await fetch(withAccountLogin(`/api/metrics?days=${days}`, selectedLogin));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     },
@@ -178,9 +180,9 @@ export default function Metrics() {
   });
 
   const { data: summary, isLoading: loadingSummary, isError: errorSummary, refetch: refetchSummary } = useQuery<LiveMetricsSummary>({
-    queryKey: ["live-metrics-summary", days],
+    queryKey: ["live-metrics-summary", days, selectedLogin],
     queryFn: async () => {
-      const res = await fetch(`/api/metrics/summary?days=${days}`);
+      const res = await fetch(withAccountLogin(`/api/metrics/summary?days=${days}`, selectedLogin));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     },
@@ -192,16 +194,16 @@ export default function Metrics() {
   const firstTradeStatus = wsData?.recentTrades?.[0]?.status;
   useEffect(() => {
     if (!wsData) return;
-    void queryClient.invalidateQueries({ queryKey: ["live-metrics"] });
-    void queryClient.invalidateQueries({ queryKey: ["live-metrics-summary"] });
-  }, [wsData?.mt5Login, wsData?.tradesToday, wsData?.activePositions?.length, firstTradeTicket, firstTradeStatus, queryClient]);
+    void queryClient.invalidateQueries({ queryKey: ["live-metrics", days, selectedLogin] });
+    void queryClient.invalidateQueries({ queryKey: ["live-metrics-summary", days, selectedLogin] });
+  }, [selectedLogin, days, wsData?.mt5Login, wsData?.tradesToday, wsData?.activePositions?.length, firstTradeTicket, firstTradeStatus, queryClient]);
 
   const handleResetMetrics = async () => {
     if (isReadOnly || isResetting) return;
-    if (!window.confirm("Clear old Performance Metrics history and start fresh from the next trade?")) return;
+    if (!window.confirm(`Clear Performance Metrics history for ${activeAccount?.account_label || `#${selectedLogin}`} and start fresh?`)) return;
     setIsResetting(true);
     try {
-      const res = await fetch("/api/metrics/reset", { method: "POST" });
+      const res = await fetch(withAccountLogin("/api/metrics/reset", selectedLogin), { method: "POST" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["live-metrics"] }),
@@ -252,7 +254,21 @@ export default function Metrics() {
       {/* Header + Period Switch + Reset + Live Sync Status */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
         <div className="space-y-1">
-          <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">Performance Metrics</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">Performance Metrics</h2>
+            <Badge
+              variant="outline"
+              className={cn(
+                "font-mono text-[10px] px-2.5 py-0.5 font-bold",
+                (Number(activeAccount?.capital_usd || 0) >= 20000 || selectedLogin === 649570)
+                  ? "bg-amber-500/15 text-amber-300 border-amber-500/50"
+                  : "bg-emerald-500/15 text-emerald-300 border-emerald-500/50"
+              )}
+            >
+              {(Number(activeAccount?.capital_usd || 0) >= 20000 || selectedLogin === 649570) ? "💎" : "🔷"}{" "}
+              {activeAccount?.account_label || (selectedLogin === 649570 ? "BG-25K TITAN" : "BG-10K CORE")} (#{selectedLogin})
+            </Badge>
+          </div>
           <p className="text-xs sm:text-sm text-muted-foreground font-sans">
             Real-time synchronized P&amp;L curve, drawdown, and win rate from executed MT5 trades (PKT Timezone)
           </p>

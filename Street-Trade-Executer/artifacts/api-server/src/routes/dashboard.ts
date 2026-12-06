@@ -1,15 +1,17 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
-import { tradesTable, botStateTable, fvgZonesTable, scannedAssetsTable, smcTelemetryTable } from "@workspace/db";
-import { desc, eq, or, ilike } from "drizzle-orm";
-import { ensureSessionGuardColumns, extractSessionGuardFields } from "../lib/sessionGuard";
+import { botStateTable, tradesTable, fvgZonesTable, scannedAssetsTable, smcTelemetryTable } from "@workspace/db";
+import { and, desc, eq, or, ilike } from "drizzle-orm";
+import { extractSessionGuardFields } from "../lib/sessionGuard";
 import { buildEnrichedScannedAssets, formatSmcTelemetryPayload } from "../lib/smcTelemetrySummary";
+import { extractRequestLogin, getAccountBrandingMeta, resolveScopedBotState } from "../lib/accountScope";
 
 const router = Router();
 
 router.get("/smc_telemetry", async (req, res) => {
   try {
     const pair = (req.query.pair as string) || "XAUUSD/XAGUSD";
+    const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const baseSym = pair.split("/")[0]?.trim().toUpperCase() || pair.toUpperCase();
     const prefixAliases =
       baseSym === "NAS100"
@@ -29,7 +31,7 @@ router.get("/smc_telemetry", async (req, res) => {
     const prefixRows = await db
       .select()
       .from(smcTelemetryTable)
-      .where(or(...prefixConditions))
+      .where(and(eq(smcTelemetryTable.mt5Login, effectiveLogin), or(...prefixConditions)))
       .orderBy(desc(smcTelemetryTable.updatedAt))
       .limit(1);
 
@@ -38,7 +40,7 @@ router.get("/smc_telemetry", async (req, res) => {
       const broadRows = await db
         .select()
         .from(smcTelemetryTable)
-        .where(ilike(smcTelemetryTable.symbolPair, `%${pair}%`))
+        .where(and(eq(smcTelemetryTable.mt5Login, effectiveLogin), ilike(smcTelemetryTable.symbolPair, `%${pair}%`)))
         .orderBy(desc(smcTelemetryTable.updatedAt))
         .limit(1);
       row = broadRows[0];
@@ -119,17 +121,16 @@ const ZONE_META: Record<string, { label: string; bullish: boolean }> = {
 
 router.get("/dashboard", async (req, res) => {
   try {
-    await ensureSessionGuardColumns();
-    const [botStateRows, openDbTrades, recentClosedTradesRows, zoneRows, scannedAssetsRows, smcTelRows] = await Promise.all([
-      db.select().from(botStateTable).where(eq(botStateTable.id, 1)).limit(1),
-      db.select().from(tradesTable).where(eq(tradesTable.status, "OPEN")),
-      db.select().from(tradesTable).where(eq(tradesTable.status, "CLOSED")).orderBy(desc(tradesTable.entryTime)).limit(10),
-      db.select().from(fvgZonesTable).orderBy(desc(fvgZonesTable.updatedAt)).limit(30),
-      db.select().from(scannedAssetsTable).orderBy(desc(scannedAssetsTable.winRate)),
-      db.select().from(smcTelemetryTable).orderBy(desc(smcTelemetryTable.updatedAt)),
+    const { botState, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
+    const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
+    const [openDbTrades, recentClosedTradesRows, zoneRows, scannedAssetsRows, smcTelRows] = await Promise.all([
+      db.select().from(tradesTable).where(and(eq(tradesTable.status, "OPEN"), eq(tradesTable.mt5Login, effectiveLogin))),
+      db.select().from(tradesTable).where(and(eq(tradesTable.status, "CLOSED"), eq(tradesTable.mt5Login, effectiveLogin))).orderBy(desc(tradesTable.entryTime)).limit(10),
+      db.select().from(fvgZonesTable).where(eq(fvgZonesTable.mt5Login, effectiveLogin)).orderBy(desc(fvgZonesTable.updatedAt)).limit(30),
+      db.select().from(scannedAssetsTable).where(eq(scannedAssetsTable.mt5Login, effectiveLogin)).orderBy(desc(scannedAssetsTable.winRate)),
+      db.select().from(smcTelemetryTable).where(eq(smcTelemetryTable.mt5Login, effectiveLogin)).orderBy(desc(smcTelemetryTable.updatedAt)),
     ]);
 
-    const botState = botStateRows[0];
     const isOnline =
       botState?.lastHeartbeat != null &&
       Date.now() - new Date(botState.lastHeartbeat).getTime() < 60_000;
@@ -184,7 +185,7 @@ router.get("/dashboard", async (req, res) => {
     }
     const smcTelemetryPayload = formatSmcTelemetryPayload(enabledTelRows[0] ?? smcTelRows[0]);
 
-    const rawPair = botState?.activePair ?? "EURUSD/GBPUSD";
+    const rawPair = botState?.activePair ?? "XAUUSD/XAGUSD";
     const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
     const isRawPairEnabled = isSymbolEnabled(pairSymA);
 
@@ -196,7 +197,7 @@ router.get("/dashboard", async (req, res) => {
       else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
       
       try {
-        db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.id, 1)).execute();
+        db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin)).execute();
       } catch (e) {}
     }
 
@@ -216,7 +217,7 @@ router.get("/dashboard", async (req, res) => {
       systemStatus: botState?.systemStatus ?? "BOT OFFLINE",
       currentPair: effectiveCurrentPair,
       lastUpdate: botState?.updatedAt?.toISOString() ?? null,
-      equity: Number(botState?.equity ?? 0),
+      equity: Number(botState?.equity ?? brandMeta.capitalUsd ?? 0),
       drawdownPercent: Number(botState?.drawdownPercent ?? 0),
       floatingProfit: Number(botState?.floatingProfit ?? 0),
       zScore: Number(botState?.zScore ?? 0),
@@ -224,26 +225,31 @@ router.get("/dashboard", async (req, res) => {
       obiA: Number(botState?.obiA ?? 0),
       obiB: Number(botState?.obiB ?? 0),
       tradesToday: botState?.tradesToday ?? 0,
-      maxTrades: Number(botState?.maxTrades ?? 3),
-      initialBalance: Number(botState?.initialBalance ?? 100000.00),
+      maxTrades: Number(botState?.maxTrades ?? 30),
+      initialBalance: Number(botState?.initialBalance ?? brandMeta.capitalUsd ?? 10000),
       overallDrawdown: Number(botState?.overallDrawdown ?? 0.00),
-      maxEquityPeak: Number(botState?.maxEquityPeak ?? 0.00),
-      mt5Login: botState?.mt5Login ?? 0,
+      maxEquityPeak: Number(botState?.maxEquityPeak ?? brandMeta.capitalUsd ?? 0.00),
+      mt5Login: effectiveLogin,
+      accountLabel: brandMeta.accountLabel,
+      capitalUsd: brandMeta.capitalUsd,
+      maxRiskUsd: brandMeta.maxRiskUsd,
+      beTriggerUsd: brandMeta.beTriggerUsd,
+      floatingCapUsd: brandMeta.floatingCapUsd,
       activePositions: openPositions,
       recentTrades: recentClosedTrades,
       activeZones,
       scannedAssets: buildEnrichedScannedAssets(scannedAssetsRows || [], smcTelRows || [], isSymbolEnabled),
       botOnline: isOnline,
       isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean((botState as any)?.is_bot_running ?? (botState as any)?.isBotRunning ?? true),
-      autoExecute: botState?.autoExecute ?? true,
-      cryptoEnabled: botState?.cryptoEnabled ?? true,
+      autoExecute: botState?.autoExecute ?? false,
+      cryptoEnabled: botState?.cryptoEnabled ?? false,
       metalsEnabled: botState?.metalsEnabled ?? true,
       forexEnabled: botState?.forexEnabled ?? true,
       indicesEnabled: botState?.indicesEnabled ?? true,
-      stocksEnabled: botState?.stocksEnabled ?? true,
-      m1LtfEnabled: Boolean((botState as any)?.m1LtfEnabled ?? (botState as any)?.m1_ltf_enabled ?? true),
-      halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? (botState as any)?.halt_drawdown_limit ?? 0.83),
-      max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? (botState as any)?.max_drawdown_limit ?? 3.30),
+      stocksEnabled: botState?.stocksEnabled ?? false,
+      m1LtfEnabled: Boolean((botState as any)?.m1LtfEnabled ?? (botState as any)?.m1_ltf_enabled ?? false),
+      halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? (botState as any)?.halt_drawdown_limit ?? 1.00),
+      max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? (botState as any)?.max_drawdown_limit ?? 2.50),
       ...extractSessionGuardFields(botState),
       smcTelemetry: smcTelemetryPayload,
       smcTelemetryAll,

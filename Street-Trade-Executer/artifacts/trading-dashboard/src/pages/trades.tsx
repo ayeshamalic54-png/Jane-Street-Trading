@@ -6,16 +6,18 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn, formatPktDateTime } from "@/lib/utils";
+import { useAccount } from "@/contexts/account-context";
 
 export default function Trades() {
   const [status, setStatus] = useState<"ALL" | "OPEN" | "CLOSED">("ALL");
+  const { selectedLogin, activeAccount } = useAccount();
 
   const { data: trades, isLoading } = useGetTrades({
     limit: 100,
     status: status !== "ALL" ? status : undefined,
   }, {
     query: {
-      queryKey: getGetTradesQueryKey({ limit: 100, status: status !== "ALL" ? status : undefined })
+      queryKey: [...getGetTradesQueryKey({ limit: 100, status: status !== "ALL" ? status : undefined }), selectedLogin]
     }
   });
 
@@ -46,7 +48,12 @@ export default function Trades() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-foreground">Trade History</h2>
-          <p className="text-xs sm:text-sm text-muted-foreground">Historical order execution and P&L logs</p>
+          <p className="text-xs sm:text-sm text-muted-foreground">
+            Historical order execution and P&amp;L logs ·{" "}
+            <span className="font-mono font-bold text-primary">
+              {activeAccount?.account_label || (selectedLogin === 649570 ? "BG-25K TITAN" : "BG-10K CORE")} (#{selectedLogin})
+            </span>
+          </p>
         </div>
         <div className="flex items-center gap-2 w-full sm:w-auto">
           <Select value={status} onValueChange={(val: any) => setStatus(val)}>
