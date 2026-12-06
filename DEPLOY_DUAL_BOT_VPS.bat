@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ========================================================
-echo   JANE STREET DUAL-ACCOUNT VPS DEPLOY & LAUNCHER
+echo   JANE STREET DUAL-ACCOUNT VPS DEPLOY + LAUNCHER
 echo   Account 1: #530316 (BG-10K CORE)  - $10K / $52 MaxRisk
 echo   Account 2: #649570 (BG-25K TITAN) - $25K / $130 MaxRisk
 echo ========================================================
@@ -13,6 +13,7 @@ echo [1/4] Stopping old single-account Python bot processes...
 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*main.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
 
 echo [2/4] Pulling latest code from GitHub (origin/main)...
+git checkout -- shared_config.json >nul 2>nul
 git pull origin main
 if errorlevel 1 (
     echo WARNING: git pull returned non-zero. Continuing with local files...
@@ -23,7 +24,7 @@ where pm2 >nul 2>nul
 if %errorlevel%==0 (
     call pm2 restart all
 ) else (
-    echo PM2 not found in PATH - checking running node dashboard process...
+    echo Checking local Node server processes...
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*index.mjs*' } | Select-Object ProcessId"
 )
 
@@ -32,8 +33,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1
 
 echo.
 echo ========================================================
-echo   DONE! Check BOTH MT5 windows:
-echo   - Make sure "Algo Trading" button is GREEN (ON) in both!
-echo   - Open Dashboard -> switch freely between BG-10K CORE & BG-25K TITAN!
+echo   DONE! Check BOTH PowerShell windows + BOTH MT5 windows:
+echo   - Make sure "Algo Trading" button is GREEN (ON) in both MT5 windows!
+echo   - Dashboard: Switch freely between BG-10K CORE and BG-25K TITAN!
 echo ========================================================
 pause
