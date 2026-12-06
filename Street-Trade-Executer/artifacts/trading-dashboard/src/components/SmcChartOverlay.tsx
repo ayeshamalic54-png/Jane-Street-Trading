@@ -136,7 +136,9 @@ export function SmcChartOverlay({
   m1LtfEnabled = false,
 }: SmcChartOverlayProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [containerWidth, setContainerWidth] = useState<number>(1000);
+  const [containerWidth, setContainerWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? Math.min(1000, Math.max(320, window.innerWidth - 32)) : 1000
+  );
   const [activeTab, setActiveTab] = useState<"smc" | "tv">("smc");
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
   const [hoveredCandle, setHoveredCandle] = useState<Candle | null>(null);
@@ -943,9 +945,9 @@ export function SmcChartOverlay({
 
   // Dimensions & Price Mapping (Full-Height TradingView Candlestick Proportions)
   const svgWidth = Math.max(320, containerWidth);
-  const svgHeight = isMobile ? 440 : 470;
+  const svgHeight = isMobile ? 410 : 470;
   const chartLeft = isMobile ? 6 : 20;
-  const rightTagWidth = isMobile ? 108 : 154;
+  const rightTagWidth = isMobile ? 96 : 154;
   const chartRight = svgWidth - (rightTagWidth + 6);
   const chartTop = isMobile ? 16 : 25;
   const chartBottom = svgHeight - (isMobile ? 26 : 35);
@@ -1328,6 +1330,13 @@ export function SmcChartOverlay({
         ? "🟢 BULLISH FVG ZONE"
         : "🔴 BEARISH FVG ZONE";
 
+      const badgeTitleText = s5Pass ? "S5 FVG" : s4Pass ? "S4 FVG" : "FVG";
+      const badgeSubText = `${fmtPx(fvgBounds.low)}-${fmtPx(fvgBounds.high)}`;
+      const fullBadgeText = `${badgeTitleText} ${badgeSubText}`;
+      const maxBadgeW = Math.max(108, plotWidth - (isMobile ? 14 : 114));
+      const dynBadgeW = Math.min(maxBadgeW, Math.round(fullBadgeText.length * (isMobile ? 5.0 : 6.0) + (isMobile ? 14 : 18)));
+      const anchorOriginX = Math.max(chartLeft + 6, Math.min(chartRight - dynBadgeW - (isMobile ? 8 : 104), originX + 4));
+
       list.push({
         id: "fvg-primary",
         type: "FVG",
@@ -1342,11 +1351,11 @@ export function SmcChartOverlay({
         botY,
         boxHeight,
         boxWidth,
-        badgeX: Math.min(chartRight - (isMobile ? 128 : 158), originX + 6),
-        badgeY: Math.min(chartBottom - 24, Math.max(chartTop + 4, topY + 2)),
-        badgeWidth: isMobile ? 122 : 152,
-        badgeHeight: 16,
-        badgeBg: s5Pass ? "#064e3b" : s4Pass ? "#134e4a" : "#0f172a",
+        badgeX: anchorOriginX,
+        badgeY: Math.min(chartBottom - 36, Math.max(chartTop + 20, topY + 2)),
+        badgeWidth: dynBadgeW,
+        badgeHeight: isMobile ? 15 : 17,
+        badgeBg: s5Pass ? "#064e3b" : s4Pass ? "#134e4a" : "#0b1120",
         badgeStroke: s5Pass ? "#10b981" : s4Pass ? "#14b8a6" : isBullishSetup ? "#10b981" : "#f43f5e",
         badgeTextColor: "#ffffff",
         boxFill: "url(#fvgGradientZone)",
@@ -1354,8 +1363,8 @@ export function SmcChartOverlay({
         strokeDash: s5Pass ? "none" : "4 4",
         strokeWidth: s5Pass ? 2.5 : 1.5,
         glowFilter: s5Pass ? "url(#glowGreen)" : undefined,
-        badgeTitle: s5Pass ? "S5 FVG" : s4Pass ? "S4 FVG" : "FVG",
-        badgeSub: `${fmtPx(fvgBounds.low)}-${fmtPx(fvgBounds.high)}`,
+        badgeTitle: badgeTitleText,
+        badgeSub: badgeSubText,
         isPrimaryFvg: true,
       });
     }
@@ -1391,40 +1400,46 @@ export function SmcChartOverlay({
 
       let boxFill = "rgba(6, 182, 212, 0.16)";
       let boxStroke = "#06b6d4";
-      let badgeBg = "#083344";
-      let badgeStroke = "#06b6d4";
+      let badgeBg = "#082f49";
+      let badgeStroke = "#22d3ee";
       let strokeDash = "4 3";
       let strokeWidth = 1.3;
 
       if (isOB) {
         boxFill = z.isBullish ? "rgba(59, 130, 246, 0.16)" : "rgba(168, 85, 247, 0.16)";
         boxStroke = z.isBullish ? "#3b82f6" : "#a855f7";
-        badgeBg = z.isBullish ? "#172554" : "#3b0764";
-        badgeStroke = boxStroke;
+        badgeBg = z.isBullish ? "#0f172a" : "#2e1065";
+        badgeStroke = z.isBullish ? "#60a5fa" : "#c084fc";
         strokeDash = "none";
         strokeWidth = 1.5;
       } else if (isBreaker) {
         boxFill = "rgba(245, 158, 11, 0.16)";
         boxStroke = "#f59e0b";
-        badgeBg = "#451a03";
-        badgeStroke = "#f59e0b";
+        badgeBg = "#271406";
+        badgeStroke = "#fbbf24";
         strokeDash = "5 3";
         strokeWidth = 1.5;
       } else if (isIFVG) {
         boxFill = "rgba(6, 182, 212, 0.16)";
         boxStroke = "#06b6d4";
-        badgeBg = "#083344";
-        badgeStroke = "#06b6d4";
+        badgeBg = "#082f49";
+        badgeStroke = "#22d3ee";
         strokeDash = "3 3";
       }
 
       const shortName = isOB
-        ? (isMobile ? (z.isBullish ? "BULL OB" : "BEAR OB") : (z.isBullish ? "BULLISH ORDER BLOCK" : "BEARISH ORDER BLOCK"))
+        ? (isMobile ? (z.isBullish ? "BULL OB" : "BEAR OB") : (z.isBullish ? "BULLISH OB" : "BEARISH OB"))
         : isBreaker
-        ? "BREAKER BLOCK"
+        ? (isMobile ? "BREAKER" : "BREAKER BLOCK")
         : isIFVG
-        ? "INVERSION FVG"
-        : (z.isBullish ? "BULLISH FVG" : "BEARISH FVG");
+        ? (isMobile ? "iFVG" : "INVERSION FVG")
+        : (isMobile ? "FVG" : (z.isBullish ? "BULLISH FVG" : "BEARISH FVG"));
+
+      const subStr = `${fmtPx(z.low)}-${fmtPx(z.high)}`;
+      const fullBadgeText = `${shortName} ${subStr}`;
+      const maxBadgeW = Math.max(108, plotWidth - (isMobile ? 14 : 114));
+      const dynBadgeW = Math.min(maxBadgeW, Math.round(fullBadgeText.length * (isMobile ? 5.0 : 6.0) + (isMobile ? 14 : 18)));
+      const anchorOriginX = Math.max(chartLeft + 6, Math.min(chartRight - dynBadgeW - (isMobile ? 8 : 104), originX + 4));
 
       list.push({
         id: `parsed-zone-${idx}`,
@@ -1440,45 +1455,66 @@ export function SmcChartOverlay({
         botY,
         boxHeight,
         boxWidth,
-        badgeX: Math.min(chartRight - (isMobile ? 132 : 196), originX + 6),
-        badgeY: Math.min(chartBottom - 24, Math.max(chartTop + 4, topY + 2)),
-        badgeWidth: isMobile ? 128 : 192,
-        badgeHeight: 16,
+        badgeX: anchorOriginX,
+        badgeY: Math.min(chartBottom - 36, Math.max(chartTop + 20, topY + 2)),
+        badgeWidth: dynBadgeW,
+        badgeHeight: isMobile ? 15 : 17,
         badgeBg,
         badgeStroke,
-        badgeTextColor: boxStroke,
+        badgeTextColor: z.isBullish && isOB ? "#93c5fd" : isOB ? "#e9d5ff" : isBreaker ? "#fde68a" : "#a5f3fc",
         boxFill,
         boxStroke,
         strokeDash,
         strokeWidth,
         badgeTitle: shortName,
-        badgeSub: `${fmtPx(z.low)}-${fmtPx(z.high)}`,
+        badgeSub: subStr,
         isPrimaryFvg: false,
       });
     });
 
-    // 3. Dynamic Anti-Collision Pass for Zone Badges
-    for (let i = 0; i < list.length; i++) {
-      for (let j = 0; j < i; j++) {
-        const prev = list[j];
-        const curr = list[i];
+    // 3. Multi-Pass Bidirectional Anti-Collision Solver (Guarantees ZERO Zone Badge Overlap on Desktop & Mobile)
+    const zoneCullPad = Math.max(priceRange * 0.30, isIndices ? 10.0 : isMetals ? 2.5 : (isJpy ? 0.25 : 0.0025));
+    const visibleBadges = list.filter((z) => !(z.low > maxPrice + zoneCullPad || z.high < minPrice - zoneCullPad));
+    visibleBadges.sort((a, b) => a.badgeY - b.badgeY);
+    const minZoneGap = (isMobile ? 15 : 17) + 4;
+    const minBadgeY = chartTop + 20;
+    const maxBadgeY = chartBottom - (isMobile ? 34 : 38);
 
-        const xDist = Math.abs(curr.badgeX - prev.badgeX);
-        const yDist = Math.abs(curr.badgeY - prev.badgeY);
-
-        if (xDist < prev.badgeWidth + 12 && yDist < 22) {
-          const candidateX = prev.badgeX + prev.badgeWidth + 12;
-          if (candidateX + curr.badgeWidth <= chartRight - 8) {
-            curr.badgeX = candidateX;
-          } else {
-            if (prev.badgeY + 24 <= chartBottom - 26) {
-              curr.badgeY = prev.badgeY + 24;
-            } else {
-              curr.badgeY = Math.max(chartTop + 4, prev.badgeY - 24);
-            }
-          }
+    for (let iter = 0; iter < 16; iter++) {
+      for (let i = 1; i < visibleBadges.length; i++) {
+        const prev = visibleBadges[i - 1];
+        const curr = visibleBadges[i];
+        const gap = curr.badgeY - prev.badgeY;
+        if (gap < minZoneGap) {
+          const ov = minZoneGap - gap;
+          prev.badgeY -= ov * 0.45;
+          curr.badgeY += ov * 0.55;
         }
       }
+      for (let i = visibleBadges.length - 2; i >= 0; i--) {
+        const curr = visibleBadges[i];
+        const next = visibleBadges[i + 1];
+        const gap = next.badgeY - curr.badgeY;
+        if (gap < minZoneGap) {
+          const ov = minZoneGap - gap;
+          curr.badgeY -= ov * 0.5;
+          next.badgeY += ov * 0.5;
+        }
+      }
+    }
+
+    for (let i = 1; i < visibleBadges.length; i++) {
+      if (visibleBadges[i].badgeY < visibleBadges[i - 1].badgeY + minZoneGap) {
+        visibleBadges[i].badgeY = visibleBadges[i - 1].badgeY + minZoneGap;
+      }
+    }
+    if (visibleBadges.length > 0 && visibleBadges[visibleBadges.length - 1].badgeY > maxBadgeY) {
+      const over = visibleBadges[visibleBadges.length - 1].badgeY - maxBadgeY;
+      for (const b of visibleBadges) b.badgeY -= over;
+    }
+    if (visibleBadges.length > 0 && visibleBadges[0].badgeY < minBadgeY) {
+      const under = minBadgeY - visibleBadges[0].badgeY;
+      for (const b of visibleBadges) b.badgeY += under;
     }
 
     return list;
@@ -1491,8 +1527,12 @@ export function SmcChartOverlay({
     chartRight,
     chartTop,
     chartBottom,
+    plotWidth,
     candleSpacing,
     isMobile,
+    isIndices,
+    isMetals,
+    isJpy,
     isBullishSetup,
     s4Pass,
     s5Pass,
@@ -1531,7 +1571,7 @@ export function SmcChartOverlay({
       bgFill: "#ffffff",
       borderStroke: "#94a3b8",
       textColor: "#000000",
-      fontSize: isMobile ? "9" : "10.5",
+      fontSize: isMobile ? "8.2" : "10.5",
       label: `LIVE ${pricePrefix}${fmtPx(livePrice)}`,
       priority: 100,
     });
@@ -1548,7 +1588,7 @@ export function SmcChartOverlay({
         bgFill: "#0284c7",
         borderStroke: "#38bdf8",
         textColor: "#ffffff",
-        fontSize: isMobile ? "8.5" : "10",
+        fontSize: isMobile ? "8" : "10",
         label: isMobile ? `ENT ${pricePrefix}${fmtPx(effectiveEntryPrice)}` : `🔵 ENTRY ${pricePrefix}${fmtPx(effectiveEntryPrice)}`,
         priority: 92,
       });
@@ -1564,7 +1604,7 @@ export function SmcChartOverlay({
         bgFill: s3Pass ? "#d97706" : "#78350f",
         borderStroke: s3Pass ? "#fde68a" : "#d97706",
         textColor: "#ffffff",
-        fontSize: isMobile ? "8.5" : "10",
+        fontSize: isMobile ? "7.8" : "10",
         label: `CHOCH ${pricePrefix}${fmtPx(swingStructure.chochLvl)}`,
         priority: 95,
       });
@@ -1580,7 +1620,7 @@ export function SmcChartOverlay({
         bgFill: isTradeActive ? "#dc2626" : "#7f1d1d",
         borderStroke: isTradeActive ? "#fca5a5" : "#b91c1c",
         textColor: "#ffffff",
-        fontSize: isMobile ? "8.5" : "10",
+        fontSize: isMobile ? "8" : "10",
         label: isMobile
           ? `SL ${pricePrefix}${fmtPx(effectiveSlPrice)}`
           : isTradeActive
@@ -1604,7 +1644,7 @@ export function SmcChartOverlay({
           bgFill: "#047857",
           borderStroke: "#34d399",
           textColor: "#ffffff",
-          fontSize: isMobile ? "8" : "9.5",
+          fontSize: isMobile ? "7.8" : "9.5",
           label: `TP1 ${pricePrefix}${fmtPx(effectiveTp1Price)}`,
           priority: 85,
         });
@@ -1617,7 +1657,7 @@ export function SmcChartOverlay({
         bgFill: isTradeActive ? "#059669" : "#064e3b",
         borderStroke: isTradeActive ? "#6ee7b7" : "#059669",
         textColor: "#ffffff",
-        fontSize: isMobile ? "8.5" : "10",
+        fontSize: isMobile ? "8" : "10",
         label: hasDistinctTp1 ? `TP2 ${pricePrefix}${fmtPx(effectiveTpPrice)}` : `TP ${pricePrefix}${fmtPx(effectiveTpPrice)}`,
         priority: 86,
       });
@@ -1637,7 +1677,7 @@ export function SmcChartOverlay({
           bgFill: isSwept ? "#0891b2" : "#164e63",
           borderStroke: isSwept ? "#a5f3fc" : "#0891b2",
           textColor: "#ffffff",
-          fontSize: isMobile ? "8.5" : "9.5",
+          fontSize: isMobile ? "7.8" : "9.5",
           label: isSwept ? `SWEPT ${pricePrefix}${fmtPx(swingStructure.swingHigh)}` : `SW HI ${pricePrefix}${fmtPx(swingStructure.swingHigh)}`,
           priority: 50,
         });
@@ -1658,7 +1698,7 @@ export function SmcChartOverlay({
           bgFill: isSwept ? "#0891b2" : "#164e63",
           borderStroke: isSwept ? "#a5f3fc" : "#0891b2",
           textColor: "#ffffff",
-          fontSize: isMobile ? "8.5" : "9.5",
+          fontSize: isMobile ? "7.8" : "9.5",
           label: isSwept ? `SWEPT ${pricePrefix}${fmtPx(swingStructure.swingLow)}` : `SW LO ${pricePrefix}${fmtPx(swingStructure.swingLow)}`,
           priority: 50,
         });
@@ -1772,10 +1812,11 @@ export function SmcChartOverlay({
     return minPrice + ratio * priceRange;
   }, [mousePos, minPrice, priceRange, plotHeight, chartTop, chartBottom]);
 
-  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * svgWidth;
-    const y = ((e.clientY - rect.top) / rect.height) * svgHeight;
+  const updatePointerAtClient = (clientX: number, clientY: number, svgEl: SVGSVGElement) => {
+    const rect = svgEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const x = ((clientX - rect.left) / rect.width) * svgWidth;
+    const y = ((clientY - rect.top) / rect.height) * svgHeight;
     setMousePos({ x, y });
 
     if (x >= chartLeft && x <= chartRight) {
@@ -1785,6 +1826,16 @@ export function SmcChartOverlay({
       }
     } else {
       setHoveredCandle(null);
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    updatePointerAtClient(e.clientX, e.clientY, e.currentTarget);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<SVGSVGElement>) => {
+    if (e.touches && e.touches.length > 0) {
+      updatePointerAtClient(e.touches[0].clientX, e.touches[0].clientY, e.currentTarget);
     }
   };
 
@@ -2273,14 +2324,18 @@ export function SmcChartOverlay({
         {activeTab === "tv" ? (
           <TradingViewEmbedded key={`${symbol}_${chartTimeframe}`} symbol={symbol} interval={chartTimeframe === "M1" ? "1" : "5"} />
         ) : (
-          /* SVG Canvas with Crisp Rendering and Real-time Cursor Tracking */
-          <div className="relative w-full h-[440px] sm:h-[470px]">
+          <>
+          {/* SVG Canvas with Crisp Rendering and Real-time Mouse + Mobile Touch Tracking */}
+          <div className="relative w-full h-[410px] sm:h-[470px] touch-pan-y">
             <svg
               viewBox={`0 0 ${svgWidth} ${svgHeight}`}
               preserveAspectRatio="none"
               className="w-full h-full cursor-crosshair select-none"
               onMouseMove={handleMouseMove}
               onMouseLeave={handleMouseLeave}
+              onTouchStart={handleTouchMove}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleMouseLeave}
             >
               <defs>
                 <linearGradient id="fvgGradientZone" x1="0" y1="0" x2="0" y2="1">
@@ -2343,10 +2398,10 @@ export function SmcChartOverlay({
                     strokeDasharray="4 4"
                   />
                   <text
-                    x={chartRight + (isMobile ? 6 : 10)}
+                    x={chartRight + (isMobile ? 5 : 10)}
                     y={tick.y + 4}
                     fill="#64748b"
-                    fontSize={isMobile ? "10" : "11.5"}
+                    fontSize={isMobile ? "9" : "11.5"}
                     fontFamily="monospace"
                     fontWeight="700"
                   >
@@ -2355,7 +2410,7 @@ export function SmcChartOverlay({
                 </g>
               ))}
 
-              {/* FIBONACCI 50.0% - 78.6% OTE DISCOUNT/PREMIUM RETRACEMENT OVERLAY */}
+              {/* ══ LAYER 1 (BEHIND CANDLES): Zone Rectangles, Fib Band & Horizontal Lines ONLY ══ */}
               {fibOverlay && (() => {
                 const y50 = getY(fibOverlay.p50);
                 const y786 = getY(fibOverlay.p786);
@@ -2394,52 +2449,34 @@ export function SmcChartOverlay({
                       const ly = getY(lvl.p);
                       if (ly < chartTop + 4 || ly > chartBottom - 4) return null;
                       return (
-                        <g key={lvl.r}>
-                          <line
-                            x1={fibX1}
-                            y1={ly}
-                            x2={chartRight}
-                            y2={ly}
-                            stroke={lvl.col}
-                            strokeWidth="1"
-                            strokeDasharray={lvl.dash}
-                            opacity="0.58"
-                          />
-                          <text
-                            x={chartRight - 6}
-                            y={ly - 3}
-                            fill={lvl.col}
-                            fontSize={isMobile ? "7.5" : "8.5"}
-                            fontFamily="monospace"
-                            fontWeight="800"
-                            textAnchor="end"
-                            opacity="0.9"
-                          >
-                            {lvl.r} ({pricePrefix}{fmtPx(lvl.p)})
-                          </text>
-                        </g>
+                        <line
+                          key={lvl.r}
+                          x1={fibX1}
+                          y1={ly}
+                          x2={chartRight}
+                          y2={ly}
+                          stroke={lvl.col}
+                          strokeWidth="1"
+                          strokeDasharray={lvl.dash}
+                          opacity="0.55"
+                        />
                       );
                     })}
                   </g>
                 );
               })()}
 
-              {/* Institutional SMC Zones (FVG, Order Blocks, Breakers, iFVG) with Exact Origin Candlestick Anchoring & Anti-Collision Badges */}
+              {/* SMC Zone Rectangles (Behind Candles; Text Badges Render in Layer 3 On Top of Candles) */}
               {renderedSmcZones.map((zone) => {
                 const originCandle = candles[zone.originIdx];
-                const candleHighY = originCandle ? getY(originCandle.high) : zone.topY;
-                const candleLowY = originCandle ? getY(originCandle.low) : zone.botY;
                 const candleCenterY = originCandle ? getY((originCandle.open + originCandle.close) / 2) : zone.topY;
-
-                // Viewport culling: scale cull pad to current instrument range so Forex zones aren't clipped or oversized
                 const zoneCullPad = Math.max(priceRange * 0.30, isIndices ? 10.0 : isMetals ? 2.5 : (isJpy ? 0.25 : 0.0025));
                 if (zone.low > maxPrice + zoneCullPad || zone.high < minPrice - zoneCullPad) {
                   return null;
                 }
 
                 return (
-                  <g key={zone.id}>
-                    {/* 1. Zone Rectangle starting strictly at its originating candle originX and projecting rightward */}
+                  <g key={`bg-${zone.id}`} pointerEvents="none">
                     <rect
                       x={zone.originX}
                       y={zone.topY}
@@ -2449,171 +2486,65 @@ export function SmcChartOverlay({
                       stroke={zone.boxStroke}
                       strokeWidth={zone.strokeWidth}
                       strokeDasharray={zone.strokeDash}
-                      opacity={zone.isPrimaryFvg && s5Pass ? 1 : 0.88}
+                      opacity={zone.isPrimaryFvg && s5Pass ? 0.95 : 0.78}
                       filter={zone.glowFilter}
                       rx="2"
                     />
-
-                    {/* 2. Origin Guideline Connecting Originating Candle to the Zone Box */}
                     <line
                       x1={zone.originX}
                       y1={Math.min(zone.topY, candleCenterY)}
                       x2={zone.originX}
                       y2={Math.max(zone.botY, candleCenterY)}
                       stroke={zone.boxStroke}
-                      strokeWidth="1.5"
+                      strokeWidth="1.2"
                       strokeDasharray="2 2"
-                      opacity="0.8"
+                      opacity="0.7"
                     />
-
-                    {/* 3. Origin Candle Center Anchor Dot */}
-                    <circle
-                      cx={zone.originX}
-                      cy={candleCenterY}
-                      r="3.5"
-                      fill={zone.boxStroke}
-                      stroke="#ffffff"
-                      strokeWidth="1.2"
-                    />
-
-
-
-                    {/* 5. Anti-Collision Information Badge Inside/Beside the Zone (Zero Stacking Overlap) */}
-                    <rect
-                      x={zone.badgeX}
-                      y={zone.badgeY}
-                      width={zone.badgeWidth}
-                      height={zone.badgeHeight}
-                      fill={zone.badgeBg}
-                      rx="4"
-                      stroke={zone.badgeStroke}
-                      strokeWidth="1.2"
-                    />
-                    <text
-                      x={zone.badgeX + 8}
-                      y={zone.badgeY + 13}
-                      fill={zone.isPrimaryFvg ? "#ffffff" : zone.badgeTextColor}
-                      fontSize={isMobile ? "8.5" : "9.5"}
-                      fontFamily="monospace"
-                      fontWeight="800"
-                    >
-                      {zone.badgeTitle} {zone.badgeSub}
-                    </text>
                   </g>
                 );
               })}
 
-              {/* Step 2A: Swing High (Buy-Side Liquidity Pool Line + Label) */}
+              {/* Step 2A/2B: Swing High/Low Lines (Labels Render in Layer 3 On Top of Candles) */}
               {swingStructure.swingHigh > 0 && (
-                <g>
-                  <line
-                    x1={chartLeft}
-                    y1={getY(swingStructure.swingHigh)}
-                    x2={chartRight}
-                    y2={getY(swingStructure.swingHigh)}
-                    stroke={(s2Pass && isBearishSetup) ? "#06b6d4" : "#0891b2"}
-                    strokeWidth={(s2Pass && isBearishSetup) ? 2.5 : 1.5}
-                    strokeDasharray={(s2Pass && isBearishSetup) ? "none" : "6 4"}
-                    opacity={(s2Pass && isBearishSetup) ? 1 : 0.75}
-                    filter={(s2Pass && isBearishSetup) ? "url(#glowCyan)" : undefined}
-                  />
-                  <rect
-                    x={chartLeft + 6}
-                    y={Math.max(chartTop + 2, getY(swingStructure.swingHigh) - 16)}
-                    width={marketStructure.hasEqh ? (isMobile ? 130 : 178) : (isMobile ? 116 : 156)}
-                    height="14"
-                    rx="3"
-                    fill="#083344"
-                    stroke="#06b6d4"
-                    strokeWidth="0.9"
-                    opacity="0.92"
-                  />
-                  <text
-                    x={chartLeft + 11}
-                    y={Math.max(chartTop + 2, getY(swingStructure.swingHigh) - 16) + 10}
-                    fill="#67e8f9"
-                    fontSize={isMobile ? "7.5" : "8.5"}
-                    fontFamily="monospace"
-                    fontWeight="800"
-                  >
-                    {marketStructure.hasEqh ? "⚖️ EQUAL HIGHS (LIQ POOL)" : "💧 BUY-SIDE LIQUIDITY"}
-                  </text>
-                </g>
+                <line
+                  x1={chartLeft}
+                  y1={getY(swingStructure.swingHigh)}
+                  x2={chartRight}
+                  y2={getY(swingStructure.swingHigh)}
+                  stroke={(s2Pass && isBearishSetup) ? "#06b6d4" : "#0891b2"}
+                  strokeWidth={(s2Pass && isBearishSetup) ? 2.5 : 1.5}
+                  strokeDasharray={(s2Pass && isBearishSetup) ? "none" : "6 4"}
+                  opacity={(s2Pass && isBearishSetup) ? 1 : 0.75}
+                  filter={(s2Pass && isBearishSetup) ? "url(#glowCyan)" : undefined}
+                />
               )}
-
-              {/* Step 2B: Swing Low (Sell-Side Liquidity Pool Line + Label) */}
               {swingStructure.swingLow > 0 && (
-                <g>
-                  <line
-                    x1={chartLeft}
-                    y1={getY(swingStructure.swingLow)}
-                    x2={chartRight}
-                    y2={getY(swingStructure.swingLow)}
-                    stroke={(s2Pass && isBullishSetup) ? "#06b6d4" : "#0891b2"}
-                    strokeWidth={(s2Pass && isBullishSetup) ? 2.5 : 1.5}
-                    strokeDasharray={(s2Pass && isBullishSetup) ? "none" : "6 4"}
-                    opacity={(s2Pass && isBullishSetup) ? 1 : 0.75}
-                    filter={(s2Pass && isBullishSetup) ? "url(#glowCyan)" : undefined}
-                  />
-                  <rect
-                    x={chartLeft + 6}
-                    y={Math.min(chartBottom - 16, getY(swingStructure.swingLow) + 3)}
-                    width={marketStructure.hasEql ? (isMobile ? 130 : 178) : (isMobile ? 118 : 160)}
-                    height="14"
-                    rx="3"
-                    fill="#083344"
-                    stroke="#06b6d4"
-                    strokeWidth="0.9"
-                    opacity="0.92"
-                  />
-                  <text
-                    x={chartLeft + 11}
-                    y={Math.min(chartBottom - 16, getY(swingStructure.swingLow) + 3) + 10}
-                    fill="#67e8f9"
-                    fontSize={isMobile ? "7.5" : "8.5"}
-                    fontFamily="monospace"
-                    fontWeight="800"
-                  >
-                    {marketStructure.hasEql ? "⚖️ EQUAL LOWS (LIQ POOL)" : "💧 SELL-SIDE LIQUIDITY"}
-                  </text>
-                </g>
+                <line
+                  x1={chartLeft}
+                  y1={getY(swingStructure.swingLow)}
+                  x2={chartRight}
+                  y2={getY(swingStructure.swingLow)}
+                  stroke={(s2Pass && isBullishSetup) ? "#06b6d4" : "#0891b2"}
+                  strokeWidth={(s2Pass && isBullishSetup) ? 2.5 : 1.5}
+                  strokeDasharray={(s2Pass && isBullishSetup) ? "none" : "6 4"}
+                  opacity={(s2Pass && isBullishSetup) ? 1 : 0.75}
+                  filter={(s2Pass && isBullishSetup) ? "url(#glowCyan)" : undefined}
+                />
               )}
 
-              {/* Break of Structure (BOS) Horizontal Lines & Tags */}
+              {/* Break of Structure (BOS) Dashed Lines (Tags Render in Layer 3 On Top of Candles) */}
               {marketStructure.bosMarkers.map((bos, bIdx) => (
-                <g key={`bos-${bIdx}`} pointerEvents="none">
-                  <line
-                    x1={bos.x1}
-                    y1={bos.y}
-                    x2={bos.x2}
-                    y2={bos.y}
-                    stroke={bos.isBull ? "#60a5fa" : "#f472b6"}
-                    strokeWidth="1.4"
-                    strokeDasharray="3 3"
-                    opacity="0.88"
-                  />
-                  <rect
-                    x={(bos.x1 + bos.x2) / 2 - 14}
-                    y={bos.y - 14}
-                    width="28"
-                    height="12"
-                    rx="3"
-                    fill={bos.isBull ? "#1e3a8a" : "#831843"}
-                    stroke={bos.isBull ? "#60a5fa" : "#f472b6"}
-                    strokeWidth="0.9"
-                  />
-                  <text
-                    x={(bos.x1 + bos.x2) / 2}
-                    y={bos.y - 5}
-                    fill="#ffffff"
-                    fontSize="8"
-                    fontFamily="monospace"
-                    fontWeight="900"
-                    textAnchor="middle"
-                  >
-                    BOS
-                  </text>
-                </g>
+                <line
+                  key={`bos-line-${bIdx}`}
+                  x1={bos.x1}
+                  y1={bos.y}
+                  x2={bos.x2}
+                  y2={bos.y}
+                  stroke={bos.isBull ? "#60a5fa" : "#f472b6"}
+                  strokeWidth="1.4"
+                  strokeDasharray="3 3"
+                  opacity="0.88"
+                />
               ))}
 
               {/* Step 3: CHoCH Level Line */}
@@ -2631,20 +2562,17 @@ export function SmcChartOverlay({
                 />
               )}
 
-              {/* INSTITUTIONAL TRADE POSITION BRACKET & PROJECTIONS (LuxAlgo / TradingView Style) */}
+              {/* Position Profit/Risk Shading & Level Lines (Pills Render in Layer 3 On Top of Candles) */}
               {(() => {
                 const entryX = chartLeft + (candleMilestones.entry + 0.5) * candleSpacing;
                 const sweepX = chartLeft + (candleMilestones.sweep + 0.5) * candleSpacing;
                 const chochX = chartLeft + (candleMilestones.choch + 0.5) * candleSpacing;
-
                 const hasActiveTradeOrSignal = isTradeActive || (s7Pass && s9Pass);
 
                 return (
-                  <g>
-                    {/* A. Active Position Bracket Shading (Green Profit Zone + Red Risk Zone) */}
+                  <g pointerEvents="none">
                     {hasActiveTradeOrSignal && effectiveEntryPrice > 0 && effectiveTpPrice > 0 && effectiveSlPrice > 0 && (
                       <g>
-                        {/* Green Target Zone Box */}
                         <rect
                           x={entryX}
                           y={Math.min(getY(effectiveEntryPrice), getY(effectiveTpPrice))}
@@ -2655,7 +2583,6 @@ export function SmcChartOverlay({
                           strokeWidth="1"
                           strokeDasharray="4 3"
                         />
-                        {/* Red Risk Zone Box */}
                         <rect
                           x={entryX}
                           y={Math.min(getY(effectiveEntryPrice), getY(effectiveSlPrice))}
@@ -2666,77 +2593,21 @@ export function SmcChartOverlay({
                           strokeWidth="1"
                           strokeDasharray="4 3"
                         />
-                        {/* Center Position Metric Floating Pill */}
-                        <rect
-                          x={Math.min(chartRight - (isMobile ? 130 : 165), entryX + 16)}
-                          y={getY(effectiveEntryPrice) - 11}
-                          width={isMobile ? 125 : 160}
-                          height="22"
-                          rx="4"
-                          fill="#090d16"
-                          stroke="#38bdf8"
-                          strokeWidth="1.2"
-                        />
-                        <text
-                          x={Math.min(chartRight - (isMobile ? 130 : 165), entryX + 16) + (isMobile ? 62 : 80)}
-                          y={getY(effectiveEntryPrice) + 4}
-                          fill="#38bdf8"
-                          fontSize={isMobile ? "8.5" : "9.5"}
-                          fontFamily="monospace"
-                          fontWeight="900"
-                          textAnchor="middle"
-                        >
-                          {isTradeActive ? `⚡ ACTIVE ${effectiveRrr}R TARGET` : `🎯 SIGNAL ${effectiveRrr}R TARGET`} ({isBullishSetup ? "BUY" : "SELL"})
-                        </text>
                       </g>
                     )}
 
-                    {/* B. Active Entry Level Ray (Originating at confirmed entry candle) */}
                     {showEntryLevel && effectiveEntryPrice > 0 && (
-                      <g>
-                        <line
-                          x1={hasActiveTradeOrSignal ? entryX : chartLeft}
-                          y1={getY(effectiveEntryPrice)}
-                          x2={chartRight}
-                          y2={getY(effectiveEntryPrice)}
-                          stroke="#38bdf8"
-                          strokeWidth={2.5}
-                          filter="url(#glowBlue)"
-                        />
-                        {/* Entry Candle Trigger Anchor */}
-                        <circle
-                          cx={entryX}
-                          cy={getY(effectiveEntryPrice)}
-                          r="4.5"
-                          fill="#38bdf8"
-                          stroke="#ffffff"
-                          strokeWidth="1.5"
-                        />
-                        <rect
-                          x={entryX - (isMobile ? 32 : 40)}
-                          y={getY(effectiveEntryPrice) - 26}
-                          width={isMobile ? 64 : 80}
-                          height="18"
-                          rx="4"
-                          fill="#0284c7"
-                          stroke="#38bdf8"
-                          strokeWidth="1.2"
-                        />
-                        <text
-                          x={entryX}
-                          y={getY(effectiveEntryPrice) - 14}
-                          fill="#ffffff"
-                          fontSize={isMobile ? "8" : "9"}
-                          fontFamily="monospace"
-                          fontWeight="900"
-                          textAnchor="middle"
-                        >
-                          ⚡ ENTRY C#{candleMilestones.entry + 1}
-                        </text>
-                      </g>
+                      <line
+                        x1={hasActiveTradeOrSignal ? entryX : chartLeft}
+                        y1={getY(effectiveEntryPrice)}
+                        x2={chartRight}
+                        y2={getY(effectiveEntryPrice)}
+                        stroke="#38bdf8"
+                        strokeWidth={2.5}
+                        filter="url(#glowBlue)"
+                      />
                     )}
 
-                    {/* C. Stop Loss (SL) Level Ray (Originating at Step 2 Sweep candle) */}
                     {showSlLevel && effectiveSlPrice > 0 && (
                       <g>
                         <line
@@ -2750,135 +2621,46 @@ export function SmcChartOverlay({
                           opacity={isTradeActive ? 1 : 0.85}
                           filter={isTradeActive ? "url(#glowRed)" : undefined}
                         />
-                        {/* Sweep-to-SL Anchor connector and marker */}
                         {s2Pass && (
-                          <>
-                            <line
-                              x1={sweepX}
-                              y1={getY(isBullishSetup ? (swingStructure.swingLow || livePrice) : (swingStructure.swingHigh || livePrice))}
-                              x2={sweepX}
-                              y2={getY(effectiveSlPrice)}
-                              stroke="#ef4444"
-                              strokeWidth="1.2"
-                              strokeDasharray="2 2"
-                              opacity="0.85"
-                            />
-                            <circle
-                              cx={sweepX}
-                              cy={getY(effectiveSlPrice)}
-                              r="3.5"
-                              fill="#ef4444"
-                              stroke="#ffffff"
-                              strokeWidth="1"
-                            />
-                            <rect
-                              x={Math.min(chartRight - (isMobile ? 124 : 158), sweepX + 6)}
-                              y={Math.max(chartTop + 2, Math.min(chartBottom - 20, getY(effectiveSlPrice) - 18))}
-                              width={isMobile ? 120 : 155}
-                              height="17"
-                              rx="3"
-                              fill="#450a0a"
-                              stroke="#ef4444"
-                              strokeWidth="1"
-                            />
-                            <text
-                              x={Math.min(chartRight - (isMobile ? 124 : 158), sweepX + 6) + 4}
-                              y={Math.max(chartTop + 2, Math.min(chartBottom - 20, getY(effectiveSlPrice) - 18)) + 12}
-                              fill="#fca5a5"
-                              fontSize={isMobile ? "8" : "9"}
-                              fontFamily="monospace"
-                              fontWeight="900"
-                            >
-                              🛡️ SL ANCHOR (SWEEP + {bufBadgeStr})
-                            </text>
-                          </>
+                          <line
+                            x1={sweepX}
+                            y1={getY(isBullishSetup ? (swingStructure.swingLow || livePrice) : (swingStructure.swingHigh || livePrice))}
+                            x2={sweepX}
+                            y2={getY(effectiveSlPrice)}
+                            stroke="#ef4444"
+                            strokeWidth="1.2"
+                            strokeDasharray="2 2"
+                            opacity="0.85"
+                          />
                         )}
                       </g>
                     )}
 
-                    {/* D. Dual Take Profit Rays (TARGET 1 50% Partial + TARGET 2 Final Liquidity Runner) */}
                     {showTpLevel && effectiveTp1Price > 0 && Math.abs(effectiveTpPrice - effectiveTp1Price) >= (isIndices ? 4.0 : isMetals ? 0.4 : (isJpy ? 0.04 : 0.0004)) && (
-                      <g>
-                        <line
-                          x1={s4Pass ? chochX : chartLeft}
-                          y1={getY(effectiveTp1Price)}
-                          x2={chartRight}
-                          y2={getY(effectiveTp1Price)}
-                          stroke="#34d399"
-                          strokeWidth="1.6"
-                          strokeDasharray="6 4"
-                          opacity="0.9"
-                        />
-                        <rect
-                          x={Math.min(chartRight - (isMobile ? 130 : 172), (s4Pass ? chochX : chartLeft) + 6)}
-                          y={getY(effectiveTp1Price) + 20 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTp1Price) - 18) : getY(effectiveTp1Price) + 3}
-                          width={isMobile ? 126 : 168}
-                          height="16"
-                          rx="3"
-                          fill="#065f46"
-                          stroke="#34d399"
-                          strokeWidth="1"
-                        />
-                        <text
-                          x={Math.min(chartRight - (isMobile ? 130 : 172), (s4Pass ? chochX : chartLeft) + 6) + 5}
-                          y={(getY(effectiveTp1Price) + 20 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTp1Price) - 18) : getY(effectiveTp1Price) + 3) + 11.5}
-                          fill="#a7f3d0"
-                          fontSize={isMobile ? "7.5" : "8.5"}
-                          fontFamily="monospace"
-                          fontWeight="900"
-                        >
-                          🎯 TARGET 1 (50% BOOK · {effectiveRrr1}R)
-                        </text>
-                      </g>
+                      <line
+                        x1={s4Pass ? chochX : chartLeft}
+                        y1={getY(effectiveTp1Price)}
+                        x2={chartRight}
+                        y2={getY(effectiveTp1Price)}
+                        stroke="#34d399"
+                        strokeWidth="1.6"
+                        strokeDasharray="6 4"
+                        opacity="0.9"
+                      />
                     )}
 
                     {showTpLevel && effectiveTpPrice > 0 && (
-                      <g>
-                        <line
-                          x1={s4Pass ? chochX : chartLeft}
-                          y1={getY(effectiveTpPrice)}
-                          x2={chartRight}
-                          y2={getY(effectiveTpPrice)}
-                          stroke="#10b981"
-                          strokeWidth={isTradeActive ? 3 : 2}
-                          strokeDasharray={isTradeActive ? "none" : "5 5"}
-                          opacity={isTradeActive ? 1 : 0.9}
-                          filter={isTradeActive ? "url(#glowGreen)" : undefined}
-                        />
-                        {/* TP2 Runner Target Anchor Badge */}
-                        {s4Pass && (
-                          <>
-                            <circle
-                              cx={chochX}
-                              cy={getY(effectiveTpPrice)}
-                              r="3.5"
-                              fill="#10b981"
-                              stroke="#ffffff"
-                              strokeWidth="1"
-                            />
-                            <rect
-                              x={Math.min(chartRight - (isMobile ? 134 : 184), chochX + 6)}
-                              y={getY(effectiveTpPrice) + 22 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTpPrice) - 20) : getY(effectiveTpPrice) + 3}
-                              width={isMobile ? 130 : 180}
-                              height="17"
-                              rx="3"
-                              fill="#064e3b"
-                              stroke="#10b981"
-                              strokeWidth="1"
-                            />
-                            <text
-                              x={Math.min(chartRight - (isMobile ? 134 : 184), chochX + 6) + 5}
-                              y={(getY(effectiveTpPrice) + 22 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTpPrice) - 20) : getY(effectiveTpPrice) + 3) + 12}
-                              fill="#6ee7b7"
-                              fontSize={isMobile ? "8" : "9"}
-                              fontFamily="monospace"
-                              fontWeight="900"
-                            >
-                              🚀 TARGET 2 (RUNNER · {effectiveRrr}R)
-                            </text>
-                          </>
-                        )}
-                      </g>
+                      <line
+                        x1={s4Pass ? chochX : chartLeft}
+                        y1={getY(effectiveTpPrice)}
+                        x2={chartRight}
+                        y2={getY(effectiveTpPrice)}
+                        stroke="#10b981"
+                        strokeWidth={isTradeActive ? 3 : 2}
+                        strokeDasharray={isTradeActive ? "none" : "5 5"}
+                        opacity={isTradeActive ? 1 : 0.9}
+                        filter={isTradeActive ? "url(#glowGreen)" : undefined}
+                      />
                     )}
                   </g>
                 );
@@ -3134,6 +2916,361 @@ export function SmcChartOverlay({
                 );
               })}
 
+              {/* ══ LAYER 3 (FOREGROUND — ON TOP OF CANDLES): Zone Labels, Fib Pills, Liquidity & Trade Badges ══ */}
+              {fibOverlay && (() => {
+                const fibLevelsList = [
+                  { r: isMobile ? "50% EQ" : "50.0% EQ", p: fibOverlay.p50, col: "#c084fc" },
+                  { r: "61.8%", p: fibOverlay.p618, col: "#a855f7" },
+                  { r: isMobile ? "70.2% OTE" : "70.2% OTE", p: fibOverlay.p702, col: "#f59e0b" },
+                  { r: "78.6%", p: fibOverlay.p786, col: "#a855f7" },
+                ];
+                return (
+                  <g pointerEvents="none">
+                    {fibLevelsList.map((lvl) => {
+                      const ly = getY(lvl.p);
+                      if (ly < chartTop + 14 || ly > chartBottom - 8) return null;
+                      const txt = `${lvl.r} ${pricePrefix}${fmtPx(lvl.p)}`;
+                      const pw = Math.min(isMobile ? 96 : 138, Math.round(txt.length * (isMobile ? 4.6 : 5.4) + 10));
+                      const px = chartRight - pw - 4;
+                      const py = Math.max(chartTop + 2, Math.min(chartBottom - 16, ly - 13));
+                      return (
+                        <g key={`fib-lbl-${lvl.r}`}>
+                          <rect
+                            x={px}
+                            y={py}
+                            width={pw}
+                            height="13"
+                            rx="3"
+                            fill="#090d16"
+                            fillOpacity={0.92}
+                            stroke={lvl.col}
+                            strokeWidth="0.8"
+                          />
+                          <text
+                            x={px + pw / 2}
+                            y={py + 9.5}
+                            fill={lvl.col}
+                            fontSize={isMobile ? "7" : "8"}
+                            fontFamily="monospace"
+                            fontWeight="800"
+                            textAnchor="middle"
+                          >
+                            {txt}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })()}
+
+              {/* SMC Zone Foreground Badges + Origin Dots + Leader Lines (NEVER Hidden by Candles!) */}
+              {renderedSmcZones.map((zone) => {
+                const originCandle = candles[zone.originIdx];
+                const candleCenterY = originCandle ? getY((originCandle.open + originCandle.close) / 2) : zone.topY;
+                const zoneCullPad = Math.max(priceRange * 0.30, isIndices ? 10.0 : isMetals ? 2.5 : (isJpy ? 0.25 : 0.0025));
+                if (zone.low > maxPrice + zoneCullPad || zone.high < minPrice - zoneCullPad) {
+                  return null;
+                }
+                const clampedZoneY = Math.max(chartTop + 2, Math.min(chartBottom - 2, zone.topY));
+                const badgeMidY = zone.badgeY + zone.badgeHeight / 2;
+                const needsLeader = Math.abs(badgeMidY - clampedZoneY) > 6 || Math.abs(zone.badgeX - zone.originX) > 10;
+
+                return (
+                  <g key={`fg-${zone.id}`} pointerEvents="none">
+                    {needsLeader && (
+                      <line
+                        x1={zone.originX}
+                        y1={clampedZoneY}
+                        x2={zone.badgeX}
+                        y2={badgeMidY}
+                        stroke={zone.badgeStroke}
+                        strokeWidth="1"
+                        strokeDasharray="2 2"
+                        opacity="0.8"
+                      />
+                    )}
+                    <circle
+                      cx={zone.originX}
+                      cy={candleCenterY}
+                      r="3"
+                      fill={zone.boxStroke}
+                      stroke="#ffffff"
+                      strokeWidth="1.1"
+                    />
+                    <rect
+                      x={zone.badgeX}
+                      y={zone.badgeY}
+                      width={zone.badgeWidth}
+                      height={zone.badgeHeight}
+                      fill={zone.badgeBg}
+                      fillOpacity={0.95}
+                      rx="4"
+                      stroke={zone.badgeStroke}
+                      strokeWidth="1.25"
+                    />
+                    <text
+                      x={zone.badgeX + (isMobile ? 6 : 7)}
+                      y={zone.badgeY + (isMobile ? 10.5 : 12)}
+                      fill={zone.isPrimaryFvg ? "#ffffff" : zone.badgeTextColor}
+                      fontSize={isMobile ? "7.8" : "9.2"}
+                      fontFamily="monospace"
+                      fontWeight="900"
+                    >
+                      {zone.badgeTitle} {zone.badgeSub}
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* Step 2A/2B: Swing High & Swing Low Liquidity Pills (On Top of Candles) */}
+              {swingStructure.swingHigh > 0 && (
+                <g pointerEvents="none">
+                  <rect
+                    x={chartLeft + 6}
+                    y={Math.max(chartTop + 2, getY(swingStructure.swingHigh) - 16)}
+                    width={marketStructure.hasEqh ? (isMobile ? 124 : 178) : (isMobile ? 112 : 156)}
+                    height="14"
+                    rx="3"
+                    fill="#083344"
+                    fillOpacity={0.95}
+                    stroke="#06b6d4"
+                    strokeWidth="0.9"
+                  />
+                  <text
+                    x={chartLeft + 11}
+                    y={Math.max(chartTop + 2, getY(swingStructure.swingHigh) - 16) + 10}
+                    fill="#67e8f9"
+                    fontSize={isMobile ? "7.2" : "8.5"}
+                    fontFamily="monospace"
+                    fontWeight="800"
+                  >
+                    {marketStructure.hasEqh ? "⚖️ EQUAL HIGHS (LIQ)" : "💧 BUY-SIDE LIQUIDITY"}
+                  </text>
+                </g>
+              )}
+              {swingStructure.swingLow > 0 && (
+                <g pointerEvents="none">
+                  <rect
+                    x={chartLeft + 6}
+                    y={Math.min(chartBottom - 16, getY(swingStructure.swingLow) + 3)}
+                    width={marketStructure.hasEql ? (isMobile ? 124 : 178) : (isMobile ? 114 : 160)}
+                    height="14"
+                    rx="3"
+                    fill="#083344"
+                    fillOpacity={0.95}
+                    stroke="#06b6d4"
+                    strokeWidth="0.9"
+                  />
+                  <text
+                    x={chartLeft + 11}
+                    y={Math.min(chartBottom - 16, getY(swingStructure.swingLow) + 3) + 10}
+                    fill="#67e8f9"
+                    fontSize={isMobile ? "7.2" : "8.5"}
+                    fontFamily="monospace"
+                    fontWeight="800"
+                  >
+                    {marketStructure.hasEql ? "⚖️ EQUAL LOWS (LIQ)" : "💧 SELL-SIDE LIQUIDITY"}
+                  </text>
+                </g>
+              )}
+
+              {/* Break of Structure (BOS) Pills (On Top of Candles) */}
+              {marketStructure.bosMarkers.map((bos, bIdx) => (
+                <g key={`bos-fg-${bIdx}`} pointerEvents="none">
+                  <rect
+                    x={(bos.x1 + bos.x2) / 2 - 14}
+                    y={Math.max(chartTop + 2, bos.y - 14)}
+                    width="28"
+                    height="12"
+                    rx="3"
+                    fill={bos.isBull ? "#1e3a8a" : "#831843"}
+                    fillOpacity={0.96}
+                    stroke={bos.isBull ? "#60a5fa" : "#f472b6"}
+                    strokeWidth="0.9"
+                  />
+                  <text
+                    x={(bos.x1 + bos.x2) / 2}
+                    y={Math.max(chartTop + 2, bos.y - 14) + 9}
+                    fill="#ffffff"
+                    fontSize="8"
+                    fontFamily="monospace"
+                    fontWeight="900"
+                    textAnchor="middle"
+                  >
+                    BOS
+                  </text>
+                </g>
+              ))}
+
+              {/* Trade Bracket Metric, ENTRY, SL ANCHOR, TP1 & TP2 Pills (On Top of Candles) */}
+              {(() => {
+                const entryX = chartLeft + (candleMilestones.entry + 0.5) * candleSpacing;
+                const sweepX = chartLeft + (candleMilestones.sweep + 0.5) * candleSpacing;
+                const chochX = chartLeft + (candleMilestones.choch + 0.5) * candleSpacing;
+                const hasActiveTradeOrSignal = isTradeActive || (s7Pass && s9Pass);
+
+                return (
+                  <g pointerEvents="none">
+                    {hasActiveTradeOrSignal && effectiveEntryPrice > 0 && effectiveTpPrice > 0 && effectiveSlPrice > 0 && (
+                      <g>
+                        <rect
+                          x={Math.min(chartRight - (isMobile ? 128 : 165), entryX + 16)}
+                          y={Math.max(chartTop + 2, Math.min(chartBottom - 24, getY(effectiveEntryPrice) - 11))}
+                          width={isMobile ? 124 : 160}
+                          height="20"
+                          rx="4"
+                          fill="#090d16"
+                          fillOpacity={0.95}
+                          stroke="#38bdf8"
+                          strokeWidth="1.2"
+                        />
+                        <text
+                          x={Math.min(chartRight - (isMobile ? 128 : 165), entryX + 16) + (isMobile ? 62 : 80)}
+                          y={Math.max(chartTop + 2, Math.min(chartBottom - 24, getY(effectiveEntryPrice) - 11)) + 13}
+                          fill="#38bdf8"
+                          fontSize={isMobile ? "8" : "9.5"}
+                          fontFamily="monospace"
+                          fontWeight="900"
+                          textAnchor="middle"
+                        >
+                          {isTradeActive ? `⚡ ACTIVE ${effectiveRrr}R TARGET` : `🎯 SIGNAL ${effectiveRrr}R TARGET`} ({isBullishSetup ? "BUY" : "SELL"})
+                        </text>
+                      </g>
+                    )}
+
+                    {showEntryLevel && effectiveEntryPrice > 0 && (
+                      <g>
+                        <circle
+                          cx={entryX}
+                          cy={getY(effectiveEntryPrice)}
+                          r="4.5"
+                          fill="#38bdf8"
+                          stroke="#ffffff"
+                          strokeWidth="1.5"
+                        />
+                        <rect
+                          x={Math.max(chartLeft + 2, Math.min(chartRight - (isMobile ? 66 : 82), entryX - (isMobile ? 32 : 40)))}
+                          y={Math.max(chartTop + 2, getY(effectiveEntryPrice) - 24)}
+                          width={isMobile ? 64 : 80}
+                          height="17"
+                          rx="4"
+                          fill="#0284c7"
+                          fillOpacity={0.96}
+                          stroke="#38bdf8"
+                          strokeWidth="1.2"
+                        />
+                        <text
+                          x={Math.max(chartLeft + 2, Math.min(chartRight - (isMobile ? 66 : 82), entryX - (isMobile ? 32 : 40))) + (isMobile ? 32 : 40)}
+                          y={Math.max(chartTop + 2, getY(effectiveEntryPrice) - 24) + 11.5}
+                          fill="#ffffff"
+                          fontSize={isMobile ? "7.8" : "9"}
+                          fontFamily="monospace"
+                          fontWeight="900"
+                          textAnchor="middle"
+                        >
+                          ⚡ ENTRY C#{candleMilestones.entry + 1}
+                        </text>
+                      </g>
+                    )}
+
+                    {showSlLevel && effectiveSlPrice > 0 && s2Pass && (
+                      <g>
+                        <circle
+                          cx={sweepX}
+                          cy={getY(effectiveSlPrice)}
+                          r="3.5"
+                          fill="#ef4444"
+                          stroke="#ffffff"
+                          strokeWidth="1"
+                        />
+                        <rect
+                          x={Math.min(chartRight - (isMobile ? 124 : 158), sweepX + 6)}
+                          y={Math.max(chartTop + 2, Math.min(chartBottom - 20, getY(effectiveSlPrice) - 18))}
+                          width={isMobile ? 120 : 155}
+                          height="17"
+                          rx="3"
+                          fill="#450a0a"
+                          fillOpacity={0.95}
+                          stroke="#ef4444"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={Math.min(chartRight - (isMobile ? 124 : 158), sweepX + 6) + 4}
+                          y={Math.max(chartTop + 2, Math.min(chartBottom - 20, getY(effectiveSlPrice) - 18)) + 12}
+                          fill="#fca5a5"
+                          fontSize={isMobile ? "7.5" : "9"}
+                          fontFamily="monospace"
+                          fontWeight="900"
+                        >
+                          🛡️ SL ANCHOR ({bufBadgeStr})
+                        </text>
+                      </g>
+                    )}
+
+                    {showTpLevel && effectiveTp1Price > 0 && Math.abs(effectiveTpPrice - effectiveTp1Price) >= (isIndices ? 4.0 : isMetals ? 0.4 : (isJpy ? 0.04 : 0.0004)) && (
+                      <g>
+                        <rect
+                          x={Math.min(chartRight - (isMobile ? 124 : 172), (s4Pass ? chochX : chartLeft) + 6)}
+                          y={getY(effectiveTp1Price) + 20 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTp1Price) - 18) : getY(effectiveTp1Price) + 3}
+                          width={isMobile ? 120 : 168}
+                          height="16"
+                          rx="3"
+                          fill="#065f46"
+                          fillOpacity={0.95}
+                          stroke="#34d399"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={Math.min(chartRight - (isMobile ? 124 : 172), (s4Pass ? chochX : chartLeft) + 6) + 5}
+                          y={(getY(effectiveTp1Price) + 20 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTp1Price) - 18) : getY(effectiveTp1Price) + 3) + 11.5}
+                          fill="#a7f3d0"
+                          fontSize={isMobile ? "7.2" : "8.5"}
+                          fontFamily="monospace"
+                          fontWeight="900"
+                        >
+                          🎯 TP1 (50% · {effectiveRrr1}R)
+                        </text>
+                      </g>
+                    )}
+
+                    {showTpLevel && effectiveTpPrice > 0 && s4Pass && (
+                      <g>
+                        <circle
+                          cx={chochX}
+                          cy={getY(effectiveTpPrice)}
+                          r="3.5"
+                          fill="#10b981"
+                          stroke="#ffffff"
+                          strokeWidth="1"
+                        />
+                        <rect
+                          x={Math.min(chartRight - (isMobile ? 128 : 184), chochX + 6)}
+                          y={getY(effectiveTpPrice) + 22 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTpPrice) - 20) : getY(effectiveTpPrice) + 3}
+                          width={isMobile ? 124 : 180}
+                          height="17"
+                          rx="3"
+                          fill="#064e3b"
+                          fillOpacity={0.95}
+                          stroke="#10b981"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={Math.min(chartRight - (isMobile ? 128 : 184), chochX + 6) + 5}
+                          y={(getY(effectiveTpPrice) + 22 > chartBottom ? Math.max(chartTop + 2, getY(effectiveTpPrice) - 20) : getY(effectiveTpPrice) + 3) + 12}
+                          fill="#6ee7b7"
+                          fontSize={isMobile ? "7.5" : "9"}
+                          fontFamily="monospace"
+                          fontWeight="900"
+                        >
+                          🚀 TP2 (RUNNER · {effectiveRrr}R)
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })()}
+
               {/* ANTI-COLLISION STACKED RIGHT-AXIS BADGES & LEADERS */}
               {stackedTags.map((tag) => {
                 const isShifted = Math.abs(tag.renderedY - tag.targetY) > 2.0;
@@ -3266,6 +3403,26 @@ export function SmcChartOverlay({
               </div>
             )}
           </div>
+          {renderedSmcZones.length > 0 && (
+            <div className="px-2.5 py-2 border-t border-zinc-800/80 bg-[#080c16] flex flex-wrap items-center gap-1.5 font-mono">
+              <span className="text-[10px] text-zinc-400 uppercase font-bold mr-1">Active Zones:</span>
+              {renderedSmcZones.map((zone) => (
+                <span
+                  key={`legend-${zone.id}`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold"
+                  style={{
+                    backgroundColor: zone.badgeBg,
+                    borderColor: zone.badgeStroke,
+                    color: zone.isPrimaryFvg ? "#ffffff" : zone.badgeTextColor,
+                  }}
+                >
+                  <span>{zone.badgeTitle}</span>
+                  <span className="text-white/90">{pricePrefix}{zone.badgeSub}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </>
         )}
       </div>
 

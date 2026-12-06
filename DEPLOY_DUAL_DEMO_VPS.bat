@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 echo ========================================================
 echo   JANE STREET DUAL-ACCOUNT DEMO VPS DEPLOY + LAUNCHER
-echo   Demo 1: #5056986261 (DEMO-10K CORE)  - $10K / $52 MaxRisk
+echo   Demo 1: #5055596269 (DEMO-10K CORE)  - $10K / $52 MaxRisk
 echo   Demo 2: #5059973150 (DEMO-25K TITAN) - $25K / $130 MaxRisk
 echo ========================================================
 echo.
@@ -20,7 +20,7 @@ if errorlevel 1 (
 )
 
 echo [3/3] Starting BOTH 10K Demo and 25K Demo bots simultaneously...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1" -Mode Demo
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1" -Mode Demo -Login10K 5055596269 -Login25K 5059973150
 
 echo.
 echo ========================================================

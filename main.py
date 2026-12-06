@@ -2996,27 +2996,33 @@ def main():
                             t_label = str(acc_cred[2] or tgt_lbl or f"MT5 #{target_login_int}").strip()
                             t_cap = float(acc_cred[3] or tgt_cap or (25000.0 if is_25k_tgt else 10000.0))
 
-                            if not t_pwd:
-                                logger.warning(
-                                    f"⚠️ [SWITCH SKIPPED] Target #{target_login_int} has no saved password in mt5_accounts; staying on #{current_login}."
+                            if t_pwd:
+                                login_ok = mt5.login(login=target_login_int, password=t_pwd, server=t_server)
+                            elif t_server:
+                                login_ok = mt5.login(login=target_login_int, server=t_server)
+                                if not login_ok:
+                                    login_ok = mt5.login(login=target_login_int)
+                            else:
+                                login_ok = mt5.login(login=target_login_int)
+
+                            acc_chk = mt5.account_info() if login_ok else None
+                            if login_ok and acc_chk and int(acc_chk.login) == target_login_int:
+                                rebind_pinned_login(target_login_int, new_password=t_pwd or None, new_server=t_server or None, new_label=t_label)
+                                set_active_bot_context(target_login_int, t_label)
+                                ensure_bot_state_for_login(target_login_int, account_label=t_label, initial_balance=t_cap)
+                                clear_target_mt5_login(current_login)
+                                clear_target_mt5_login(target_login_int)
+                                logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched this terminal cleanly to MT5 #{target_login_int} ({t_server})!")
+                                time.sleep(2)
+                                continue
+                            else:
+                                err_c = mt5.last_error()
+                                logger.error(
+                                    f"❌ [ACCOUNT SWITCH FAILED] MT5 login error for #{target_login_int}: {err_c}. "
+                                    f"Ensure password is saved in Dashboard Account Manager or MT5 Terminal Profile."
                                 )
                                 clear_target_mt5_login(current_login)
-                            else:
-                                login_ok = mt5.login(login=target_login_int, password=t_pwd, server=t_server)
-                                acc_chk = mt5.account_info() if login_ok else None
-                                if login_ok and acc_chk and int(acc_chk.login) == target_login_int:
-                                    rebind_pinned_login(target_login_int, new_password=t_pwd, new_server=t_server, new_label=t_label)
-                                    set_active_bot_context(target_login_int, t_label)
-                                    ensure_bot_state_for_login(target_login_int, account_label=t_label, initial_balance=t_cap)
-                                    clear_target_mt5_login(current_login)
-                                    clear_target_mt5_login(target_login_int)
-                                    logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched this terminal cleanly to MT5 #{target_login_int} ({t_server})!")
-                                    time.sleep(2)
-                                    continue
-                                else:
-                                    err_c = mt5.last_error()
-                                    logger.error(f"❌ [ACCOUNT SWITCH FAILED] MT5 login error for #{target_login_int}: {err_c}")
-                                    clear_target_mt5_login(current_login)
+                                ensure_mt5_connected()
                         else:
                             logger.error(f"❌ Target login #{target_login_int} not found in mt5_accounts registry.")
                             clear_target_mt5_login(current_login)

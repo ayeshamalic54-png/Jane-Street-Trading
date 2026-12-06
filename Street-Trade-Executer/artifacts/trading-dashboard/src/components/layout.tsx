@@ -26,9 +26,9 @@ export function Layout({ children }: LayoutProps) {
   const { selectedLogin, accounts, selectAccount } = useAccount();
 
   const quickAccounts = accounts.length > 0
-    ? accounts.filter((a) => [530316, 649570, 5055596269, 5059973150].includes(Number(a.login)) || a.is_bot_online)
+    ? accounts.filter((a) => [530316, 649570, 5055596269, 5056986261, 5059973150].includes(Number(a.login)) || a.is_bot_online)
     : [];
-  const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 4);
+  const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 5);
 
   const navItems = [
     { href: "/", label: "Dashboard", icon: LayoutDashboard },

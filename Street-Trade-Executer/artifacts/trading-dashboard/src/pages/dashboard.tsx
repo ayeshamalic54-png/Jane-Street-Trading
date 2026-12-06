@@ -974,7 +974,7 @@ export default function Dashboard() {
                 const isThisActive = Number(acc.login) === Number(selectedLogin);
                 const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
                 const acctLabel = acc.account_label || acc.account_name || `Account #${acc.login}`;
-                const canTerminalSwitch = !acc.is_bot_online && (Boolean(acc.has_password) || Number(acc.login) === 530316);
+                const canTerminalSwitch = !acc.is_bot_online;
                 return (
                   <div
                     key={acc.login}
@@ -1018,6 +1018,24 @@ export default function Dashboard() {
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
+                      {!acc.has_password && !isReadOnly && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          title={`Save trader password for #${acc.login} (optional if saved in MT5 GUI)`}
+                          onClick={() => {
+                            setNewLogin(String(acc.login));
+                            setNewServer(String(acc.server || ""));
+                            setNewName(String(acc.account_name || acc.account_label || ""));
+                            setNewType(String(acc.account_type || "REAL").toUpperCase() === "DEMO" ? "DEMO" : "REAL");
+                            setNewPassword("");
+                            setShowAddForm(true);
+                          }}
+                          className="h-7 text-[10px] font-bold font-mono px-2 bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-300"
+                        >
+                          🔑
+                        </Button>
+                      )}
                       {isThisActive ? (
                         <Badge className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 text-[10px] font-bold px-2 py-1">
                           VIEWING 🟢
