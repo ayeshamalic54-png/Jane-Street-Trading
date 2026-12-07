@@ -9,6 +9,7 @@ import { buildEnrichedScannedAssets, formatSmcTelemetryPayload } from "./smcTele
 import { getAccountBrandingMeta, parseLoginParam, resolveScopedBotState } from "./accountScope";
 
 let wss: WebSocketServer | null = null;
+let isBroadcasting = false;
 
 type ScopedWs = WebSocket & { selectedLogin?: number | null };
 
@@ -50,8 +51,14 @@ export function initWsServer(server: http.Server) {
     void sendSnapshot(ws);
   });
 
-  setInterval(() => { void broadcastAll(); }, 1000);
-  logger.info("WebSocket server active on /api/ws — broadcasting per-account snapshots every 1s");
+  wss.on("error", (err) => logger.warn({ err }, "WebSocket server error"));
+
+  setInterval(() => {
+    if (!isBroadcasting) {
+      void broadcastAll();
+    }
+  }, 2000);
+  logger.info("WebSocket server active on /api/ws — broadcasting per-account snapshots every 2s");
 }
 
 const cachedRecentTradesByLogin = new Map<number, { ts: number; rows: any[] }>();
@@ -229,8 +236,10 @@ export function broadcastDashboardNow(loginId?: number | null) {
 
 async function broadcastAll(onlyLogin?: number | null) {
   if (!wss) return;
+  if (onlyLogin == null && isBroadcasting) return;
   const clients = ([...wss.clients] as ScopedWs[]).filter((c) => c.readyState === WebSocket.OPEN);
   if (!clients.length) return;
+  isBroadcasting = true;
   try {
     const payloadCache = new Map<string, string>();
     for (const c of clients) {
@@ -244,9 +253,13 @@ async function broadcastAll(onlyLogin?: number | null) {
         encoded = JSON.stringify({ type: "dashboard", data });
         payloadCache.set(key, encoded);
       }
-      c.send(encoded);
+      if (c.readyState === WebSocket.OPEN) {
+        c.send(encoded);
+      }
     }
   } catch (err) {
     logger.warn({ err }, "WS broadcast error");
+  } finally {
+    isBroadcasting = false;
   }
 }

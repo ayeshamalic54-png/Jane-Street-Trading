@@ -199,7 +199,7 @@ router.get("/dashboard", async (req, res) => {
       else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
       
       try {
-        db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin)).execute();
+        await db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin));
       } catch (e) {}
     }
 

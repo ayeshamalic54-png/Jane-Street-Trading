@@ -16,20 +16,28 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
-initDb()
-  .then(() => {
-    const server = http.createServer(app);
-    initWsServer(server);
+process.on("unhandledRejection", (reason) => {
+  logger.error({ reason }, "Unhandled Promise Rejection prevented server crash");
+});
 
-    server.listen(port, (err?: Error) => {
-      if (err) {
-        logger.error({ err }, "Error listening on port");
-        process.exit(1);
-      }
-      logger.info({ port }, "Server listening");
-    });
-  })
-  .catch((err) => {
-    logger.error({ err }, "Database initialization failed — aborting");
+process.on("uncaughtException", (err) => {
+  logger.error({ err }, "Uncaught Exception logged by runtime guard");
+});
+
+const server = http.createServer(app);
+server.on("error", (err) => {
+  logger.error({ err }, "HTTP server error");
+});
+initWsServer(server);
+
+// Bind HTTP port immediately so Render healthchecks never time out waiting on remote DB migrations
+server.listen(port, (err?: Error) => {
+  if (err) {
+    logger.error({ err }, "Error listening on port");
     process.exit(1);
+  }
+  logger.info({ port }, "Server listening");
+  void initDb().catch((dbErr) => {
+    logger.error({ err: dbErr }, "Background initDb check warning (continuing live serve)");
   });
+});

@@ -21240,13 +21240,13 @@ var require_application = __commonJS({
       tryRender(view, renderOptions, done);
     };
     app2.listen = function listen() {
-      var server = http2.createServer(this);
+      var server2 = http2.createServer(this);
       var args = slice.call(arguments);
       if (typeof args[args.length - 1] === "function") {
         var done = args[args.length - 1] = once(args[args.length - 1]);
-        server.once("error", done);
+        server2.once("error", done);
       }
-      return server.listen.apply(server, args);
+      return server2.listen.apply(server2, args);
     };
     function logerror(err) {
       if (this.get("env") !== "test") console.error(err.stack || err.toString());
@@ -41212,10 +41212,10 @@ var require_websocket_server = __commonJS({
             process.nextTick(emitClose, this);
           }
         } else {
-          const server = this._server;
+          const server2 = this._server;
           this._removeListeners();
           this._removeListeners = this._server = null;
-          server.close(() => {
+          server2.close(() => {
             emitClose(this);
           });
         }
@@ -41400,17 +41400,17 @@ var require_websocket_server = __commonJS({
       }
     };
     module.exports = WebSocketServer2;
-    function addListeners(server, map) {
-      for (const event of Object.keys(map)) server.on(event, map[event]);
+    function addListeners(server2, map) {
+      for (const event of Object.keys(map)) server2.on(event, map[event]);
       return function removeListeners() {
         for (const event of Object.keys(map)) {
-          server.removeListener(event, map[event]);
+          server2.removeListener(event, map[event]);
         }
       };
     }
-    function emitClose(server) {
-      server._state = CLOSED;
-      server.emit("close");
+    function emitClose(server2) {
+      server2._state = CLOSED;
+      server2.emit("close");
     }
     function socketOnError() {
       this.destroy();
@@ -41429,11 +41429,11 @@ var require_websocket_server = __commonJS({
 ` + Object.keys(headers).map((h) => `${h}: ${headers[h]}`).join("\r\n") + "\r\n\r\n" + message
       );
     }
-    function abortHandshakeOrEmitwsClientError(server, req, socket, code, message, headers) {
-      if (server.listenerCount("wsClientError")) {
+    function abortHandshakeOrEmitwsClientError(server2, req, socket, code, message, headers) {
+      if (server2.listenerCount("wsClientError")) {
         const err = new Error(message);
         Error.captureStackTrace(err, abortHandshakeOrEmitwsClientError);
-        server.emit("wsClientError", err, socket, req);
+        server2.emit("wsClientError", err, socket, req);
       } else {
         abortHandshake(socket, code, message, headers);
       }
@@ -45433,7 +45433,14 @@ var smcTelemetryTable = pgTable("smc_telemetry", {
 esm_default.types.setTypeParser(1114, (str) => /* @__PURE__ */ new Date(str + " UTC"));
 var connectionString = process.env.DATABASE_URL;
 var pool = new esm_default.Pool({
-  connectionString
+  connectionString,
+  max: 10,
+  idleTimeoutMillis: 2e4,
+  connectionTimeoutMillis: 1e4,
+  keepAlive: true
+});
+pool.on("error", (err) => {
+  console.error("[PG Pool] Unexpected idle client error (auto-recovered):", err?.message || err);
 });
 var db = drizzle(pool, { schema: schema_exports });
 
@@ -45929,7 +45936,7 @@ router.get("/dashboard", async (req, res) => {
       else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
       else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
       try {
-        db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin)).execute();
+        await db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin));
       } catch (e) {
       }
     }
@@ -50167,6 +50174,7 @@ var logger = (0, import_pino.default)({
 
 // src/lib/ws.ts
 var wss = null;
+var isBroadcasting = false;
 var ZONE_META2 = {
   bullish_ob: { label: "OB", bullish: true },
   bearish_ob: { label: "OB", bullish: false },
@@ -50177,8 +50185,8 @@ var ZONE_META2 = {
   bullish_ifvg: { label: "iFVG", bullish: true },
   bearish_ifvg: { label: "iFVG", bullish: false }
 };
-function initWsServer(server) {
-  wss = new import_websocket_server.default({ server, path: "/api/ws" });
+function initWsServer(server2) {
+  wss = new import_websocket_server.default({ server: server2, path: "/api/ws" });
   wss.on("connection", (ws, req) => {
     try {
       const urlObj = new URL(req.url || "/api/ws", "http://localhost");
@@ -50201,10 +50209,13 @@ function initWsServer(server) {
     ws.on("error", (err) => logger.warn({ err }, "WS client error"));
     void sendSnapshot(ws);
   });
+  wss.on("error", (err) => logger.warn({ err }, "WebSocket server error"));
   setInterval(() => {
-    void broadcastAll();
-  }, 1e3);
-  logger.info("WebSocket server active on /api/ws \u2014 broadcasting per-account snapshots every 1s");
+    if (!isBroadcasting) {
+      void broadcastAll();
+    }
+  }, 2e3);
+  logger.info("WebSocket server active on /api/ws \u2014 broadcasting per-account snapshots every 2s");
 }
 var cachedRecentTradesByLogin = /* @__PURE__ */ new Map();
 var cachedZoneRowsByLogin = /* @__PURE__ */ new Map();
@@ -50349,8 +50360,10 @@ function broadcastDashboardNow(loginId) {
 }
 async function broadcastAll(onlyLogin) {
   if (!wss) return;
+  if (onlyLogin == null && isBroadcasting) return;
   const clients = [...wss.clients].filter((c) => c.readyState === import_websocket.default.OPEN);
   if (!clients.length) return;
+  isBroadcasting = true;
   try {
     const payloadCache = /* @__PURE__ */ new Map();
     for (const c of clients) {
@@ -50364,10 +50377,14 @@ async function broadcastAll(onlyLogin) {
         encoded = JSON.stringify({ type: "dashboard", data });
         payloadCache.set(key, encoded);
       }
-      c.send(encoded);
+      if (c.readyState === import_websocket.default.OPEN) {
+        c.send(encoded);
+      }
     }
   } catch (err) {
     logger.warn({ err }, "WS broadcast error");
+  } finally {
+    isBroadcasting = false;
   }
 }
 
@@ -50677,8 +50694,8 @@ router2.get("/mt5/accounts", async (_req, res) => {
 });
 router2.post("/mt5/accounts", async (req, res) => {
   try {
-    const { login, server, password, accountName, accountType, accountLabel, capitalUsd } = req.body || {};
-    if (!login || !server) {
+    const { login, server: server2, password, accountName, accountType, accountLabel, capitalUsd } = req.body || {};
+    if (!login || !server2) {
       return res.status(400).json({ error: "Login and server are required" });
     }
     const loginNum = Number(login);
@@ -50686,7 +50703,7 @@ router2.post("/mt5/accounts", async (req, res) => {
     const capNum = Number(capitalUsd || ([649570, 5059973150].includes(loginNum) ? 25e3 : 1e4));
     await db.execute(sql`
       INSERT INTO mt5_accounts (login, server, password, account_name, account_type, account_label, capital_usd, is_active, updated_at)
-      VALUES (${loginNum}, ${String(server)}, ${String(password || "")}, ${String(accountName || labelStr)}, ${String(accountType || "REAL")}, ${labelStr}, ${capNum}, TRUE, NOW())
+      VALUES (${loginNum}, ${String(server2)}, ${String(password || "")}, ${String(accountName || labelStr)}, ${String(accountType || "REAL")}, ${labelStr}, ${capNum}, TRUE, NOW())
       ON CONFLICT (login) DO UPDATE SET
         server        = EXCLUDED.server,
         password      = CASE WHEN EXCLUDED.password IS NOT NULL AND EXCLUDED.password != '' THEN EXCLUDED.password ELSE mt5_accounts.password END,
@@ -50833,6 +50850,10 @@ var execute_default = router3;
 var import_express4 = __toESM(require_express2(), 1);
 var router4 = (0, import_express4.Router)();
 router4.get("/healthz", (_req, res) => {
+  const data = HealthCheckResponse.parse({ status: "ok" });
+  res.json(data);
+});
+router4.get("/health", (_req, res) => {
   const data = HealthCheckResponse.parse({ status: "ok" });
   res.json(data);
 });
@@ -53255,7 +53276,25 @@ async function initDb() {
     `ALTER TABLE smc_telemetry ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`
   ];
   const client = await pool.connect();
+  client.on("error", (err) => {
+    logger.warn({ err }, "initDb pg client error");
+  });
   try {
+    const checkRes = await client.query(`
+      SELECT
+        (SELECT COUNT(DISTINCT table_name)::int FROM information_schema.tables
+         WHERE table_schema = 'public'
+           AND table_name IN ('bot_state','trades','signals','fvg_zones','daily_metrics','trade_commands','manual_commands','scanned_assets','mt5_accounts','smc_telemetry')) AS tbl_cnt,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='halt_drawdown_limit') AS has_bs_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='signals' AND column_name='closed_at') AS has_sig_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='smc_telemetry' AND column_name='mt5_login') AS has_tel_col
+    `);
+    const row = checkRes.rows?.[0];
+    if (row && Number(row.tbl_cnt) >= 10 && row.has_bs_col && row.has_sig_col && row.has_tel_col) {
+      logger.info("Database schema verified (lock-free fast path)");
+      return;
+    }
+    await client.query(`SET lock_timeout = '4000'`);
     for (const sql2 of statements) {
       await client.query(sql2);
     }
@@ -53277,19 +53316,26 @@ var port = Number(rawPort);
 if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
-initDb().then(() => {
-  const server = http.createServer(app_default);
-  initWsServer(server);
-  server.listen(port, (err) => {
-    if (err) {
-      logger.error({ err }, "Error listening on port");
-      process.exit(1);
-    }
-    logger.info({ port }, "Server listening");
+process.on("unhandledRejection", (reason) => {
+  logger.error({ reason }, "Unhandled Promise Rejection prevented server crash");
+});
+process.on("uncaughtException", (err) => {
+  logger.error({ err }, "Uncaught Exception logged by runtime guard");
+});
+var server = http.createServer(app_default);
+server.on("error", (err) => {
+  logger.error({ err }, "HTTP server error");
+});
+initWsServer(server);
+server.listen(port, (err) => {
+  if (err) {
+    logger.error({ err }, "Error listening on port");
+    process.exit(1);
+  }
+  logger.info({ port }, "Server listening");
+  void initDb().catch((dbErr) => {
+    logger.error({ err: dbErr }, "Background initDb check warning (continuing live serve)");
   });
-}).catch((err) => {
-  logger.error({ err }, "Database initialization failed \u2014 aborting");
-  process.exit(1);
 });
 /*! Bundled license information:
 

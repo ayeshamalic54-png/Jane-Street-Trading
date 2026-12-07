@@ -168,7 +168,27 @@ export async function initDb(): Promise<void> {
   ];
 
   const client = await pool.connect();
+  client.on("error", (err) => {
+    logger.warn({ err }, "initDb pg client error");
+  });
   try {
+    // Fast lock-free schema check: skip all 35 DDL statements when tables & migrated columns already exist
+    const checkRes = await client.query(`
+      SELECT
+        (SELECT COUNT(DISTINCT table_name)::int FROM information_schema.tables
+         WHERE table_schema = 'public'
+           AND table_name IN ('bot_state','trades','signals','fvg_zones','daily_metrics','trade_commands','manual_commands','scanned_assets','mt5_accounts','smc_telemetry')) AS tbl_cnt,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='halt_drawdown_limit') AS has_bs_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='signals' AND column_name='closed_at') AS has_sig_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='smc_telemetry' AND column_name='mt5_login') AS has_tel_col
+    `);
+    const row = checkRes.rows?.[0];
+    if (row && Number(row.tbl_cnt) >= 10 && row.has_bs_col && row.has_sig_col && row.has_tel_col) {
+      logger.info("Database schema verified (lock-free fast path)");
+      return;
+    }
+
+    await client.query(`SET lock_timeout = '4000'`);
     for (const sql of statements) {
       await client.query(sql);
     }

@@ -3,8 +3,8 @@
   "version": "0.0.0",
   "license": "MIT",
   "scripts": {
-    "build": "pnpm -r --if-present run build",
-    "start": "cd artifacts/api-server && node ./dist/index.mjs",
+    "build": "pnpm --workspace-concurrency=1 -r --if-present run build",
+    "start": "cd artifacts/api-server && node --max-old-space-size=384 ./dist/index.mjs",
     "typecheck:libs": "echo ok",
     "typecheck": "echo 'Typecheck skipped for build'"
   },
