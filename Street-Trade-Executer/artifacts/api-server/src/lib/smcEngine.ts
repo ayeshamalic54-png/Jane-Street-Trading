@@ -22,6 +22,7 @@ export interface SymbolSpec {
   isQuoteJpy: boolean;
   isQuoteCadOrChf: boolean;
   isEurGbp: boolean;
+  isQuoteEur?: boolean;
   defaultMaxSlDist: number;
   m5MinSlDist: number;
   m1MinSlDist: number;
@@ -248,6 +249,41 @@ export const SYMBOL_SPECS: Record<string, SymbolSpec> = {
     frontRunBuf: 9.35,
     beBuffer: 2.15,
   },
+  GER40: {
+    symbol: "GER40",
+    label: "Germany 40 / DAX (GER40)",
+    category: "indices",
+    yahooTicker: "^GDAXI",
+    digits: 2,
+    contractSize: 1,
+    isQuoteJpy: false,
+    isQuoteCadOrChf: false,
+    isEurGbp: false,
+    isQuoteEur: true,
+    defaultMaxSlDist: 80.0,
+    m5MinSlDist: 25.0,
+    m1MinSlDist: 28.0,
+    protectedAnchorEnabled: true,
+    staleCloseCheck: false,
+    fvgRefinedSlEnabled: true,
+    m15MinAmp: 20.0,
+    m15TargetMinAmp: 16.0,
+    m5MinAmp: 8.5,
+    minStructDepth: 10.0,
+    minPenetration: 0.75,
+    reclaimMaxDip: 10.0,
+    minFvgGap: 2.8,
+    maxZoneDist: 135.0,
+    minObDisp: 5.5,
+    mitTol: 1.5,
+    wickBuf: 5.5,
+    closeTol: 1.8,
+    sweepMargin: 3.5,
+    maxChaseDist: 14.0,
+    targetMinMove: 10.0,
+    frontRunBuf: 7.5,
+    beBuffer: 2.0,
+  },
   EURUSD: { symbol: "EURUSD", label: "EUR/USD", yahooTicker: "EURUSD=X", ...FOREX_STANDARD_BASE },
   GBPUSD: { symbol: "GBPUSD", label: "GBP/USD", yahooTicker: "GBPUSD=X", ...FOREX_STANDARD_BASE },
   AUDUSD: { symbol: "AUDUSD", label: "AUD/USD", yahooTicker: "AUDUSD=X", ...FOREX_STANDARD_BASE },
@@ -272,12 +308,18 @@ const SYMBOL_ALIAS_MAP: Record<string, string> = {
   NDX: "NAS100",
   NDX100: "NAS100",
   NQ100: "NAS100",
+  GER30: "GER40",
+  DAX: "GER40",
+  DAX40: "GER40",
+  DAX30: "GER40",
+  DE40: "GER40",
+  DE30: "GER40",
 };
 
 const CRYPTO_KEYWORDS = ["BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "AVAX", "MATIC", "USDT", "USDC", "SHIB", "LINK"];
 
 export function resolveSymbolSpec(rawSymbol: string): SymbolSpec {
-  const cleanedRaw = rawSymbol.trim().toUpperCase().split("/")[0].replace(/[^A-Z0-9]/g, "");
+  const cleanedRaw = rawSymbol.trim().toUpperCase().split("/")[0].split(".")[0].replace(/[^A-Z0-9]/g, "");
   const cleaned = SYMBOL_ALIAS_MAP[cleanedRaw] ?? cleanedRaw;
   // Allow explicit terminal specs (e.g. USDCAD) BEFORE keyword scan so "USDC" inside "USDCAD" never false-triggers
   const spec = cleaned ? SYMBOL_SPECS[cleaned] : undefined;
@@ -285,7 +327,7 @@ export function resolveSymbolSpec(rawSymbol: string): SymbolSpec {
     return spec;
   }
   if (!cleaned || CRYPTO_KEYWORDS.some((kw) => cleaned.includes(kw))) {
-    throw new Error(`Crypto symbols (${rawSymbol}) are disabled in this terminal. Select Metals (XAUUSD, XAGUSD), Indices (US30, NAS100), or Forex (EURUSD, GBPUSD, USDJPY).`);
+    throw new Error(`Crypto symbols (${rawSymbol}) are disabled in this terminal. Select Metals (XAUUSD, XAGUSD), Indices (US30, NAS100, GER40), or Forex (EURUSD, GBPUSD, USDJPY).`);
   }
   throw new Error(`Unsupported symbol "${rawSymbol}". Allowed Metals, Indices & Forex: ${Object.keys(SYMBOL_SPECS).join(", ")}`);
 }
@@ -302,6 +344,9 @@ export function priceDeltaToUsd(deltaPrice: number, exitPrice: number, lotSize: 
   }
   if (spec.isEurGbp) {
     return grossQuote * 1.27;
+  }
+  if (spec.isQuoteEur) {
+    return grossQuote * 1.08;
   }
   return grossQuote;
 }
@@ -980,12 +1025,13 @@ export function runSmcBacktest(params: SmcBacktestParams) {
     if (!spec.fvgRefinedSlEnabled || rawSlDist <= maxSlDist) return null;
 
     const isNas = spec.symbol === "NAS100";
-    const maxRawMult = isNas ? 2.5 : 1.65;
-    const minBody = isNas ? 0.0 : 0.35;
-    const maxChochBars = isNas ? 18 : 8;
-    const minGapMult = isNas ? 1.0 : 1.3;
-    const refBuf = isNas ? 9.5 : 1.1;
-    const minRefSl = isNas ? 25.0 : 3.2;
+    const isGer = spec.symbol === "GER40";
+    const maxRawMult = isNas ? 2.5 : isGer ? 2.2 : 1.65;
+    const minBody = isNas || isGer ? 0.0 : 0.35;
+    const maxChochBars = isNas ? 18 : isGer ? 16 : 8;
+    const minGapMult = isNas || isGer ? 1.0 : 1.3;
+    const refBuf = isNas ? 9.5 : isGer ? 7.5 : 1.1;
+    const minRefSl = isNas ? 25.0 : isGer ? 22.0 : 3.2;
 
     if (rawSlDist > maxSlDist * maxRawMult) return null;
     const bodyRatio = Math.abs(closedBar.close - closedBar.open) / Math.max(1e-9, candleRange);

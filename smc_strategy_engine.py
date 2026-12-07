@@ -49,7 +49,7 @@ def _compute_m15_opposing_targets(
     all_zones = detect_smc_zones(
         df_m15,
         min_idx=0,
-        symbol=profile.get("key") if profile.get("key") in ("us30", "nas100") else None,
+        symbol=profile.get("key") if profile.get("key") in ("us30", "nas100", "ger40") else None,
         category=profile.get("category"),
     )
     min_move = profile["target_min_move"]

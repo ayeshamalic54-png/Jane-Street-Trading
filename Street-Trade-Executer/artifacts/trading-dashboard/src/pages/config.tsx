@@ -63,7 +63,7 @@ const PAIR_CATEGORIES: Record<Category, { label: string; pairs: string[] }> = {
   indices: {
     label: "Indices",
     pairs: [
-      "US30/NAS100", "NAS100/US30",
+      "US30/NAS100", "NAS100/US30", "GER40/US30",
     ],
   },
   stocks: {
@@ -281,7 +281,7 @@ export default function Config() {
       toast({
         title: confirmed ? "M1 LTF Execution ON" : "M1 LTF Execution OFF",
         description: confirmed
-          ? "US30 & NAS100 now execute 6-Condition M1 LTF entries (Gold/Forex remain M5)."
+          ? "US30, NAS100 & GER40 now execute 6-Condition M1 LTF entries (Gold/Forex remain M5)."
           : "All instruments now execute strictly 7-Condition M5 SMC entries.",
       });
     } catch {
@@ -415,7 +415,7 @@ export default function Config() {
                   ) : (
                     <div className="space-y-3">
                       <p className="text-xs text-muted-foreground leading-relaxed">
-                        Enter any two MT5 symbols. Must be different. Use exact broker symbol names (e.g. XAUUSD, US30, NAS100, EURUSD).
+                        Enter any two MT5 symbols. Must be different. Use exact broker symbol names (e.g. XAUUSD, US30, NAS100, GER40, EURUSD).
                       </p>
                       <div className="flex flex-col sm:flex-row gap-2 sm:items-end">
                         <div className="flex-1 min-w-0">
@@ -631,7 +631,7 @@ export default function Config() {
                             <div className="flex items-center justify-between gap-4">
                               <div className="min-w-0 flex-1 space-y-1">
                                 <FormLabel className="text-xs uppercase tracking-wider text-cyan-300 font-bold flex items-center gap-2">
-                                  <span>M1 LTF Execution Refinement (US30 / NAS100)</span>
+                                  <span>M1 LTF Execution Refinement (US30 / NAS100 / GER40)</span>
                                   <Badge
                                     variant="outline"
                                     className={cn(
@@ -646,8 +646,8 @@ export default function Config() {
                                 </FormLabel>
                                 <FormDescription className="text-xs leading-relaxed">
                                   {field.value
-                                    ? "ON: US30 & NAS100 execute 6-Condition M15 Bias -> M5 Sweep -> M1 LTF entries (min 38pt SL). Gold & Forex stay on M5."
-                                    : "OFF (Recommended — Strict M5 Only): ALL instruments (including US30 & NAS100) execute backtest-proven 7-Condition M5 SMC entries."}
+                                    ? "ON: US30, NAS100 & GER40 execute 6-Condition M15 Bias -> M5 Sweep -> M1 LTF entries (Gold & Forex stay on M5)."
+                                    : "OFF (Recommended — Strict M5 Only): ALL instruments (including US30, NAS100 & GER40) execute backtest-proven 7-Condition M5 SMC entries."}
                                 </FormDescription>
                               </div>
                               <FormControl>
@@ -864,9 +864,9 @@ export default function Config() {
                         <FormItem>
                           <div className="flex items-center justify-between gap-4">
                             <div className="min-w-0 flex-1 space-y-0.5">
-                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Indices (US30 / NAS100)</FormLabel>
+                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Indices (US30 / NAS100 / GER40)</FormLabel>
                               <FormDescription className="text-xs leading-relaxed">
-                                Enable trading top US index CFDs (US30 & NAS100).
+                                Enable trading top index CFDs (US30, NAS100 &amp; GER40/DAX).
                               </FormDescription>
                             </div>
                             <FormControl>

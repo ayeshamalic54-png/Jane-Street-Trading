@@ -122,7 +122,7 @@ def estimate_sl_loss_usd(symbol, order_type, volume, entry_price, sl_price, info
                 pass
 
         if not losses:
-            is_idx = any(k in sym_u for k in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX"))
+            is_idx = any(k in sym_u for k in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX", "GER40", "GER30", "DAX", "DE40", "DE30"))
             return None if is_idx else 0.0
         return max(losses)
     except Exception:
@@ -736,7 +736,7 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
             continue
 
         is_metals = any(m in sym_up for m in ("XAU", "GOLD", "XAG", "SILVER"))
-        is_indices = any(idx in sym_up for idx in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX"))
+        is_indices = any(idx in sym_up for idx in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30"))
         info = mt5.symbol_info(sym) if mt5 else None
         digits = int(info.digits) if (info and getattr(info, "digits", None) is not None) else (2 if (is_metals or is_indices) else 5)
         if is_metals:

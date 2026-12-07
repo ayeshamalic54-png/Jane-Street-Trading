@@ -457,7 +457,7 @@ def get_pip_size(symbol: str) -> float:
     if any(x in s for x in ["XRP", "ADA", "DOGE", "MATIC"]):
         return 0.0001
     # Handle Indices & Stocks
-    if any(x in s for x in ["US500", "US30", "NAS100", "USTEC", "US100", "DJ30", "WS30", "DOW", "GER30", "UK100", "SPX", "DJI", "NDX"]):
+    if any(x in s for x in ["US500", "US30", "NAS100", "USTEC", "US100", "DJ30", "WS30", "DOW", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"]):
         return 1.0
     if any(x in s for x in ["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"]):
         return 0.1
@@ -497,7 +497,7 @@ def is_spread_valid(symbol):
         max_spread = 15.0  # Institutional US30 spread guard (15 pts max)
     elif any(x in s for x in ["NAS100", "USTEC", "US100", "NDX", "NQ"]):
         max_spread = 10.0  # Institutional NAS100 spread guard (10 pts max)
-    elif any(x in s for x in ["US500", "GER30", "UK100", "SPX"]):
+    elif any(x in s for x in ["US500", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX"]):
         max_spread = 12.0
         
     if spread_pips > max_spread:
@@ -608,7 +608,7 @@ def check_adverse_regime_exit(pair_str, direction, z_score, z_velocity, trade_ag
     p_upper = str(pair_str).upper()
     if any(m in p_upper for m in ["XAU", "XAG", "GOLD", "SILVER"]):
         v_limit = 0.035
-    elif any(idx in p_upper for idx in ["US30", "NAS100", "US500", "GER30", "UK100", "USTEC"]):
+    elif any(idx in p_upper for idx in ["US30", "NAS100", "US500", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"]):
         v_limit = 0.025
     else:
         v_limit = 0.015

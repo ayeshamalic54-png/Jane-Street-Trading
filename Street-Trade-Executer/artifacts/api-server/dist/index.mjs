@@ -45778,7 +45778,7 @@ router.get("/smc_telemetry", async (req, res) => {
     const pair = req.query.pair || "XAUUSD/XAGUSD";
     const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const baseSym = pair.split("/")[0]?.trim().toUpperCase() || pair.toUpperCase();
-    const prefixAliases = baseSym === "NAS100" ? ["NAS100", "USTEC", "US100", "NDX"] : baseSym === "US30" ? ["US30", "DJ30", "WS30", "DOW30", "DJI"] : baseSym === "XAUUSD" ? ["XAUUSD", "GOLD"] : [baseSym];
+    const prefixAliases = baseSym === "NAS100" ? ["NAS100", "USTEC", "US100", "NDX"] : baseSym === "US30" ? ["US30", "DJ30", "WS30", "DOW30", "DJI"] : ["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"].some((k) => baseSym.includes(k)) ? ["GER40", "GER30", "DAX40", "DAX", "DE40", "DE30"] : baseSym === "XAUUSD" ? ["XAUUSD", "GOLD"] : [baseSym];
     const prefixConditions = [
       eq(smcTelemetryTable.symbolPair, pair),
       ...prefixAliases.flatMap((alias) => [
@@ -45909,7 +45909,7 @@ router.get("/dashboard", async (req, res) => {
       if (s.includes("USDT") || s.includes("US500") || s.includes("SPX")) return false;
       if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
       if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
+      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
       return forexOn;
     };
     const enabledTelRows = (smcTelRows || []).filter((r) => isSymbolEnabled(r.symbolPair));
@@ -50237,7 +50237,7 @@ async function buildDashboardPayload(requestedLogin) {
     if (s.includes("USDT") || s.includes("US500") || s.includes("SPX")) return false;
     if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
     if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-    if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
+    if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
     return forexOn;
   };
   const enabledTelRows = (smcTelRows || []).filter((r) => isSymbolEnabled(r.symbolPair));
@@ -51241,7 +51241,7 @@ router6.get("/prices", async (req, res) => {
             if (s.endsWith("USDT") || ["BTC", "ETH", "SOL", "BNB", "AVAX", "XRP", "ADA", "DOGE", "MATIC"].some((x) => s.includes(x))) return "crypto";
             if (["XAU", "XAG", "XPT", "XPD", "PLAT", "PALL"].some((x) => s.includes(x))) return "metals";
             if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some((x) => s.includes(x))) return "stocks";
-            if (["US500", "US30", "NAS100", "GER30", "UK100", "SPX", "DJI", "NDX"].some((x) => s.includes(x))) return "indices";
+            if (["US500", "US30", "NAS100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"].some((x) => s.includes(x))) return "indices";
             return "forex";
           };
           const catA = getCategoryOfSymbol(parts[0]);
@@ -51438,7 +51438,7 @@ router7.get("/signals", async (req, res) => {
         let defaultCatLots = Number((0.51 * acctScale).toFixed(2));
         if (["XAU", "XAG", "XPT", "XPD", "GOLD", "SILVER"].some((x) => symA.includes(x))) {
           defaultCatLots = Number((0.07 * acctScale).toFixed(2));
-        } else if (["US500", "US30", "NAS100", "GER30", "UK100", "USTEC"].some((x) => symA.includes(x))) {
+        } else if (["US500", "US30", "NAS100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((x) => symA.includes(x))) {
           defaultCatLots = Number((0.6 * acctScale).toFixed(2));
         } else if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some((x) => symA.includes(x))) {
           defaultCatLots = 0.1;
@@ -51739,6 +51739,41 @@ var SYMBOL_SPECS = {
     frontRunBuf: 9.35,
     beBuffer: 2.15
   },
+  GER40: {
+    symbol: "GER40",
+    label: "Germany 40 / DAX (GER40)",
+    category: "indices",
+    yahooTicker: "^GDAXI",
+    digits: 2,
+    contractSize: 1,
+    isQuoteJpy: false,
+    isQuoteCadOrChf: false,
+    isEurGbp: false,
+    isQuoteEur: true,
+    defaultMaxSlDist: 80,
+    m5MinSlDist: 25,
+    m1MinSlDist: 28,
+    protectedAnchorEnabled: true,
+    staleCloseCheck: false,
+    fvgRefinedSlEnabled: true,
+    m15MinAmp: 20,
+    m15TargetMinAmp: 16,
+    m5MinAmp: 8.5,
+    minStructDepth: 10,
+    minPenetration: 0.75,
+    reclaimMaxDip: 10,
+    minFvgGap: 2.8,
+    maxZoneDist: 135,
+    minObDisp: 5.5,
+    mitTol: 1.5,
+    wickBuf: 5.5,
+    closeTol: 1.8,
+    sweepMargin: 3.5,
+    maxChaseDist: 14,
+    targetMinMove: 10,
+    frontRunBuf: 7.5,
+    beBuffer: 2
+  },
   EURUSD: { symbol: "EURUSD", label: "EUR/USD", yahooTicker: "EURUSD=X", ...FOREX_STANDARD_BASE },
   GBPUSD: { symbol: "GBPUSD", label: "GBP/USD", yahooTicker: "GBPUSD=X", ...FOREX_STANDARD_BASE },
   AUDUSD: { symbol: "AUDUSD", label: "AUD/USD", yahooTicker: "AUDUSD=X", ...FOREX_STANDARD_BASE },
@@ -51761,18 +51796,24 @@ var SYMBOL_ALIAS_MAP = {
   US100: "NAS100",
   NDX: "NAS100",
   NDX100: "NAS100",
-  NQ100: "NAS100"
+  NQ100: "NAS100",
+  GER30: "GER40",
+  DAX: "GER40",
+  DAX40: "GER40",
+  DAX30: "GER40",
+  DE40: "GER40",
+  DE30: "GER40"
 };
 var CRYPTO_KEYWORDS = ["BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "AVAX", "MATIC", "USDT", "USDC", "SHIB", "LINK"];
 function resolveSymbolSpec(rawSymbol) {
-  const cleanedRaw = rawSymbol.trim().toUpperCase().split("/")[0].replace(/[^A-Z0-9]/g, "");
+  const cleanedRaw = rawSymbol.trim().toUpperCase().split("/")[0].split(".")[0].replace(/[^A-Z0-9]/g, "");
   const cleaned = SYMBOL_ALIAS_MAP[cleanedRaw] ?? cleanedRaw;
   const spec = cleaned ? SYMBOL_SPECS[cleaned] : void 0;
   if (spec) {
     return spec;
   }
   if (!cleaned || CRYPTO_KEYWORDS.some((kw) => cleaned.includes(kw))) {
-    throw new Error(`Crypto symbols (${rawSymbol}) are disabled in this terminal. Select Metals (XAUUSD, XAGUSD), Indices (US30, NAS100), or Forex (EURUSD, GBPUSD, USDJPY).`);
+    throw new Error(`Crypto symbols (${rawSymbol}) are disabled in this terminal. Select Metals (XAUUSD, XAGUSD), Indices (US30, NAS100, GER40), or Forex (EURUSD, GBPUSD, USDJPY).`);
   }
   throw new Error(`Unsupported symbol "${rawSymbol}". Allowed Metals, Indices & Forex: ${Object.keys(SYMBOL_SPECS).join(", ")}`);
 }
@@ -51787,6 +51828,9 @@ function priceDeltaToUsd(deltaPrice, exitPrice, lotSize, spec) {
   }
   if (spec.isEurGbp) {
     return grossQuote * 1.27;
+  }
+  if (spec.isQuoteEur) {
+    return grossQuote * 1.08;
   }
   return grossQuote;
 }
@@ -52256,12 +52300,13 @@ function runSmcBacktest(params) {
   const tryFvgRefinedSlRescue = (isBull, entryPrice, rawSlDist, matched, closedBar, prevBar, candleRange, isDirClose, barsSinceChoch) => {
     if (!spec.fvgRefinedSlEnabled || rawSlDist <= maxSlDist) return null;
     const isNas = spec.symbol === "NAS100";
-    const maxRawMult = isNas ? 2.5 : 1.65;
-    const minBody = isNas ? 0 : 0.35;
-    const maxChochBars = isNas ? 18 : 8;
-    const minGapMult = isNas ? 1 : 1.3;
-    const refBuf = isNas ? 9.5 : 1.1;
-    const minRefSl = isNas ? 25 : 3.2;
+    const isGer = spec.symbol === "GER40";
+    const maxRawMult = isNas ? 2.5 : isGer ? 2.2 : 1.65;
+    const minBody = isNas || isGer ? 0 : 0.35;
+    const maxChochBars = isNas ? 18 : isGer ? 16 : 8;
+    const minGapMult = isNas || isGer ? 1 : 1.3;
+    const refBuf = isNas ? 9.5 : isGer ? 7.5 : 1.1;
+    const minRefSl = isNas ? 25 : isGer ? 22 : 3.2;
     if (rawSlDist > maxSlDist * maxRawMult) return null;
     const bodyRatio = Math.abs(closedBar.close - closedBar.open) / Math.max(1e-9, candleRange);
     if (minBody > 0 && (!isDirClose || bodyRatio < minBody)) return null;

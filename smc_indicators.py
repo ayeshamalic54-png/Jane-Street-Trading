@@ -92,10 +92,11 @@ def get_smc_asset_profile(df=None, symbol=None, category=None, ref_price=None):
 
     is_us30 = any(k in sym_str for k in ("US30", "DJ30", "WS30", "DOW"))
     is_nas100 = any(k in sym_str for k in ("NAS100", "USTEC", "US100", "NDX", "NQ="))
-    if not is_us30 and not is_nas100 and cat_str == "indices":
+    is_ger40 = any(k in sym_str for k in ("GER40", "GER30", "DAX", "DE40", "DE30"))
+    if not is_us30 and not is_nas100 and not is_ger40 and cat_str == "indices":
         is_us30 = px >= 35000
         is_nas100 = not is_us30
-    if not is_us30 and not is_nas100 and not any(k in sym_str for k in ("XAU", "GOLD", "XAG", "SILVER")):
+    if not is_us30 and not is_nas100 and not is_ger40 and not any(k in sym_str for k in ("XAU", "GOLD", "XAG", "SILVER")):
         if px >= 30000:
             is_us30 = True
         elif px >= 12000:
@@ -193,6 +194,55 @@ def get_smc_asset_profile(df=None, symbol=None, category=None, ref_price=None):
             "fvg_refined_min_gap_mult": 1.00,
             "refined_wick_buf": 9.50,
             "min_refined_sl_dist": 25.00,
+        }
+
+    if is_ger40:
+        return {
+            "key": "ger40",
+            "category": "indices",
+            "is_high_point": True,
+            "digits": 2,
+            "m15_min_amp": 20.00,
+            "m15_target_min_amp": 16.00,
+            "m5_min_amp": 8.50,
+            "min_structural_depth": 10.00,
+            "min_penetration": 0.75,
+            "reclaim_max_dip": 10.00,
+            "min_fvg_gap": 2.80,
+            "max_dist": 135.00,
+            "min_ob_disp": 5.50,
+            "mit_tol": 1.50,
+            "wick_buf": 5.50,
+            "close_tol": 1.80,
+            "min_pen_gap": 5.50,
+            "sweep_margin": 3.50,
+            "max_chase_dist": 14.00,
+            "max_sl_cap": 80.00,
+            "m5_min_sl_dist": 25.00,
+            "target_min_move": 10.00,
+            "ob_buf": 7.50,
+            "min_dist": 0.10,
+            "fallback_sl_dist": 18.00,
+            "sweep_tol": 3.50,
+            "be_buffer": 2.00,
+            "m1_ltf_enabled": True,
+            "m1_min_amp": 4.50,
+            "m1_min_fvg_gap": 2.00,
+            "m1_mit_tol": 0.90,
+            "m1_close_tol": 1.30,
+            "m1_min_pen_gap": 4.00,
+            "m1_max_chase_dist": 11.00,
+            "m1_min_sl_dist": 28.00,
+            "m1_min_body_ratio": 0.25,
+            "protected_anchor_enabled": True,
+            "stale_close_check": False,
+            "fvg_refined_sl_enabled": True,
+            "fvg_refined_max_raw_mult": 2.20,
+            "fvg_refined_min_body": 0.0,
+            "fvg_refined_max_choch_bars": 16,
+            "fvg_refined_min_gap_mult": 1.00,
+            "refined_wick_buf": 7.50,
+            "min_refined_sl_dist": 22.00,
         }
 
     is_silver = (
@@ -661,7 +711,7 @@ def detect_smc_zones(df, min_idx=0, sweep_low=None, sweep_high=None, symbol=None
     last_price = closes[-1]
 
     profile = get_smc_asset_profile(df, symbol=symbol, category=category, ref_price=last_price)
-    if profile["key"] in ("us30", "nas100", "gold"):
+    if profile["key"] in ("us30", "nas100", "ger40", "gold"):
         min_gap = profile["min_fvg_gap"]
         max_dist = profile["max_dist"]
         min_ob_disp = profile["min_ob_disp"]

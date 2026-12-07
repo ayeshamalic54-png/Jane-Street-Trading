@@ -48,6 +48,7 @@ function TradingViewWidget({ symbol }: { symbol: string }) {
       if (s === "US500" || s === "SPX") return "SP:SPX";
       if (["NAS100", "USTEC", "US100", "NDX", "NQ100"].includes(s)) return "OANDA:NAS100USD";
       if (["US30", "DJ30", "WS30", "DOW30", "DJI"].includes(s)) return "OANDA:US30USD";
+      if (["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"].includes(s)) return "OANDA:DE30EUR";
       return `FX:${s}`;
     };
 
@@ -247,7 +248,7 @@ function MarketHoursCards() {
             <span className="text-xl sm:text-2xl p-1.5 sm:p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 shrink-0">📊</span>
             <div className="min-w-0">
               <div className="font-semibold text-sm text-zinc-100 font-sans truncate">Stock Indices</div>
-              <div className="text-[11px] text-emerald-300/70 font-mono truncate">US Indices (US30, NAS100)</div>
+              <div className="text-[11px] text-emerald-300/70 font-mono truncate">Global Indices (US30, NAS100, GER40)</div>
             </div>
           </div>
           <span className={cn("shrink-0 whitespace-nowrap px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider border", isIndicesOpen ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/40 shadow-[0_0_12px_rgba(52,211,153,0.3)] animate-pulse" : isIndexBreak ? "bg-amber-500/20 text-amber-400 border-amber-500/40" : "bg-rose-500/20 text-rose-400 border-rose-500/40")}>
@@ -313,14 +314,14 @@ export default function Dashboard() {
     if (s.includes("ETH")) return 0.1;
     if (s.includes("SOL") || s.includes("BNB") || s.includes("AVAX")) return 0.01;
     if (s.includes("XRP") || s.includes("ADA") || s.includes("DOGE") || s.includes("MATIC")) return 0.0001;
-    if (["US500", "US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "GER30", "UK100", "SPX", "DJI", "NDX"].some(x => s.includes(x))) return 1.0;
+    if (["US500", "US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"].some(x => s.includes(x))) return 1.0;
     if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some(x => s.includes(x))) return 0.1;
     return 0.0001;
   };
 
   const formatAssetPrice = (price: any, sym: string) => {
     const s = (sym || "").toUpperCase();
-    const digits = ["XAU", "GOLD", "XAG", "SILVER", "US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX", "GER30", "UK100"].some((k) => s.includes(k))
+    const digits = ["XAU", "GOLD", "XAG", "SILVER", "US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100"].some((k) => s.includes(k))
       ? 2
       : s.includes("JPY")
       ? 3
@@ -413,9 +414,11 @@ export default function Dashboard() {
     if (c === sel || c.startsWith(sel) || sel.startsWith(c)) return true;
     const us30Aliases = ["US30", "DJ30", "WS30", "DOW", "DJI"];
     const nasAliases = ["NAS100", "USTEC", "US100", "NDX", "NQ100"];
+    const gerAliases = ["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"];
     const goldAliases = ["XAUUSD", "GOLD", "XAU"];
     if (us30Aliases.some((k) => sel.includes(k)) && us30Aliases.some((k) => c.includes(k))) return true;
     if (nasAliases.some((k) => sel.includes(k)) && nasAliases.some((k) => c.includes(k))) return true;
+    if (gerAliases.some((k) => sel.includes(k)) && gerAliases.some((k) => c.includes(k))) return true;
     if (goldAliases.some((k) => sel.includes(k)) && goldAliases.some((k) => c.includes(k))) return true;
     return false;
   };
@@ -463,7 +466,7 @@ export default function Dashboard() {
       const s = (sym || "").toUpperCase();
       if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
       if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "US500", "GER30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
+      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "US500", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
       return forexOn;
     };
 
@@ -1407,7 +1410,7 @@ export default function Dashboard() {
             <CardHeader className="pb-2">
               {(() => {
                 const symHdr = (selectedChartSymbol || "").toUpperCase();
-                const isIdxHdr = ["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => symHdr.includes(k));
+                const isIdxHdr = ["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "NQ100", "GER40", "GER30", "DAX", "DE40", "DE30"].some((k) => symHdr.includes(k));
                 const m1LtfOnHdr = Boolean((dashboard as any)?.m1LtfEnabled ?? false);
                 const telHdr = activeSmcTel as any;
                 const isM1Hdr = m1LtfOnHdr && (isIdxHdr || Boolean(telHdr?.m1_active || telHdr?.execution_mode === "M1_LTF"));
@@ -1493,14 +1496,15 @@ export default function Dashboard() {
                 const symU = (selectedChartSymbol || "").toUpperCase();
                 const isUs30Sel = ["US30", "DJ30", "WS30", "DOW", "DJI"].some((k) => symU.includes(k));
                 const isNasSel = ["NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => symU.includes(k));
-                const isIdxSel = isUs30Sel || isNasSel;
+                const isGerSel = ["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"].some((k) => symU.includes(k));
+                const isIdxSel = isUs30Sel || isNasSel || isGerSel;
                 const isMetalSel = ["XAU", "GOLD", "XAG", "SILVER"].some((k) => symU.includes(k));
                 const m1LtfOn = Boolean((dashboard as any)?.m1LtfEnabled ?? false);
                 const isM1CardMode = m1LtfOn && (isIdxSel || Boolean(tel?.m1_active || tel?.execution_mode === "M1_LTF"));
                 const pricePrefixSel = isMetalSel ? "$" : "";
-                const s8BufTxt = isIdxSel ? "6.50pt" : isMetalSel ? "$0.75" : "4p";
-                const s8CapTxt = isUs30Sel ? "105pt" : isNasSel ? "85pt" : isMetalSel ? "$10.00" : "50p";
-                const s9BufTxt = isIdxSel ? "-9.35pt" : isMetalSel ? "-$1.10" : "-3.5p";
+                const s8BufTxt = isGerSel ? "5.50pt" : isIdxSel ? "6.50pt" : isMetalSel ? "$0.75" : "4p";
+                const s8CapTxt = isUs30Sel ? "105pt" : isNasSel ? "85pt" : isGerSel ? "80pt" : isMetalSel ? "$10.00" : "50p";
+                const s9BufTxt = isGerSel ? "-7.50pt" : isIdxSel ? "-9.35pt" : isMetalSel ? "-$1.10" : "-3.5p";
 
                 return (
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono">
@@ -1644,6 +1648,8 @@ export default function Dashboard() {
                       ? "$52.00 USD (105pt Max US30 SL)"
                       : ["NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => (selectedChartSymbol || "").toUpperCase().includes(k))
                       ? "$52.00 USD (85pt Max NAS100 SL)"
+                      : ["GER40", "GER30", "DAX", "DE40", "DE30"].some((k) => (selectedChartSymbol || "").toUpperCase().includes(k))
+                      ? "$52.00 USD (80pt Max GER40 SL)"
                       : "$52.00 USD ($10.00 Max Gold SL)"}
                   </div>
                 </div>
@@ -1713,7 +1719,7 @@ export default function Dashboard() {
                 {Array.from(
                   new Set([
                     ...(dashboard?.metalsEnabled ?? true ? ["XAUUSD"] : []),
-                    ...(dashboard?.indicesEnabled ?? true ? ["US30", "NAS100"] : []),
+                    ...(dashboard?.indicesEnabled ?? true ? ["US30", "NAS100", "GER40"] : []),
                     ...(dashboard?.forexEnabled
                       ? [
                           "EURUSD",
@@ -1721,7 +1727,7 @@ export default function Dashboard() {
                           "AUDUSD",
                           ...((dashboard?.scannedAssets || [])
                             .map((a: any) => String(a?.symbol || a?.symbolPair?.split("/")[0] || "").trim().toUpperCase())
-                            .filter((sym: string) => sym && !["XAU", "XAG", "US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "BTC", "ETH", "SOL", "AAPL", "MSFT"].some((k) => sym.includes(k)))),
+                            .filter((sym: string) => sym && !["XAU", "XAG", "US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "BTC", "ETH", "SOL", "AAPL", "MSFT"].some((k) => sym.includes(k)))),
                         ]
                       : []),
                   ])
@@ -1909,7 +1915,7 @@ export default function Dashboard() {
                       const pairStr = String(asset?.symbolPair || "");
                       const legA = String(asset?.symbol || pairStr.split("/")[0] || pairStr);
                       const isRowSelected = symbolMatchesAlias(legA, selectedChartSymbol);
-                      const isIdxRow = ["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX"].some((k) => legA.toUpperCase().includes(k));
+                      const isIdxRow = ["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30"].some((k) => legA.toUpperCase().includes(k));
                       const isMetalRow = ["XAU", "GOLD", "XAG", "SILVER", "XPT", "XPD"].some((k) => legA.toUpperCase().includes(k));
                       const pPrefix = isMetalRow ? "$" : "";
                       const markPx = Number(asset?.priceA || 0);

@@ -70,6 +70,7 @@ const INSTRUMENTS: InstrumentOption[] = [
   { symbol: "XAGUSD", label: "Silver (XAG/USD)", category: "metals", defaultMaxSl: "0.50", digits: 3 },
   { symbol: "US30", label: "Dow Jones 30 (US30)", category: "indices", defaultMaxSl: "105.00", digits: 2 },
   { symbol: "NAS100", label: "Nasdaq 100 (NAS100)", category: "indices", defaultMaxSl: "85.00", digits: 2 },
+  { symbol: "GER40", label: "Germany 40 / DAX (GER40)", category: "indices", defaultMaxSl: "80.00", digits: 2 },
   { symbol: "EURUSD", label: "EUR/USD", category: "forex", defaultMaxSl: "0.0050", digits: 5 },
   { symbol: "GBPUSD", label: "GBP/USD", category: "forex", defaultMaxSl: "0.0050", digits: 5 },
   { symbol: "USDJPY", label: "USD/JPY", category: "forex", defaultMaxSl: "0.50", digits: 3 },

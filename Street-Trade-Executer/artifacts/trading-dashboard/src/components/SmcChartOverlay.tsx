@@ -55,6 +55,7 @@ function TradingViewEmbedded({ symbol, interval = "5" }: { symbol: string; inter
     if (s === "US500" || s === "SPX") return "SP:SPX";
     if (["NAS100", "USTEC", "US100", "NDX", "NQ100"].includes(s)) return "OANDA:NAS100USD";
     if (["US30", "DJ30", "WS30", "DOW30", "DJI"].includes(s)) return "OANDA:US30USD";
+    if (["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"].includes(s)) return "OANDA:DE30EUR";
     return `FX:${s}`;
   };
 
@@ -174,16 +175,17 @@ export function SmcChartOverlay({
     symUp.includes("GOLD");
   const isUs30 = ["US30", "DJ30", "WS30", "DOW", "DJI"].some((k) => symUp.includes(k));
   const isNas100 = ["NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => symUp.includes(k));
-  const isIndices = isUs30 || isNas100;
+  const isGer40 = ["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"].some((k) => symUp.includes(k));
+  const isIndices = isUs30 || isNas100 || isGer40;
   const isJpy = symUp.includes("JPY");
   const isForex = !isIndices && !isMetals;
   const priceDecimals = isForex ? (isJpy ? 3 : 5) : 2;
   const roundPx = (val: number) => Number((Number(val) || 0).toFixed(priceDecimals));
   const fmtPx = (val: number) => (Number(val) || 0).toFixed(priceDecimals);
-  const defaultBuf = isIndices ? 6.50 : isMetals ? 0.75 : (isJpy ? 0.040 : 0.00040);
-  const defaultMaxSlCap = isUs30 ? 105.0 : isNas100 ? 85.0 : isMetals ? 10.0 : (isJpy ? 0.50 : 0.0050);
-  const bufBadgeStr = isIndices ? "6.50pt" : isMetals ? "$0.75" : "4p";
-  const capBadgeStr = isUs30 ? "105pt" : isNas100 ? "85pt" : isMetals ? "$10.00" : "50p";
+  const defaultBuf = isGer40 ? 5.50 : isIndices ? 6.50 : isMetals ? 0.75 : (isJpy ? 0.040 : 0.00040);
+  const defaultMaxSlCap = isUs30 ? 105.0 : isNas100 ? 85.0 : isGer40 ? 80.0 : isMetals ? 10.0 : (isJpy ? 0.50 : 0.0050);
+  const bufBadgeStr = isGer40 ? "5.50pt" : isIndices ? "6.50pt" : isMetals ? "$0.75" : "4p";
+  const capBadgeStr = isUs30 ? "105pt" : isNas100 ? "85pt" : isGer40 ? "80pt" : isMetals ? "$10.00" : "50p";
   const pricePrefix = isMetals ? "$" : "";
 
   // Extract SMC parameters safely
@@ -287,8 +289,9 @@ export function SmcChartOverlay({
     if (isForex) return 1.10000;
     if (isUs30) return 44000.00;
     if (isNas100) return 21000.00;
+    if (isGer40) return 21500.00;
     return 3500.00;
-  }, [currentPrice, sweepPrice, telemetry, isJpy, isForex, isUs30, isNas100]);
+  }, [currentPrice, sweepPrice, telemetry, isJpy, isForex, isUs30, isNas100, isGer40]);
 
   // Reliable Projected / Active Entry Price
   const effectiveEntryPrice = useMemo(() => {

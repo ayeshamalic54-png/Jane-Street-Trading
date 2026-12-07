@@ -30,7 +30,7 @@ export default function Signals() {
   const getSymbolCategory = (sym: string): string => {
     const s = (sym ?? "").toUpperCase();
     if (["XAU", "XAG", "XPT", "XPD", "PLAT", "PALL", "GOLD", "SILVER"].some(x => s.includes(x))) return "metals";
-    if (["US500", "US30", "NAS100", "USTEC", "GER30", "UK100", "SPX", "DJI", "NDX"].some(x => s.includes(x))) return "indices";
+    if (["US500", "US30", "NAS100", "USTEC", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"].some(x => s.includes(x))) return "indices";
     if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some(x => s.includes(x))) return "stocks";
     if (s.endsWith("USDT") || ["BTC", "ETH", "SOL", "BNB"].some(x => s.includes(x))) return "crypto";
     return "forex";
@@ -82,7 +82,7 @@ export default function Signals() {
     if (s.includes("ETH")) return 0.1;
     if (s.includes("SOL") || s.includes("BNB") || s.includes("AVAX")) return 0.01;
     if (s.includes("XRP") || s.includes("ADA") || s.includes("DOGE") || s.includes("MATIC")) return 0.0001;
-    if (["US500", "US30", "NAS100", "GER30", "UK100", "SPX", "DJI", "NDX"].some(x => s.includes(x))) return 1.0;
+    if (["US500", "US30", "NAS100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"].some(x => s.includes(x))) return 1.0;
     if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some(x => s.includes(x))) return 0.1;
     return 0.0001;
   };

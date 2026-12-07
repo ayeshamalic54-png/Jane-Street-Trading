@@ -68,6 +68,11 @@ def _is_us_index_or_stock(sym: str) -> bool:
     return any(k in s for k in _US_INDEX_KEYS) or any(k in s for k in _US_STOCK_KEYS)
 
 
+def _is_eu_index(sym: str) -> bool:
+    s = str(sym or "").upper().split(".")[0]
+    return any(k in s for k in _EU_INDEX_KEYS)
+
+
 def _extract_currencies(symbols) -> set:
     currencies = set()
     for s in symbols or []:
@@ -157,9 +162,36 @@ def _check_us_holiday_block(symbols, events, utc_now=None):
     return False, ""
 
 
+def _check_eu_holiday_block(symbols, events, utc_now=None):
+    """Blocks thin-liquidity EU/German Bank Holiday sessions on European Indices (GER40/DAX)."""
+    if not any(_is_eu_index(s) for s in (symbols or [])):
+        return False, ""
+    now_utc = utc_now or datetime.datetime.now(datetime.timezone.utc)
+    cet_today = (now_utc + datetime.timedelta(hours=1)).date()
+
+    if (cet_today.month, cet_today.day) in ((1, 1), (5, 1), (12, 25), (12, 26)):
+        return True, "EU/German Major Market Holiday"
+
+    for event in events or []:
+        impact = str(event.get("impact", "")).lower()
+        country = str(event.get("country", "")).upper()
+        title = str(event.get("title", "Bank Holiday") or "Bank Holiday")
+        date_str = str(event.get("date", "") or "")
+        if country in ("EUR", "GER", "DEU") and (impact == "holiday" or "bank holiday" in title.lower()):
+            try:
+                ev_cet_date = datetime.datetime.fromisoformat(date_str).astimezone(
+                    datetime.timezone(datetime.timedelta(hours=1))
+                ).date()
+                if ev_cet_date == cet_today:
+                    return True, f"{country} Bank Holiday ({title})"
+            except Exception:
+                pass
+    return False, ""
+
+
 def get_news_halt_status(symbols, buffer_minutes=15.0):
     """
-    Checks for high-impact economic news and US Index Bank Holidays via ForexFactory feed (5-min cache).
+    Checks for high-impact economic news and US/EU Index Bank Holidays via ForexFactory feed (5-min cache).
     """
     currencies = _extract_currencies(symbols)
     events = _load_calendar_events()
@@ -168,6 +200,9 @@ def get_news_halt_status(symbols, buffer_minutes=15.0):
     is_hol, hol_reason = _check_us_holiday_block(symbols, events, utc_now)
     if is_hol:
         return True, hol_reason
+    is_eu_hol, eu_hol_reason = _check_eu_holiday_block(symbols, events, utc_now)
+    if is_eu_hol:
+        return True, eu_hol_reason
 
     if not events:
         return False, f"No high-impact news within {int(buffer_minutes)} minutes"
@@ -237,6 +272,12 @@ def check_pair_news_block(symbols, pre_minutes=15.0, post_minutes=30.0):
         logger.info(f"HOLIDAY BLOCK | Currency: USD | Event: {hol_reason} | Pair: {pair_str} | TRADE BLOCKED")
         return True, f"USD BANK HOLIDAY ({hol_reason})", "USD", hol_reason
 
+    is_eu_hol, eu_hol_reason = _check_eu_holiday_block(symbols, events, utc_now)
+    if is_eu_hol:
+        pair_str = "/".join(symbols) if isinstance(symbols, (list, tuple, set)) else str(symbols)
+        logger.info(f"HOLIDAY BLOCK | Currency: EUR | Event: {eu_hol_reason} | Pair: {pair_str} | TRADE BLOCKED")
+        return True, f"EU BANK HOLIDAY ({eu_hol_reason})", "EUR", eu_hol_reason
+
     if not events:
         return False, "", "", ""
 
@@ -296,7 +337,7 @@ def check_post_news_stability(symbols, kf_pair=None, post_window_minutes=120.0):
                         sym_sample = str(list(symbols)[0]).upper() if symbols else ""
                         if any(m in sym_sample for m in ["XAU", "XAG", "GOLD", "SILVER"]):
                             z_vel_limit = 0.035
-                        elif any(idx in sym_sample for idx in ["US30", "NAS100", "US500", "GER30"]):
+                        elif any(idx in sym_sample for idx in ["US30", "NAS100", "US500", "GER40", "GER30", "DAX", "DE40", "DE30"]):
                             z_vel_limit = 0.025
                         else:
                             z_vel_limit = 0.015

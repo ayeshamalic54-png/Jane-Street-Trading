@@ -719,6 +719,7 @@ CANDIDATE_PAIRS = {
     "indices": [
         ("US30", "NAS100"),
         ("NAS100", "US30"),
+        ("GER40", "US30"),
     ]
 }
 
@@ -786,6 +787,8 @@ EXPECTED_BETA_SIGN = {
     "META/GOOGL": 1,
     "US30/NAS100": 1,
     "NAS100/US30": 1,
+    "GER40/US30": 1,
+    "US30/GER40": 1,
 }
 
 DEFAULT_LOT_SIZES = {
@@ -871,7 +874,7 @@ def get_blue_guardian_lots(
 
     is_idx = (
         category == "indices"
-        or any(x in sym_upper for x in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX"))
+        or any(x in sym_upper for x in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX", "GER40", "GER30", "DAX", "DE40", "DE30"))
     )
 
     info = None
@@ -1397,7 +1400,7 @@ def get_pip_size(symbol: str) -> float:
     if any(x in s for x in ["XRP", "ADA", "DOGE", "MATIC"]):
         return 0.0001
     # Handle Indices & Stocks
-    if any(x in s for x in ["US500", "US30", "NAS100", "GER30", "UK100", "SPX", "DJI", "NDX"]):
+    if any(x in s for x in ["US500", "US30", "NAS100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"]):
         return 1.0
     if any(x in s for x in ["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"]):
         return 0.1
@@ -1637,7 +1640,7 @@ def _compute_signal_mode_profit(symbol_resolved: str, is_long: bool, lots: float
         sym_u = str(symbol_resolved or "").upper()
         if "XAU" in sym_u or "GOLD" in sym_u:
             return round(vol * signed_move * 100.0, 2)
-        if any(k in sym_u for k in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX")):
+        if any(k in sym_u for k in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX", "GER40", "GER30", "DAX", "DE40", "DE30")):
             return round(vol * signed_move * 1.0, 2)
         if "JPY" in sym_u:
             return round(vol * signed_move * 1000.0, 2)
@@ -1988,6 +1991,12 @@ _CORRELATED_CLUSTER_MAP = {
     "NDX": ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX"),
     "US500": ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX"),
     "SPX": ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX"),
+    "GER40": ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"),
+    "GER30": ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"),
+    "DAX": ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"),
+    "DAX40": ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"),
+    "DE40": ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"),
+    "DE30": ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"),
     "XAUUSD": ("XAUUSD", "GOLD", "XAGUSD", "SILVER"),
     "XAGUSD": ("XAUUSD", "GOLD", "XAGUSD", "SILVER"),
 }
@@ -2556,7 +2565,7 @@ def get_symbol_category(symbol: str) -> str:
         return "metals"
     if any(x in s for x in ["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"]):
         return "stocks"
-    if any(x in s for x in ["US500", "US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "NQ100", "GER30", "UK100", "USTEC", "SPX"]):
+    if any(x in s for x in ["US500", "US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "NQ100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC", "SPX"]):
         return "indices"
     return "forex"
 
@@ -2764,7 +2773,7 @@ def get_expected_profit(active_js_positions, tp_pips_val) -> float:
     symbol_upper = symbol_a.upper()
     if any(x in symbol_upper for x in ["XAU", "XPT", "XPD", "PLAT", "PALL"]):
         pip_value_per_lot = 100.0  # Gold/Metals: $100 per 1.0 point change
-    elif any(x in symbol_upper for x in ["US500", "NAS100", "GER30", "UK100", "US30"]):
+    elif any(x in symbol_upper for x in ["US500", "NAS100", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "US30"]):
         pip_value_per_lot = 100.0  # Indices: $100 per 1.0 point change
     else:
         pip_value_per_lot = 10.0   # Forex: $10 per 0.0001 change (approx)
@@ -2891,7 +2900,7 @@ def main():
         f"[ACTIVE SYSTEM CONFIG] {boot_prof['banner']} | Capital: ${boot_prof['capital_usd']:,.0f} (Scale {boot_prof['scale']:.2f}x) "
         f"| Max Risk: <= ${boot_prof['max_risk_usd']:.2f} USD | BE Trigger: +${boot_prof['be_trigger_usd']:.2f} "
         f"| Floating Cap: -${boot_prof['floating_loss_cap_usd']:.2f} (2.50%) | Margin Cap: 78% "
-        f"| Tight SL Caps: Gold $10.00 / US30 105pt / NAS100 85pt | M1 LTF: {M1_LTF_ENABLED} "
+        f"| Tight SL Caps: Gold $10.00 / US30 105pt / NAS100 85pt / GER40 80pt | M1 LTF: {M1_LTF_ENABLED} "
         f"| Halt Limit: {risk_safeguards.HALT_DAILY_DRAWDOWN_PCT:.2f}% | Max Limit: {risk_safeguards.MAX_DAILY_DRAWDOWN_PCT:.2f}%"
     )
 
@@ -3173,12 +3182,13 @@ def main():
             S_A_resolved = resolve_broker_symbol(S_A) if cat_a != "crypto" else S_A
             S_B_resolved = resolve_broker_symbol(S_B) if cat_b != "crypto" else S_B
 
-            # News Guard check
+            # News Guard check (use Leg A only in Pure SMC Standalone mode so EU GER40 isn't halted by US-only holidays on US30 leg B)
             import news_guard
-            is_news_halted, news_msg = news_guard.get_news_halt_status([S_A_resolved, S_B_resolved])
+            active_news_syms = [S_A_resolved] if REQUIRE_SMC_CONFLUENCE else [S_A_resolved, S_B_resolved]
+            is_news_halted, news_msg = news_guard.get_news_halt_status(active_news_syms)
 
             # Automated High-Impact News Entry Guard (Block new entries 15 mins before news, but do NOT force-close running trades)
-            should_close_news, news_close_reason = news_guard.should_auto_close_before_news([S_A_resolved, S_B_resolved], lead_minutes=15.0)
+            should_close_news, news_close_reason = news_guard.should_auto_close_before_news(active_news_syms, lead_minutes=15.0)
             if should_close_news:
                 logger.info(f"📰 HIGH-IMPACT NEWS IMMINENT: {news_close_reason}. Blocking new trade entries to protect capital.")
 
@@ -3257,10 +3267,10 @@ def main():
             update_live_toggles_from_db()
 
             # ── 2-STAGE NEWS GUARD EVALUATION ──
-            is_news_blocked, news_reason, news_country, news_title = check_pair_news_block([S_A_resolved, S_B_resolved])
+            is_news_blocked, news_reason, news_country, news_title = check_pair_news_block(active_news_syms)
             if not is_news_blocked:
                 kf_curr = get_kf_for_pair(S_A_resolved, S_B_resolved)
-                is_news_blocked, news_reason, news_country, news_title = check_post_news_stability([S_A_resolved, S_B_resolved], kf_pair=kf_curr)
+                is_news_blocked, news_reason, news_country, news_title = check_post_news_stability(active_news_syms, kf_pair=kf_curr)
             is_news_halted = is_news_blocked
 
             # ── 1. COMPILE CANDIDATE PAIRS ──
@@ -3850,7 +3860,7 @@ def main():
                 
                 base_a_check = s_a_resolved.upper().split('.')[0]
                 base_b_check = s_b_resolved.upper().split('.')[0]
-                is_duplicate_open = (base_a_check in active_symbols_set) or (base_b_check in active_symbols_set) or (f"{base_a_check}/{base_b_check}" in active_pairs_set)
+                is_duplicate_open = (base_a_check in active_symbols_set) if REQUIRE_SMC_CONFLUENCE else ((base_a_check in active_symbols_set) or (base_b_check in active_symbols_set) or (f"{base_a_check}/{base_b_check}" in active_pairs_set))
                 has_any_active_trade = (active_pairs_cnt > 0) or (len(active_symbols_set) > 0)
 
                 if action != "NONE" and (has_any_active_trade or is_duplicate_open):
@@ -3861,8 +3871,9 @@ def main():
                     except Exception:
                         pass
                 elif action != "NONE":
-                    pair_news_blocked, pair_news_reason, _, _ = check_pair_news_block([s_a_resolved, s_b_resolved])
-                    in_cd, cd_reason = is_pair_in_cooldown(s_a_resolved, s_b_resolved)
+                    pair_news_syms = [s_a_resolved] if REQUIRE_SMC_CONFLUENCE else [s_a_resolved, s_b_resolved]
+                    pair_news_blocked, pair_news_reason, _, _ = check_pair_news_block(pair_news_syms)
+                    in_cd, cd_reason = is_pair_in_cooldown(s_a_resolved, s_a_resolved if REQUIRE_SMC_CONFLUENCE else s_b_resolved)
                     if cooldown_dir == action and not has_any_active_trade and not in_cd:
                         cooldown_dir = None
 
@@ -3989,7 +4000,7 @@ def main():
                     ca_base = c_a.upper().split('.')[0]
                     cb_base = c_b.upper().split('.')[0]
                     
-                    if (ca_base not in active_symbols_set) and (cb_base not in active_symbols_set):
+                    if (ca_base not in active_symbols_set) and (REQUIRE_SMC_CONFLUENCE or (cb_base not in active_symbols_set)):
                         qualifying_candidates.append(c)
 
                 if not qualifying_candidates:
