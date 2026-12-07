@@ -187,7 +187,7 @@ def get_smc_asset_profile(df=None, symbol=None, category=None, ref_price=None):
             "m1_min_body_ratio": 0.25,
             "protected_anchor_enabled": False,
             "stale_close_check": True,
-            "fvg_refined_sl_enabled": True,
+            "fvg_refined_sl_enabled": False,
             "fvg_refined_max_raw_mult": 2.50,
             "fvg_refined_min_body": 0.0,
             "fvg_refined_max_choch_bars": 18,
@@ -235,10 +235,10 @@ def get_smc_asset_profile(df=None, symbol=None, category=None, ref_price=None):
             "m1_min_sl_dist": 28.00,
             "m1_min_body_ratio": 0.25,
             "protected_anchor_enabled": True,
-            "stale_close_check": False,
+            "stale_close_check": True,
             "fvg_refined_sl_enabled": True,
             "fvg_refined_max_raw_mult": 2.20,
-            "fvg_refined_min_body": 0.0,
+            "fvg_refined_min_body": 0.25,
             "fvg_refined_max_choch_bars": 16,
             "fvg_refined_min_gap_mult": 1.00,
             "refined_wick_buf": 7.50,
@@ -284,6 +284,7 @@ def get_smc_asset_profile(df=None, symbol=None, category=None, ref_price=None):
             "fvg_refined_sl_enabled": False,
             "refined_wick_buf": 0.08,
             "min_refined_sl_dist": 0.15,
+            "m15_n_right": 2,
         }
 
     is_metals = (
@@ -378,7 +379,8 @@ def detect_market_structure(df, symbol=None, category=None):
 
     profile = get_smc_asset_profile(df, symbol=symbol, category=category)
     min_amp = profile["m15_min_amp"]
-    swing_highs, swing_lows = get_swing_points(df, n_left=3, n_right=3, min_amplitude=min_amp)
+    m15_n_right = int(profile.get("m15_n_right", 3))
+    swing_highs, swing_lows = get_swing_points(df, n_left=3, n_right=m15_n_right, min_amplitude=min_amp)
     if len(swing_highs) < 2 or len(swing_lows) < 2:
         swing_highs, swing_lows = get_swing_points(df, n_left=2, n_right=2, min_amplitude=min_amp * 0.65)
     if len(swing_highs) < 2 or len(swing_lows) < 2:
@@ -387,10 +389,11 @@ def detect_market_structure(df, symbol=None, category=None):
     if len(swing_highs) < 2 or len(swing_lows) < 2:
         return 'NEUTRAL'
 
-    has_hh = swing_highs[-1][0] > swing_highs[-2][0]
-    has_hl = swing_lows[-1][0] > swing_lows[-2][0]
-    has_lh = swing_highs[-1][0] < swing_highs[-2][0]
-    has_ll = swing_lows[-1][0] < swing_lows[-2][0]
+    eq_tol = min_amp * 0.03
+    has_hh = (swing_highs[-1][0] - swing_highs[-2][0]) > eq_tol
+    has_hl = (swing_lows[-1][0] - swing_lows[-2][0]) > eq_tol
+    has_lh = (swing_highs[-2][0] - swing_highs[-1][0]) > eq_tol
+    has_ll = (swing_lows[-2][0] - swing_lows[-1][0]) > eq_tol
 
     curr_close = float(df['close'].iloc[-1])
     closes_arr = df['close'].values
@@ -420,10 +423,15 @@ def detect_market_structure(df, symbol=None, category=None):
     elif has_ll:
         if key_resistance is not None and curr_close > key_resistance:
             return 'BULLISH'
+        if not has_lh and last_sh_idx > last_sl_idx and curr_close >= (last_sh_val - eq_tol):
+            return 'NEUTRAL'
         return 'BEARISH'
     elif has_hh:
         if key_support is not None and curr_close < key_support:
             return 'BEARISH'
+        # Prevent stale HH from declaring BULLISH after price collapses to an equal/flat low with no HL
+        if not has_hl and last_sl_idx > last_sh_idx and curr_close <= last_sh_val:
+            return 'NEUTRAL'
         return 'BULLISH'
     elif has_lh and has_hl:
         # Inside contracting range (Lower High + Higher Low): follow the most recent confirmed M15 BOS close

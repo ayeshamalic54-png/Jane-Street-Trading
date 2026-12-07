@@ -834,7 +834,7 @@ def evaluate_smc_strategy_signal(
     range_floor = 0.01 if is_high_pt else 0.0001
     bull_lower_wick = min(closed_open, closed_close) - closed_low
     bull_candle_range = max(range_floor, closed_high - closed_low)
-    bull_is_green = closed_close > closed_open
+    bull_is_green = (closed_close > closed_open) and ((closed_close - closed_open) >= 0.04 * bull_candle_range)
     bull_is_pinbar = (bull_lower_wick / bull_candle_range >= 0.45) and ((closed_open - closed_close) <= 0.25 * bull_candle_range)
     p5_buy_rejection = (
         in_bull_fvg
@@ -845,7 +845,7 @@ def evaluate_smc_strategy_signal(
 
     bear_upper_wick = closed_high - max(closed_open, closed_close)
     bear_candle_range = max(range_floor, closed_high - closed_low)
-    bear_is_red = closed_close < closed_open
+    bear_is_red = (closed_close < closed_open) and ((closed_open - closed_close) >= 0.04 * bear_candle_range)
     bear_is_pinbar = (bear_upper_wick / bear_candle_range >= 0.45) and ((closed_close - closed_open) <= 0.25 * bear_candle_range)
     p5_sell_rejection = (
         in_bear_fvg
