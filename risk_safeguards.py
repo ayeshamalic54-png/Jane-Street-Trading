@@ -412,12 +412,13 @@ def get_signals_only_daily_realized_pnl(login_id=None, broker_today=None):
             conn.close()
 
 
-def check_drawdown_limit(current_equity, include_signals_only=False):
+def check_drawdown_limit(current_equity, include_signals_only=False, enforce_limits=True):
     """
     Checks if the daily drawdown limit has been breached.
     Tracks and preserves peak daily drawdown hit today even after positions close.
     Automatically resets for NEW MT5 accounts and NEW trading days.
-    When include_signals_only=True, folds today's closed simulated signal PnL into effective equity.
+    When enforce_limits=False (e.g. Signals-Only mode or Risk Limits disabled), tracks metrics
+    without triggering a halt flag or logging 'Trading HALTED'.
     Returns: (is_breached, daily_loss_percent, peak_daily_drawdown_percent)
     """
     global _last_metrics_update_time, _cached_last_login, _PEAK_DAILY_DRAWDOWN_PCT, _PEAK_DAILY_DRAWDOWN_DATE, _PEAK_DAILY_DRAWDOWN_LOGIN
@@ -480,6 +481,9 @@ def check_drawdown_limit(current_equity, include_signals_only=False):
             logger.error(f"Error updating daily metrics: {e}")
     
     effective_drawdown = max(daily_loss_percent, _PEAK_DAILY_DRAWDOWN_PCT)
+    if not enforce_limits:
+        return False, daily_loss_percent, _PEAK_DAILY_DRAWDOWN_PCT
+
     if effective_drawdown >= MAX_DAILY_LOSS_PERCENT:
         halt_usd = (start_equity * MAX_DAILY_LOSS_PERCENT / 100.0) if start_equity > 0 else 0.0
         max_usd = (start_equity * MAX_DAILY_DRAWDOWN_PCT / 100.0) if start_equity > 0 else 0.0

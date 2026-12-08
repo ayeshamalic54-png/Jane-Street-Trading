@@ -567,19 +567,23 @@ class SignalParityAndGuardTests(unittest.TestCase):
             se_eq = rs.get_or_create_daily_start_equity(9800.0)
         self.assertAlmostEqual(se_eq, 9800.0)
 
-        # Flat $25,000 MT5 equity in Signals-Only with -$632.89 simulated daily loss (-2.53%) must BREACH 2.0% halt!
+        # Signals-Only / Risk Limits OFF (enforce_limits=False) must NEVER breach or halt even at >3% DD,
+        # while Auto-Execute + Risk Limits ON (enforce_limits=True) still breaches cleanly.
         rs._PEAK_DAILY_DRAWDOWN_DATE = datetime.date(2026, 12, 8)
         rs._PEAK_DAILY_DRAWDOWN_LOGIN = 649570
         rs._PEAK_DAILY_DRAWDOWN_PCT = 0.0
         with patch.object(rs, "get_or_create_daily_start_equity", return_value=25000.0), \
              patch.object(rs, "resolve_active_login", return_value=649570), \
              patch.object(rs, "get_broker_today_date", return_value=datetime.date(2026, 12, 8)), \
-             patch.object(rs, "get_signals_only_daily_realized_pnl", return_value=-632.89), \
+             patch.object(rs, "get_signals_only_daily_realized_pnl", return_value=-762.63), \
              patch.object(rs, "get_trades_count_today", return_value=0), \
              patch.object(rs, "update_daily_metrics"):
-            breached, dd_pct, _ = rs.check_drawdown_limit(25000.0, include_signals_only=True)
-        self.assertTrue(breached)
-        self.assertGreater(dd_pct, 2.5)
+            breached_sig, dd_sig, _ = rs.check_drawdown_limit(25000.0, include_signals_only=True, enforce_limits=False)
+            breached_live, dd_live, _ = rs.check_drawdown_limit(24237.37, include_signals_only=False, enforce_limits=True)
+        self.assertFalse(breached_sig)
+        self.assertGreater(dd_sig, 2.5)
+        self.assertTrue(breached_live)
+        self.assertGreater(dd_live, 2.5)
 
     def test_dynamic_r_multiple_be_trigger_and_hedging_single_tp1(self):
         import execution_bot as eb

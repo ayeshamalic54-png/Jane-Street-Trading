@@ -43,7 +43,6 @@ from risk_safeguards import (
     get_broker_today_date, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume,
     MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES,
     get_account_risk_profile, is_market_microstructure_blackout,
-    get_signals_only_daily_realized_pnl,
 )
 from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strategy_signal
 from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
@@ -3465,8 +3464,12 @@ def main():
             else:
                 current_equity = acc_info.equity if acc_info else 0.0
 
-            # Calculate daily drawdown using active equity (+ realized Signals-Only PnL when AUTO_EXECUTE is OFF)
+            # ── 0. INSTANT LIVE DB TOGGLES SYNC (MUST RUN BEFORE HALT CHECK SO OFF-TOGGLE / SIGNALS MODE UN-HALTS IMMEDIATELY) ──
+            update_live_toggles_from_db()
+
+            # Calculate daily drawdown (Signals-Only mode must NEVER enforce or halt on drawdown, even if Risk Limits toggle is ON)
             broker_today_dt = get_broker_today_date()
+            enforce_dd_now = bool(AUTO_EXECUTE and RISK_LIMITS_ENABLED)
             if current_equity > 0.0:
                 if daily_start_equity is None or daily_start_equity_date != broker_today_dt:
                     from risk_safeguards import get_or_create_daily_start_equity
@@ -3474,14 +3477,10 @@ def main():
                     daily_start_equity_date = broker_today_dt
                 is_limit_breached, daily_loss_p, peak_dd_p = check_drawdown_limit(
                     current_equity,
-                    include_signals_only=(not AUTO_EXECUTE),
+                    include_signals_only=False,
+                    enforce_limits=enforce_dd_now,
                 )
-                eff_eq_today = current_equity + (
-                    get_signals_only_daily_realized_pnl(login_id=current_login, broker_today=broker_today_dt)
-                    if not AUTO_EXECUTE
-                    else 0.0
-                )
-                if daily_start_equity and eff_eq_today >= daily_start_equity:
+                if daily_start_equity and current_equity >= daily_start_equity:
                     is_limit_breached = False
                     daily_loss_p = 0.0
                     peak_dd_p = 0.0
@@ -3492,14 +3491,10 @@ def main():
             # Detect if it's a demo or contest account
             is_demo = getattr(acc_info, "trade_mode", 0) in (0, 1)  # 0 is DEMO, 1 is CONTEST
 
-            if is_limit_breached:
+            if enforce_dd_now and is_limit_breached:
                 effective_dd_val = max(daily_loss_p, peak_dd_p)
-                if RISK_LIMITS_ENABLED:
-                    logger.warning(f"🚨 DAILY DRAWDOWN LIMIT BREACHED (Peak DD: {effective_dd_val:.2f}% >= Halt Limit {MAX_DAILY_LOSS_PERCENT}%). ENFORCING STRICT RISK HALT & BLOCKING ALL NEW TRADES!")
-                    is_halted = True
-                else:
-                    logger.info(f"🎮 [RISK HALT BYPASSED] Drawdown limit breached (Peak DD: {effective_dd_val:.2f}% >= Halt Limit {MAX_DAILY_LOSS_PERCENT}%), but Risk Limits Enforcer is toggled OFF on Dashboard. Trades allowed.")
-                    is_halted = False
+                logger.warning(f"🚨 DAILY DRAWDOWN LIMIT BREACHED (Peak DD: {effective_dd_val:.2f}% >= Halt Limit {MAX_DAILY_LOSS_PERCENT}%). ENFORCING STRICT RISK HALT & BLOCKING ALL NEW TRADES!")
+                is_halted = True
             else:
                 is_halted = False
 
@@ -3530,9 +3525,6 @@ def main():
                 )
                 time.sleep(10)
                 continue
-
-            # ── 0. INSTANT LIVE DB TOGGLES SYNC (2s LOOP) ──
-            update_live_toggles_from_db()
 
             # ── 2-STAGE NEWS GUARD EVALUATION ──
             is_news_blocked, news_reason, news_country, news_title = check_pair_news_block(active_news_syms)
@@ -3660,7 +3652,7 @@ def main():
                     acct_guard_prof = get_account_risk_profile(current_login, acc_info.equity)
                     floating_cap_usd = -abs(float(acct_guard_prof["floating_loss_cap_usd"]))
 
-                    if RISK_LIMITS_ENABLED and floating_profit <= floating_cap_usd:
+                    if AUTO_EXECUTE and RISK_LIMITS_ENABLED and floating_profit <= floating_cap_usd:
                         logger.error(f"🚨 [EMERGENCY DRAWDOWN GUARD] {acct_guard_prof['banner']} Floating loss (${floating_profit:.2f}) breached safety cap (${floating_cap_usd:.2f}). AUTO-CLOSING ALL TRADES IMMEDIATELY!")
                         for pos in active_js_positions:
                             pos_type_str = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
@@ -4250,7 +4242,7 @@ def main():
 
             # ── 5. ALGO TRADING & AUTO-EXECUTION ──
             trades_today = get_trades_count_today()
-            is_trade_limit_ok = (not RISK_LIMITS_ENABLED) or is_demo or (trades_today < MAX_DAILY_TRADES)
+            is_trade_limit_ok = (not AUTO_EXECUTE) or (not RISK_LIMITS_ENABLED) or is_demo or (trades_today < MAX_DAILY_TRADES)
             active_pairs_cnt, active_pairs_set, active_symbols_set = get_active_pairs_and_symbols(
                 include_signal_only=(not AUTO_EXECUTE),
                 login_id=current_login,
@@ -4750,7 +4742,9 @@ def main():
             )
 
             eff_dd_log = max(daily_loss_p, peak_dd_p)
-            if daily_start_equity and current_equity >= daily_start_equity:
+            if not AUTO_EXECUTE:
+                logger.info("📡 [LIMIT ENFORCE CHECK] Signals-Only mode active — Daily Drawdown & Risk Halt disabled (scanning & alerts unrestricted).")
+            elif daily_start_equity and current_equity >= daily_start_equity:
                 net_gain_usd = current_equity - daily_start_equity
                 net_gain_pct = (net_gain_usd / daily_start_equity) * 100.0 if daily_start_equity > 0 else 0.0
                 logger.info(f"🛡️ [LIMIT ENFORCE CHECK] Daily Net Gain: +${net_gain_usd:.2f} USD (+{net_gain_pct:.2f}%) | Baseline Start: ${daily_start_equity:.2f} | Status: LIMIT ENFORCE {'ENABLED 🟢' if RISK_LIMITS_ENABLED else 'DISABLED 🔴'}")
