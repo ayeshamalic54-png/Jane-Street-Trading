@@ -493,6 +493,18 @@ function detectLiquiditySweep(
   let sellSweep = empty;
   let buySweep = empty;
   const lookbackStart = Math.max(1, n - 18);
+  const atrEnd = Math.max(1, n - 1);
+  const atrStart = Math.max(0, n - 15);
+  let atrSum = 0;
+  for (let k = atrStart; k < atrEnd; k++) {
+    atrSum += barsDiff(dfM5[k]!);
+  }
+  const atrM5 = atrEnd > atrStart ? atrSum / (atrEnd - atrStart) : 0;
+  const effMinPen = Math.max(spec.minPenetration, 0.04 * atrM5);
+
+  function barsDiff(b: OhlcBar) {
+    return b.high - b.low;
+  }
 
   for (let i = n - 1; i >= lookbackStart && !sellSweep.found; i--) {
     for (let sIdx = swingLows.length - 1; sIdx >= 0; sIdx--) {
@@ -506,10 +518,10 @@ function detectLiquiditySweep(
       if (priorPeak - slVal < spec.minStructDepth) continue;
       if (dfM5[i - 1]!.close < slVal) continue;
 
-      const oneBar = slVal - dfM5[i]!.low >= spec.minPenetration && dfM5[i]!.close >= slVal;
+      const oneBar = slVal - dfM5[i]!.low >= effMinPen && dfM5[i]!.close >= slVal;
       const twoBar =
         i + 1 < n &&
-        slVal - dfM5[i]!.low >= spec.minPenetration &&
+        slVal - dfM5[i]!.low >= effMinPen &&
         dfM5[i]!.close >= slVal - spec.reclaimMaxDip &&
         dfM5[i + 1]!.close >= slVal;
 
@@ -559,10 +571,10 @@ function detectLiquiditySweep(
       if (shVal - priorTrough < spec.minStructDepth) continue;
       if (dfM5[i - 1]!.close > shVal) continue;
 
-      const oneBar = dfM5[i]!.high - shVal >= spec.minPenetration && dfM5[i]!.close <= shVal;
+      const oneBar = dfM5[i]!.high - shVal >= effMinPen && dfM5[i]!.close <= shVal;
       const twoBar =
         i + 1 < n &&
-        dfM5[i]!.high - shVal >= spec.minPenetration &&
+        dfM5[i]!.high - shVal >= effMinPen &&
         dfM5[i]!.close <= shVal + spec.reclaimMaxDip &&
         dfM5[i + 1]!.close <= shVal;
 
@@ -630,6 +642,16 @@ function detectChochBos(
     ({ highs: sh, lows: sl } = getSwingPoints(dfBars, 2, 2, 0));
   }
 
+  const n = dfBars.length;
+  const atrEnd = Math.max(1, n - 1);
+  const atrStart = Math.max(0, n - 15);
+  let atrSum = 0;
+  for (let k = atrStart; k < atrEnd; k++) {
+    atrSum += dfBars[k]!.high - dfBars[k]!.low;
+  }
+  const atrM5 = atrEnd > atrStart ? atrSum / (atrEnd - atrStart) : 0;
+  const minChochDisp = 0.08 * atrM5;
+
   if (isBullish) {
     const prior = sh.filter(([, idx]) => idx < sweepIdx);
     let chochLvl = prior.length ? prior[prior.length - 1]![0] : 0;
@@ -639,8 +661,13 @@ function detectChochBos(
       }
     }
     if (chochLvl <= 0) return { found: false, level: 0, idx: -1 };
-    for (let j = sweepIdx + 1; j < dfBars.length; j++) {
-      if (dfBars[j]!.close > chochLvl) return { found: true, level: chochLvl, idx: j };
+    for (let j = sweepIdx + 1; j < n; j++) {
+      if (dfBars[j]!.close > chochLvl) {
+        if (dfBars[j]!.close - chochLvl >= minChochDisp) {
+          return { found: true, level: chochLvl, idx: j };
+        }
+        return { found: false, level: 0, idx: -1 };
+      }
     }
   } else {
     const prior = sl.filter(([, idx]) => idx < sweepIdx);
@@ -651,8 +678,13 @@ function detectChochBos(
       }
     }
     if (!Number.isFinite(chochLvl)) return { found: false, level: 0, idx: -1 };
-    for (let j = sweepIdx + 1; j < dfBars.length; j++) {
-      if (dfBars[j]!.close < chochLvl) return { found: true, level: chochLvl, idx: j };
+    for (let j = sweepIdx + 1; j < n; j++) {
+      if (dfBars[j]!.close < chochLvl) {
+        if (chochLvl - dfBars[j]!.close >= minChochDisp) {
+          return { found: true, level: chochLvl, idx: j };
+        }
+        return { found: false, level: 0, idx: -1 };
+      }
     }
   }
   return { found: false, level: 0, idx: -1 };
@@ -1079,14 +1111,10 @@ export function runSmcBacktest(params: SmcBacktestParams) {
     if (!matched) return null;
 
     const range = Math.max(spec.digits <= 3 ? 0.01 : 0.0001, closedBar.high - closedBar.low);
-    const dirCloseOk = isBull ? closedBar.close > closedBar.open : closedBar.close < closedBar.open;
-    const wickLen = isBull
-      ? Math.min(closedBar.open, closedBar.close) - closedBar.low
-      : closedBar.high - Math.max(closedBar.open, closedBar.close);
-    const bodyBack = isBull ? closedBar.open - closedBar.close : closedBar.close - closedBar.open;
-    const isPin = wickLen / range >= 0.45 && bodyBack <= 0.25 * range;
+    const bodyAbs = isBull ? closedBar.close - closedBar.open : closedBar.open - closedBar.close;
+    const dirCloseOk = bodyAbs > 0 && bodyAbs >= 0.04 * range;
     const zoneBoundOk = isBull ? closedBar.close >= matched.low : closedBar.close <= matched.high;
-    if (!zoneBoundOk || (!dirCloseOk && !isPin)) return null;
+    if (!zoneBoundOk || !dirCloseOk) return null;
 
     const notChasing = isBull ? entryPrice <= matched.high + spec.maxChaseDist : entryPrice >= matched.low - spec.maxChaseDist;
     if (!notChasing) return null;
@@ -1218,7 +1246,8 @@ export function runSmcBacktest(params: SmcBacktestParams) {
       actualM5StopMs = currBar.time;
       break;
     }
-    while (m15Ptr + 1 < m15Bars.length && m15Bars[m15Ptr + 1]!.time <= currBar.time) {
+    // Only consume strictly closed M15 bars relative to the M5 signal close time (zero lookahead)
+    while (m15Ptr + 1 < m15Bars.length && m15Bars[m15Ptr + 1]!.time + 15 * 60 * 1000 <= currBar.time + 5 * 60 * 1000) {
       m15Ptr++;
     }
 

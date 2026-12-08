@@ -384,7 +384,12 @@ def get_rates_df(symbol, timeframe, count=200):
         return None
         
     df = pd.DataFrame(rates)
-    df['time'] = pd.to_datetime(df['time'], unit='s')
+    try:
+        from execution_bot import _detect_mt5_broker_offset_sec
+        offset_sec = int(_detect_mt5_broker_offset_sec(resolved))
+    except Exception:
+        offset_sec = 0
+    df['time'] = pd.to_datetime(pd.to_numeric(df['time'], errors='coerce') - offset_sec, unit='s')
     return df
 
 def get_live_ticks(symbol):

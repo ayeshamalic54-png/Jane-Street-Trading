@@ -38,7 +38,13 @@ import requests
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
 from data_ingestion import initialize_mt5, ensure_mt5_connected, rebind_pinned_login, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
-from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, get_broker_today_date, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES, get_account_risk_profile
+from risk_safeguards import (
+    check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today,
+    get_broker_today_date, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume,
+    MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES,
+    get_account_risk_profile, is_market_microstructure_blackout,
+    get_signals_only_daily_realized_pnl,
+)
 from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strategy_signal
 from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
 
@@ -1225,7 +1231,7 @@ def execute_mt5_smc_order(
             filled_px = float(getattr(res_order, "price", 0.0) or exec_entry)
             verified_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, filled_vol, filled_px, sl_val, info=info_a) or 0.0
             log_trade_entry(res_order.order, symbol_resolved, side_str, filled_vol, filled_px, utc_now_naive(), "JS_SMC_STRUCTURE", signal_id, login_id=login_val, sl=sl_val, tp=tp_val, suppress_discord=True)
-            if has_valid_tp1 and not is_hedging_acc:
+            if has_valid_tp1:
                 register_netting_tp1_target(res_order.order, symbol_resolved, tp1_val, lots_tp1, is_long, filled_px)
             filled_legs.append(("SINGLE", res_order, filled_vol, filled_px, float(tp_val), verified_risk))
     else:
@@ -1862,7 +1868,12 @@ def monitor_open_signal_only_trades():
             asset_prof = get_smc_asset_profile(symbol=sym_resolved, category=cat, ref_price=entry_val)
             be_buf = float(asset_prof.get("be_buffer", 0.25 if cat == "metals" else (2.15 if cat == "indices" else 0.00020)))
             is_mi = (cat in ("metals", "indices") or "XAU" in symbol_a.upper() or "XAG" in symbol_a.upper())
-            eff_be_trigger = max(be_trigger_base, round(72.0 * acct_scale, 2)) if is_mi else be_trigger_base
+            base_be_cap = max(be_trigger_base, round(72.0 * acct_scale, 2)) if is_mi else be_trigger_base
+            sig_order_t = getattr(mt5, "ORDER_TYPE_BUY", 0) if is_long else getattr(mt5, "ORDER_TYPE_SELL", 1)
+            sig_risk_usd = float(estimate_sl_loss_usd(sym_resolved, sig_order_t, lots_val, entry_val, sl_val, info=info_a) or 0.0)
+            eff_be_trigger = min(base_be_cap, round(1.40 * sig_risk_usd, 2)) if sig_risk_usd > 0.0 else base_be_cap
+            if eff_be_trigger <= 0.0:
+                eff_be_trigger = base_be_cap
 
             tp1_val = float(sig_tp1) if (sig_tp1 is not None and float(sig_tp1) > 0) else (
                 entry_val + (abs(tp_val - entry_val) * 0.60) if is_long else entry_val - (abs(tp_val - entry_val) * 0.60)
@@ -1876,7 +1887,7 @@ def monitor_open_signal_only_trades():
                 and lots_tp2 >= min_vol
             )
 
-            rates = mt5.copy_rates_from_pos(sym_resolved, mt5.TIMEFRAME_M1, 0, 1440)
+            rates = mt5.copy_rates_from_pos(sym_resolved, mt5.TIMEFRAME_M1, 0, 2880)
             tick = mt5.symbol_info_tick(sym_resolved)
 
             exit_status, exit_px, sim_pnl, exit_reason = _simulate_signal_only_lifecycle(
@@ -3120,6 +3131,7 @@ def main():
     active_zones = None
     last_processed_pair = ""
     daily_start_equity = None
+    daily_start_equity_date = None
     db_config_counter = 0
     low_correlation_warning = False
     correlation_check_counter = 0
@@ -3453,10 +3465,23 @@ def main():
             else:
                 current_equity = acc_info.equity if acc_info else 0.0
 
-            # Calculate daily drawdown using the correct equity (only if equity > 0.0)
+            # Calculate daily drawdown using active equity (+ realized Signals-Only PnL when AUTO_EXECUTE is OFF)
+            broker_today_dt = get_broker_today_date()
             if current_equity > 0.0:
-                is_limit_breached, daily_loss_p, peak_dd_p = check_drawdown_limit(current_equity)
-                if daily_start_equity and current_equity >= daily_start_equity:
+                if daily_start_equity is None or daily_start_equity_date != broker_today_dt:
+                    from risk_safeguards import get_or_create_daily_start_equity
+                    daily_start_equity = get_or_create_daily_start_equity(current_equity)
+                    daily_start_equity_date = broker_today_dt
+                is_limit_breached, daily_loss_p, peak_dd_p = check_drawdown_limit(
+                    current_equity,
+                    include_signals_only=(not AUTO_EXECUTE),
+                )
+                eff_eq_today = current_equity + (
+                    get_signals_only_daily_realized_pnl(login_id=current_login, broker_today=broker_today_dt)
+                    if not AUTO_EXECUTE
+                    else 0.0
+                )
+                if daily_start_equity and eff_eq_today >= daily_start_equity:
                     is_limit_breached = False
                     daily_loss_p = 0.0
                     peak_dd_p = 0.0
@@ -4111,8 +4136,8 @@ def main():
                 )
 
                 
-                base_a_check = s_a_resolved.upper().split('.')[0]
-                base_b_check = s_b_resolved.upper().split('.')[0]
+                base_a_check = _normalize_asset_key(s_a_resolved)
+                base_b_check = _normalize_asset_key(s_b_resolved)
                 is_duplicate_open = (base_a_check in active_symbols_set) if REQUIRE_SMC_CONFLUENCE else ((base_a_check in active_symbols_set) or (base_b_check in active_symbols_set) or (f"{base_a_check}/{base_b_check}" in active_pairs_set))
                 has_any_active_trade = (active_pairs_cnt > 0) or (len(active_symbols_set) > 0)
 
@@ -4265,7 +4290,15 @@ def main():
                         send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"SESSION GUARD ACTIVE (Time {curr_utc_s} outside window {window_utc_s})", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
                     except Exception:
                         pass
-            elif candidate_signals and is_trade_limit_ok and not is_news_blocked and ((not risk_safeguards.SESSION_GUARD_ENABLED) or is_session_ok):
+            elif is_friday_close and cat_a != "crypto" and candidate_signals:
+                for c in candidate_signals:
+                    pair_str = f"{c['pair'][0]}/{c['pair'][1]}"
+                    logger.info(f"🌅 [FRIDAY CLOSE GUARD ACTIVE 🔴] Signal generated for {pair_str} ({c['action']}), blocked to avoid weekend gap risk.")
+                    try:
+                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], "FRIDAY CLOSE GUARD ACTIVE", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                    except Exception:
+                        pass
+            elif candidate_signals and is_trade_limit_ok and not is_news_blocked and not (is_friday_close and cat_a != "crypto") and ((not risk_safeguards.SESSION_GUARD_ENABLED) or is_session_ok):
                 if risk_safeguards.SESSION_GUARD_ENABLED:
                     for c in candidate_signals:
                         pair_str = f"{c['pair'][0]}/{c['pair'][1]}"
@@ -4275,9 +4308,23 @@ def main():
                 qualifying_candidates = []
                 for c in candidate_signals:
                     c_a, c_b = c["pair"]
-                    ca_base = c_a.upper().split('.')[0]
-                    cb_base = c_b.upper().split('.')[0]
-                    
+                    ca_base = _normalize_asset_key(c_a)
+                    cb_base = _normalize_asset_key(c_b)
+                    if risk_safeguards.SESSION_GUARD_ENABLED and get_symbol_category(c_a) != "crypto":
+                        blk_win, blk_rsn = is_market_microstructure_blackout(
+                            symbol=c_a,
+                            end_hour=risk_safeguards.SESSION_END_HOUR,
+                            session2_enabled=risk_safeguards.SESSION2_ENABLED,
+                            end2_hour=risk_safeguards.SESSION2_END_HOUR,
+                        )
+                        if blk_win:
+                            logger.info(f"⏱️ [MICROSTRUCTURE BLACKOUT 🔴] Blocking {c_a}/{c_b} ({c['action']}): {blk_rsn}")
+                            try:
+                                send_discord_discard_notification(c['action'], c_a, c_b, blk_rsn, c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                            except Exception:
+                                pass
+                            continue
+
                     if (ca_base not in active_symbols_set) and (REQUIRE_SMC_CONFLUENCE or (cb_base not in active_symbols_set)):
                         qualifying_candidates.append(c)
 
@@ -4422,8 +4469,8 @@ def main():
                         sl_b = price_b + sl_sign_b * sl_dist_b
 
                         # Deduplicate signal logging per closed bar so ticks don't re-log the same signal
-                        sig_bar_time = str(best_sig.get("candle_time") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
-                        pair_sig_key = f"{S_A}_{best_action}"
+                        sig_bar_time = str(best_sig.get("candle_time") or utc_now_naive().strftime("%Y-%m-%d %H:%M"))
+                        pair_sig_key = f"{_normalize_asset_key(S_A)}_{best_action}"
                         
                         sig_exec_mode = best_sig.get("execution_mode") or ("M1_LTF" if (best_cat_a == "indices" and M1_LTF_ENABLED) else "M5_SMC")
                         if LAST_LOGGED_SIGNAL_BAR.get(pair_sig_key) == sig_bar_time:

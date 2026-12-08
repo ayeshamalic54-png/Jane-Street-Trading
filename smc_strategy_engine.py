@@ -846,8 +846,8 @@ def evaluate_smc_strategy_signal(
     bear_fvg_list = zones_bear.get('bearish_fvg_meta') or zones_bear.get('bearish_fvg', [])
     bear_ob_list = zones_bear.get('bearish_ob_meta') or zones_bear.get('bearish_ob', [])
 
-    # Category-tuned POI & OTE depth (70-84d real market backtest proven: +$1,100.16, PF 2.41, 55.9% WR)
-    allow_ob_only = (profile["category"] == "metals")
+    # Category-tuned POI & OTE depth: require FVG or OB+FVG imbalance across all assets (no naked OB-only entries)
+    allow_ob_only = False
     min_ote_ratio = 0.50 if profile["category"] in ("indices", "metals") else 0.0
 
     in_bull_poi, matched_bull_poi, bull_poi_kind = check_poi_retest(
@@ -883,28 +883,26 @@ def evaluate_smc_strategy_signal(
     in_bull_fvg = bool(in_bull_poi and bull_in_ote)
     in_bear_fvg = bool(in_bear_poi and bear_in_ote)
 
-    # S6 & S7: Confirmed Closed Rejection Candle (True Wick Calculation — Never Count Opposite Body as Wick!)
+    # S6 & S7: Confirmed Closed Rejection Candle (Strict Directional Close — Never Accept Opposite-Color Candles!)
     range_floor = 0.01 if is_high_pt else 0.0001
     bull_lower_wick = min(closed_open, closed_close) - closed_low
     bull_candle_range = max(range_floor, closed_high - closed_low)
     bull_is_green = (closed_close > closed_open) and ((closed_close - closed_open) >= 0.04 * bull_candle_range)
-    bull_is_pinbar = (bull_lower_wick / bull_candle_range >= 0.45) and ((closed_open - closed_close) <= 0.25 * bull_candle_range)
     p5_buy_rejection = (
         in_bull_fvg
         and matched_bull_poi is not None
         and closed_close >= matched_bull_poi[0]
-        and (bull_is_green or bull_is_pinbar)
+        and bull_is_green
     )
 
     bear_upper_wick = closed_high - max(closed_open, closed_close)
     bear_candle_range = max(range_floor, closed_high - closed_low)
     bear_is_red = (closed_close < closed_open) and ((closed_open - closed_close) >= 0.04 * bear_candle_range)
-    bear_is_pinbar = (bear_upper_wick / bear_candle_range >= 0.45) and ((closed_close - closed_open) <= 0.25 * bear_candle_range)
     p5_sell_rejection = (
         in_bear_fvg
         and matched_bear_poi is not None
         and closed_close <= matched_bear_poi[1]
-        and (bear_is_red or bear_is_pinbar)
+        and bear_is_red
     )
 
     # Freshness & Structure Invalidation Guard (18 M5 bars = 90 mins window)

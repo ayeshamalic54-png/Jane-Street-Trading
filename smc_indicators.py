@@ -540,7 +540,8 @@ def detect_liquidity_sweep(df_m5, symbol=None, category=None, stale_close_check=
     buy_sweep = (False, 0.0, 0.0, -1)
 
     min_structural_depth = profile["min_structural_depth"]
-    min_penetration = profile["min_penetration"]
+    atr_m5 = float(np.mean(highs[max(0, n - 15):n - 1] - lows[max(0, n - 15):n - 1])) if n > 4 else float(np.mean(highs - lows))
+    min_penetration = max(float(profile["min_penetration"]), 0.04 * atr_m5)
     reclaim_max_dip = profile["reclaim_max_dip"]
 
     # Evaluate up to newest bars over an 18-candle (90-min) institutional session window
@@ -623,6 +624,8 @@ def detect_choch_bos(df_m5, sweep_idx, is_bullish=True):
     lows = df_m5['low'].values
     closes = df_m5['close'].values
     n = len(df_m5)
+    atr_m5 = float(np.mean(highs[max(0, n - 15):n - 1] - lows[max(0, n - 15):n - 1])) if n > 4 else float(np.mean(highs - lows))
+    min_choch_disp = 0.08 * atr_m5
 
     swing_highs, swing_lows = get_swing_points(df_m5, n_left=2, n_right=2)
 
@@ -635,7 +638,9 @@ def detect_choch_bos(df_m5, sweep_idx, is_bullish=True):
 
         for j in range(sweep_idx + 1, n):
             if closes[j] > choch_lvl:
-                return True, float(choch_lvl), j
+                if (closes[j] - choch_lvl) >= min_choch_disp:
+                    return True, float(choch_lvl), j
+                return False, 0.0, -1
     else:
         prior_sl = [p for p, idx in swing_lows if idx < sweep_idx]
         if prior_sl:
@@ -645,7 +650,9 @@ def detect_choch_bos(df_m5, sweep_idx, is_bullish=True):
 
         for j in range(sweep_idx + 1, n):
             if closes[j] < choch_lvl:
-                return True, float(choch_lvl), j
+                if (choch_lvl - closes[j]) >= min_choch_disp:
+                    return True, float(choch_lvl), j
+                return False, 0.0, -1
 
     return False, 0.0, -1
 

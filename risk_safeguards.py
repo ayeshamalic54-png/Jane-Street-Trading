@@ -126,6 +126,79 @@ def is_session_time_allowed(
     curr_str = current_dt.strftime("%I:%M %p PKT")
     return is_allowed, curr_str, window_str
 
+
+def _is_eu_index_symbol(symbol):
+    s = str(symbol or "").upper().split(".")[0]
+    return any(k in s for k in ("GER30", "GER40", "DE30", "DE40", "DAX", "UK100", "FTSE"))
+
+
+def _canon_symbol_base(symbol):
+    s = str(symbol or "").upper().split(".")[0]
+    for canon, aliases in (
+        ("US30", ("US30", "DJ30", "WS30", "DOW", "USIND30", "USA30", "WALLST30", "DJI")),
+        ("NAS100", ("NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100")),
+        ("US500", ("US500", "SPX", "SP500")),
+        ("GER40", ("GER40", "GER30", "DAX", "DE40", "DE30", "DAX40", "DAX30")),
+    ):
+        if s == canon or any(k in s for k in aliases):
+            return canon
+    if "XAU" in s or "GOLD" in s:
+        return "XAUUSD"
+    return s
+
+
+def is_market_microstructure_blackout(
+    symbol=None,
+    utc_now=None,
+    end_hour=16.0,
+    session2_enabled=True,
+    end2_hour=22.0,
+):
+    """
+    Blocks empirically verified institutional whipsaw / low-follow-through windows (UTC):
+    - 08:00-08:30 UTC: EU/London winter cash-open stop-hunt drive
+    - 14:15-14:45 UTC (non-EU assets): NYSE cash-open ATR expansion / fix reversal
+    - Final 15m before Session 1 or Session 2 close (10:45-11:00 UTC & 16:45-17:00 UTC default)
+    Returns (is_blocked: bool, reason: str).
+    """
+    if utc_now is None:
+        now_u = datetime.datetime.now(datetime.timezone.utc)
+    elif utc_now.tzinfo is None:
+        now_u = utc_now.replace(tzinfo=datetime.timezone.utc)
+    else:
+        now_u = utc_now.astimezone(datetime.timezone.utc)
+
+    hm = now_u.hour * 60 + now_u.minute
+    if 8 * 60 <= hm < 8 * 60 + 30:
+        return True, "EU/London Open Drive Blackout (08:00-08:30 UTC)"
+
+    if not _is_eu_index_symbol(symbol):
+        # DST-aware NYSE cash open (09:15-09:44 AM America/New_York = 13:15-13:44 UTC EDT / 14:15-14:44 UTC EST)
+        ny_hm = None
+        try:
+            from zoneinfo import ZoneInfo
+            ny_dt = (now_u.replace(tzinfo=datetime.timezone.utc) if now_u.tzinfo is None else now_u).astimezone(ZoneInfo("America/New_York"))
+            ny_hm = ny_dt.hour * 60 + ny_dt.minute
+        except Exception:
+            ny_hm = None
+        if ny_hm is not None:
+            if 9 * 60 + 15 <= ny_hm < 9 * 60 + 45:
+                return True, "NYSE Cash Open Volatility Blackout (09:15-09:45 ET)"
+        elif 14 * 60 + 15 <= hm < 14 * 60 + 45:
+            return True, "NYSE Cash Open Volatility Blackout (14:15-14:45 UTC)"
+
+    end_hours_pkt = [float(end_hour)]
+    if session2_enabled:
+        end_hours_pkt.append(float(end2_hour))
+    for end_pkt in end_hours_pkt:
+        end_utc_mins = int(round(((end_pkt - 5.0) % 24.0) * 60)) % 1440
+        start_pre_mins = (end_utc_mins - 15) % 1440
+        in_pre = (start_pre_mins <= hm < end_utc_mins) if start_pre_mins < end_utc_mins else (hm >= start_pre_mins or hm < end_utc_mins)
+        if in_pre:
+            return True, f"Pre-Session Close Guard (final 15m before {end_utc_mins // 60:02d}:{end_utc_mins % 60:02d} UTC)"
+
+    return False, ""
+
 _cached_start_equity = None
 _cached_start_equity_date = None
 
@@ -214,8 +287,6 @@ def get_or_create_daily_start_equity(current_equity):
 
         if row:
             start_equity = float(row[0])
-            if db_initial_balance and db_initial_balance > start_equity:
-                start_equity = db_initial_balance
             existing_dd = float(row[1]) if (len(row) > 1 and row[1] is not None) else 0.0
 
             cur.execute(
@@ -300,11 +371,53 @@ _PEAK_DAILY_DRAWDOWN_PCT = 0.0
 _PEAK_DAILY_DRAWDOWN_DATE = None
 _PEAK_DAILY_DRAWDOWN_LOGIN = None
 
-def check_drawdown_limit(current_equity):
+def get_signals_only_daily_realized_pnl(login_id=None, broker_today=None):
+    """Sums closed Signals-Only simulated PnL since today's UTC/broker date boundary for drawdown parity."""
+    conn = None
+    try:
+        login_val = resolve_active_login(login_id)
+        today_date = broker_today or get_broker_today_date()
+        start_utc = datetime.datetime.combine(today_date, datetime.time.min)
+        conn = get_connection()
+        cur = conn.cursor()
+        if login_val > 0:
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(simulated_profit), 0.0)
+                FROM signals
+                WHERE COALESCE(mt5_login, %s) = %s
+                  AND COALESCE(UPPER(signal_status), '') IN ('SL_HIT', 'TP_HIT', 'BE_HIT')
+                  AND COALESCE(closed_at, timestamp) >= %s
+                """,
+                (login_val, login_val, start_utc),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT COALESCE(SUM(simulated_profit), 0.0)
+                FROM signals
+                WHERE COALESCE(UPPER(signal_status), '') IN ('SL_HIT', 'TP_HIT', 'BE_HIT')
+                  AND COALESCE(closed_at, timestamp) >= %s
+                """,
+                (start_utc,),
+            )
+        row = cur.fetchone()
+        cur.close()
+        return float(row[0] or 0.0) if row else 0.0
+    except Exception as e:
+        logger.debug(f"Signals-only daily PnL lookup skipped: {e}")
+        return 0.0
+    finally:
+        if conn:
+            conn.close()
+
+
+def check_drawdown_limit(current_equity, include_signals_only=False):
     """
     Checks if the daily drawdown limit has been breached.
     Tracks and preserves peak daily drawdown hit today even after positions close.
     Automatically resets for NEW MT5 accounts and NEW trading days.
+    When include_signals_only=True, folds today's closed simulated signal PnL into effective equity.
     Returns: (is_breached, daily_loss_percent, peak_daily_drawdown_percent)
     """
     global _last_metrics_update_time, _cached_last_login, _PEAK_DAILY_DRAWDOWN_PCT, _PEAK_DAILY_DRAWDOWN_DATE, _PEAK_DAILY_DRAWDOWN_LOGIN
@@ -313,6 +426,10 @@ def check_drawdown_limit(current_equity):
     current_login = resolve_active_login()
 
     today = get_broker_today_date()
+    effective_equity = float(current_equity)
+    if include_signals_only:
+        effective_equity += get_signals_only_daily_realized_pnl(login_id=current_login, broker_today=today)
+
     if _PEAK_DAILY_DRAWDOWN_DATE != today or _PEAK_DAILY_DRAWDOWN_LOGIN != current_login:
         _PEAK_DAILY_DRAWDOWN_DATE = today
         _PEAK_DAILY_DRAWDOWN_LOGIN = current_login
@@ -336,16 +453,16 @@ def check_drawdown_limit(current_equity):
 
 
         
-    # Calculate daily loss/drawdown strictly relative to Start of Day Equity ($10,000 baseline)
-    if current_equity < start_equity:
-        daily_loss = start_equity - current_equity
+    # Calculate daily loss/drawdown strictly relative to Start of Day Equity
+    if effective_equity < start_equity:
+        daily_loss = start_equity - effective_equity
         daily_loss_percent = (daily_loss / start_equity) * 100.0 if start_equity > 0 else 0.0
     else:
         daily_loss = 0.0
         daily_loss_percent = 0.0
 
     # Track worst peak drawdown hit today BELOW start of day equity
-    if current_equity >= start_equity:
+    if effective_equity >= start_equity:
         _PEAK_DAILY_DRAWDOWN_PCT = 0.0
     elif daily_loss_percent > _PEAK_DAILY_DRAWDOWN_PCT:
         _PEAK_DAILY_DRAWDOWN_PCT = daily_loss_percent
@@ -357,7 +474,7 @@ def check_drawdown_limit(current_equity):
     now = time.time()
     if now - _last_metrics_update_time >= 1.0:
         try:
-            update_daily_metrics(today, start_equity, current_equity, _PEAK_DAILY_DRAWDOWN_PCT, trades_today, login_id=current_login)
+            update_daily_metrics(today, start_equity, effective_equity, _PEAK_DAILY_DRAWDOWN_PCT, trades_today, login_id=current_login)
             _last_metrics_update_time = now
         except Exception as e:
             logger.error(f"Error updating daily metrics: {e}")
@@ -554,7 +671,7 @@ def get_active_pairs_and_symbols(include_signal_only=False, login_id=None):
         if positions:
             raw_positions_count += len(positions)
             for pos in positions:
-                pos_sym = pos.symbol.upper().split('.')[0]
+                pos_sym = _canon_symbol_base(pos.symbol)
                 active_symbols.add(pos_sym)
                 comm_str = str(getattr(pos, 'comment', '')).upper()
                 if comm_str:
@@ -568,7 +685,7 @@ def get_active_pairs_and_symbols(include_signal_only=False, login_id=None):
         if orders:
             raw_positions_count += len(orders)
             for ord_obj in orders:
-                ord_sym = str(getattr(ord_obj, 'symbol', '')).upper().split('.')[0]
+                ord_sym = _canon_symbol_base(getattr(ord_obj, 'symbol', ''))
                 if ord_sym:
                     active_symbols.add(ord_sym)
 
@@ -576,7 +693,7 @@ def get_active_pairs_and_symbols(include_signal_only=False, login_id=None):
             sig_syms = get_active_signal_only_symbols(lookback_hours=24, login_id=login_id)
             if sig_syms:
                 raw_positions_count += len(sig_syms)
-                active_symbols.update(sig_syms)
+                active_symbols.update(_canon_symbol_base(s) for s in sig_syms if s)
 
         # If MT5 (or Signals-Only tracker when enabled) has ANY active trade/signal, count MUST be at least 1!
         pairs_count = len(active_pairs) if active_pairs else (1 if raw_positions_count > 0 else 0)

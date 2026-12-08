@@ -1,7 +1,9 @@
 import MetaTrader5 as mt5
 import datetime
+import json
 import logging
 import os
+import tempfile
 import time
 from database import log_trade_entry, log_trade_exit, get_connection, utc_now_naive, resolve_active_login, get_account_branding, send_discord_message
 
@@ -9,6 +11,28 @@ logger = logging.getLogger("SMC_Forex_Bot")
 MAGIC_NUMBER = 992026           # Unique magic number for Jane Street system trades
 
 _BROKER_UTC_OFFSET_CACHE = {"offset_sec": None, "last_tick_time": None}
+_BROKER_OFFSET_FILE = os.path.join(tempfile.gettempdir(), "js_mt5_broker_offset.json")
+
+
+def _load_persisted_broker_offset_sec():
+    try:
+        if os.path.exists(_BROKER_OFFSET_FILE):
+            with open(_BROKER_OFFSET_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            off = data.get("offset_sec")
+            if off is not None and -43200 <= int(off) <= 50400:
+                return int(off)
+    except Exception:
+        pass
+    return None
+
+
+def _save_persisted_broker_offset_sec(offset_sec: int):
+    try:
+        with open(_BROKER_OFFSET_FILE, "w", encoding="utf-8") as fh:
+            json.dump({"offset_sec": int(offset_sec), "saved_at": time.time()}, fh)
+    except Exception:
+        pass
 
 
 def _detect_mt5_broker_offset_sec(symbol=None):
@@ -73,12 +97,17 @@ def _detect_mt5_broker_offset_sec(symbol=None):
                 est = int(round(diff / 1800.0) * 1800)
                 _BROKER_UTC_OFFSET_CACHE["offset_sec"] = est
                 _BROKER_UTC_OFFSET_CACHE["last_tick_time"] = ref_tick_time
+                _save_persisted_broker_offset_sec(est)
                 return est
         elif prev_tick is None or ref_tick_time > prev_tick:
             _BROKER_UTC_OFFSET_CACHE["last_tick_time"] = ref_tick_time
 
     if _BROKER_UTC_OFFSET_CACHE["offset_sec"] is not None:
         return _BROKER_UTC_OFFSET_CACHE["offset_sec"]
+    persisted_off = _load_persisted_broker_offset_sec()
+    if persisted_off is not None:
+        _BROKER_UTC_OFFSET_CACHE["offset_sec"] = persisted_off
+        return persisted_off
     return 0
 
 
@@ -664,8 +693,6 @@ def hydrate_netting_tp1_targets_from_db(active_positions, login_id=None):
                 continue
             if cmt_u not in ("JS_SMC_NETTED", "JS_SMC_STRUCTURE"):
                 continue
-            if is_hedging_acc and cmt_u != "JS_SMC_NETTED":
-                continue
             if sig_tp1 is None or float(sig_tp1) <= 0:
                 continue
 
@@ -898,8 +925,14 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
         pos_type = int(getattr(p, "type", 0))
         is_buy = (pos_type == getattr(mt5, "ORDER_TYPE_BUY", 0))
 
-        # Proportional High-R (~1.40R+) fallback threshold ($72 on 10K, $180 on 25K)
-        eff_be_trigger = max(be_trigger_usd, round(72.0 * acct_scale, 2)) if (is_metals or is_indices) else be_trigger_usd
+        # Proportional True 1.40R Breakeven Trigger (adjusts dynamically if lot rounding lowers actual USD risk)
+        base_be_cap = max(be_trigger_usd, round(72.0 * acct_scale, 2)) if (is_metals or is_indices) else be_trigger_usd
+        pos_risk_usd = 0.0
+        if curr_sl > 0.0 and ((is_buy and curr_sl < entry_p) or ((not is_buy) and curr_sl > entry_p)):
+            pos_risk_usd = float(estimate_sl_loss_usd(sym, pos_type, float(getattr(p, "volume", 0.0) or 0.0), entry_p, curr_sl, info=info) or 0.0)
+        eff_be_trigger = min(base_be_cap, round(1.40 * pos_risk_usd, 2)) if pos_risk_usd > 0.0 else base_be_cap
+        if eff_be_trigger <= 0.0:
+            eff_be_trigger = base_be_cap
 
         if is_buy:
             target_sl = round(entry_p + be_buf, digits)

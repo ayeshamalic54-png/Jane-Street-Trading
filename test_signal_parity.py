@@ -442,6 +442,181 @@ class SignalParityAndGuardTests(unittest.TestCase):
             # While actually closed below 50513 HL, remains BEARISH
             self.assertEqual(si.detect_market_structure(df_retest.iloc[:10].reset_index(drop=True), symbol="US30", category="indices"), "BEARISH")
 
+    def test_rejects_opposite_color_pinbar_and_naked_ob_only(self):
+        import smc_strategy_engine as se
+
+        # Opposite-color green candle inside bearish FVG/OTE (#1085 pattern) must NEVER trigger SELL
+        closes = [50510.0 - i * 0.5 for i in range(25)]
+        eval_rows = [
+            {"open": c + 2.0, "high": c + 6.0, "low": c - 6.0, "close": c}
+            for c in closes
+        ]
+        # Closed candle is GREEN (open=50493, high=50517, low=50487, close=50498)
+        eval_rows[-1] = {"open": 50493.0, "high": 50517.0, "low": 50487.0, "close": 50498.0}
+        df_m5 = pd.DataFrame(eval_rows)
+        df_m15 = pd.DataFrame({
+            "open": [50600.0] * 15,
+            "high": [50650.0] * 15,
+            "low": [50300.0] * 15,
+            "close": [50450.0] * 15,
+        })
+        bear_zones = {
+            "bullish_fvg": [],
+            "bearish_fvg_meta": [(50490.0, 50520.0, 18)],
+            "bullish_ob": [],
+            "bearish_ob_meta": [(3770.0, 3785.0, 18)],
+        }
+        with patch.object(se, "detect_market_structure", return_value="BEARISH"), \
+             patch.object(se, "detect_liquidity_sweep", return_value=((False, 0.0, 0.0, -1), (True, 50536.0, 50531.0, 15))), \
+             patch.object(se, "detect_choch_bos", return_value=(True, 50472.0, 20)), \
+             patch.object(se, "detect_smc_zones", return_value=bear_zones), \
+             patch.object(se, "compute_impulse_retracement", return_value=(True, 0.65, 50536.0, 50442.0)):
+            sig, _, _, _, rsn = se.evaluate_smc_strategy_signal(
+                df_m15, df_m5, category="indices", symbol="US30", live_price=50498.0, is_already_closed=True, m1_ltf_override=False
+            )
+        self.assertEqual(sig, "NONE")
+        self.assertIn("Awaiting Rejection Candle", rsn)
+
+        # Naked OB-only (no FVG) on XAUUSD must ALSO be rejected now (allow_ob_only=False)
+        gold_rows = [{"open": 3790.0, "high": 3794.0, "low": 3786.0, "close": 3789.0} for _ in range(25)]
+        gold_rows[-1] = {"open": 3785.0, "high": 3786.0, "low": 3779.0, "close": 3780.0}
+        df_gold_m5 = pd.DataFrame(gold_rows)
+        gold_ob_only = {
+            "bullish_fvg": [],
+            "bearish_fvg_meta": [],
+            "bullish_ob": [],
+            "bearish_ob_meta": [(3782.0, 3788.0, 18)],
+        }
+        with patch.object(se, "detect_market_structure", return_value="BEARISH"), \
+             patch.object(se, "detect_liquidity_sweep", return_value=((False, 0.0, 0.0, -1), (True, 3791.0, 3789.0, 15))), \
+             patch.object(se, "detect_choch_bos", return_value=(True, 3782.0, 20)), \
+             patch.object(se, "detect_smc_zones", return_value=gold_ob_only):
+            sig_g, _, _, _, _ = se.evaluate_smc_strategy_signal(
+                df_m15, df_gold_m5, category="metals", symbol="XAUUSD", live_price=3780.0, is_already_closed=True, m1_ltf_override=False
+            )
+        self.assertEqual(sig_g, "NONE")
+
+    def test_atr_choch_disp_and_sweep_age_cap(self):
+        import smc_indicators as si
+
+        # 25 M5 bars with avg range = 25 pts -> min_choch_disp = 0.08 * 25 = 2.0 pts
+        rows = [{"open": 50500.0, "high": 50512.5, "low": 50487.5, "close": 50500.0} for _ in range(25)]
+        df = pd.DataFrame(rows)
+        # Swing low = 50472.0 at idx=12 (before sweep_idx=18); idx=22 closes 50471.0 (-1.0pt < 2.0pt disp) -> REJECT!
+        # Even if idx=23 later closes 50469.5, weak first-break CHoCH must abort immediately on idx=22.
+        df.loc[22, "close"] = 50471.0
+        df.loc[23, "close"] = 50469.5
+        with patch.object(si, "get_swing_points", return_value=([(50530.0, 10)], [(50472.0, 12)])):
+            ok_weak, _, _ = si.detect_choch_bos(df, sweep_idx=18, is_bullish=False)
+        self.assertFalse(ok_weak)
+
+        # Clean impulse first break at idx=23 (-2.5pt >= 2.0pt disp) -> PASS!
+        df_clean = pd.DataFrame(rows)
+        df_clean.loc[23, "close"] = 50469.5
+        with patch.object(si, "get_swing_points", return_value=([(50530.0, 10)], [(50472.0, 12)])):
+            ok_strong, lvl, b_idx = si.detect_choch_bos(df_clean, sweep_idx=18, is_bullish=False)
+        self.assertTrue(ok_strong)
+        self.assertAlmostEqual(lvl, 50472.0)
+        self.assertEqual(b_idx, 23)
+
+        # Stale swing previously closed above (stale_close_check=True) must NOT trigger buy sweep,
+        # while untouched 95-bar older swing with >= 0.04*ATR penetration CAN still sweep cleanly.
+        df_stale = pd.DataFrame([{"open": 50500.0, "high": 50512.0, "low": 50488.0, "close": 50500.0} for _ in range(95)])
+        df_stale.loc[10, "low"] = 50450.0  # prior trough
+        df_stale.loc[40, "close"] = 50565.0  # stale close above 50560
+        df_stale.loc[92, "high"] = 50570.0  # later wick above 50560
+        df_stale.loc[92, "close"] = 50550.0
+        with patch.object(si, "get_swing_points", return_value=([(50560.0, 12)], [(50450.0, 10)])):
+            _, buy_sw = si.detect_liquidity_sweep(df_stale, symbol="US30", category="indices", stale_close_check=True)
+        self.assertFalse(buy_sw[0])
+
+    def test_microstructure_blackout_windows(self):
+        import risk_safeguards as rs
+
+        # 08:15 UTC -> EU/London open drive blackout
+        b_ldn, _ = rs.is_market_microstructure_blackout("GER40", utc_now=datetime.datetime(2026, 12, 8, 8, 15, tzinfo=datetime.timezone.utc))
+        self.assertTrue(b_ldn)
+        # 14:20 UTC (EST) AND 13:35 UTC (Oct EDT = 09:35 ET) -> Blocked on US30/NAS100/XAUUSD, Allowed on GER40
+        for dt_ny in (
+            datetime.datetime(2026, 12, 8, 14, 20, tzinfo=datetime.timezone.utc),
+            datetime.datetime(2026, 10, 26, 13, 35, tzinfo=datetime.timezone.utc),
+        ):
+            self.assertTrue(rs.is_market_microstructure_blackout("US30", utc_now=dt_ny)[0])
+            self.assertTrue(rs.is_market_microstructure_blackout("XAUUSD", utc_now=dt_ny)[0])
+            self.assertFalse(rs.is_market_microstructure_blackout("GER40", utc_now=dt_ny)[0])
+        # Final 15m before Session 1 (10:50 UTC) & Session 2 (16:50 UTC) close -> Blocked
+        self.assertTrue(rs.is_market_microstructure_blackout("US30", utc_now=datetime.datetime(2026, 12, 8, 10, 50, tzinfo=datetime.timezone.utc))[0])
+        self.assertTrue(rs.is_market_microstructure_blackout("GER40", utc_now=datetime.datetime(2026, 12, 8, 16, 50, tzinfo=datetime.timezone.utc))[0])
+        # Core institutional sweet spot (09:15 UTC / 13:40 UTC) -> Allowed
+        self.assertFalse(rs.is_market_microstructure_blackout("US30", utc_now=datetime.datetime(2026, 12, 8, 9, 15, tzinfo=datetime.timezone.utc))[0])
+        self.assertFalse(rs.is_market_microstructure_blackout("GER40", utc_now=datetime.datetime(2026, 12, 8, 13, 40, tzinfo=datetime.timezone.utc))[0])
+
+    def test_signals_only_drawdown_halt_and_no_initial_balance_override(self):
+        import risk_safeguards as rs
+
+        # Today start_equity=$9,800 must NOT be overwritten upward to $10,000 db_initial_balance
+        fake_conn = unittest.mock.MagicMock()
+        fake_cur = fake_conn.cursor.return_value
+        fake_cur.fetchone.side_effect = [
+            (10000.0,),      # bot_state.initial_balance
+            (9800.0, 0.0),   # daily_metrics start_equity=$9,800
+        ]
+        with patch.object(rs, "get_broker_today_date", return_value=datetime.date(2026, 12, 8)), \
+             patch.object(rs, "resolve_active_login", return_value=530316), \
+             patch.object(rs, "get_connection", return_value=fake_conn):
+            se_eq = rs.get_or_create_daily_start_equity(9800.0)
+        self.assertAlmostEqual(se_eq, 9800.0)
+
+        # Flat $25,000 MT5 equity in Signals-Only with -$632.89 simulated daily loss (-2.53%) must BREACH 2.0% halt!
+        rs._PEAK_DAILY_DRAWDOWN_DATE = datetime.date(2026, 12, 8)
+        rs._PEAK_DAILY_DRAWDOWN_LOGIN = 649570
+        rs._PEAK_DAILY_DRAWDOWN_PCT = 0.0
+        with patch.object(rs, "get_or_create_daily_start_equity", return_value=25000.0), \
+             patch.object(rs, "resolve_active_login", return_value=649570), \
+             patch.object(rs, "get_broker_today_date", return_value=datetime.date(2026, 12, 8)), \
+             patch.object(rs, "get_signals_only_daily_realized_pnl", return_value=-632.89), \
+             patch.object(rs, "get_trades_count_today", return_value=0), \
+             patch.object(rs, "update_daily_metrics"):
+            breached, dd_pct, _ = rs.check_drawdown_limit(25000.0, include_signals_only=True)
+        self.assertTrue(breached)
+        self.assertGreater(dd_pct, 2.5)
+
+    def test_dynamic_r_multiple_be_trigger_and_hedging_single_tp1(self):
+        import execution_bot as eb
+
+        # Lot-floored XAUUSD (#1081): 0.05 lots * $9.35 SL = $46.75 actual risk -> 1.40R = $65.45 (< flat $72)!
+        pos = types.SimpleNamespace(ticket=5001, symbol="XAUUSD", type=0, volume=0.05, price_open=3780.0, sl=3770.65, profit=66.0)
+        modified = []
+        mock_info = types.SimpleNamespace(digits=2, volume_min=0.01, volume_step=0.01, trade_tick_size=0.01, trade_tick_value=1.0)
+        with patch.object(eb, "_get_ticket_role", return_value="SINGLE"), \
+             patch.object(eb.mt5, "symbol_info", return_value=mock_info), \
+             patch.object(eb, "estimate_sl_loss_usd", return_value=46.75), \
+             patch.object(eb, "send_discord_message"):
+            be_ok = eb.apply_pure_breakeven_guard(
+                [pos],
+                floating_profit=66.0,
+                peak_floating_profit=66.0,
+                modify_fn=lambda tid, s, sl: modified.append((tid, s, sl)) or True,
+                login_id=530316,
+            )
+        self.assertTrue(be_ok)
+        self.assertEqual(len(modified), 1)
+        self.assertAlmostEqual(modified[0][2], 3780.25)
+
+        # Hedging account JS_SMC_STRUCTURE fallback with lots >= 2*min_vol MUST also hydrate TP1 partial target
+        eb._NETTING_TP1_TARGETS.clear()
+        eb._HYDRATED_NETTING_TICKETS.clear()
+        pos_hedge_single = types.SimpleNamespace(ticket=9903, symbol="US30", volume=0.50, price_open=50400.0, type=1)
+        fake_conn = unittest.mock.MagicMock()
+        fake_conn.cursor.return_value.fetchone.return_value = ("US30", "SELL", 50400.0, "JS_SMC_STRUCTURE", 50250.0)
+        with patch.object(eb, "resolve_active_login", return_value=530316), \
+             patch.object(eb, "get_connection", return_value=fake_conn), \
+             patch.object(eb.mt5, "account_info", return_value=types.SimpleNamespace(margin_mode=2)), \
+             patch.object(eb.mt5, "symbol_info", return_value=mock_info):
+            added = eb.hydrate_netting_tp1_targets_from_db([pos_hedge_single], login_id=530316)
+        self.assertEqual(added, 1)
+        self.assertIn(9903, eb._NETTING_TP1_TARGETS)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
