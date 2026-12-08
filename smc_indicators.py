@@ -390,10 +390,14 @@ def detect_market_structure(df, symbol=None, category=None):
         return 'NEUTRAL'
 
     eq_tol = min_amp * 0.03
-    has_hh = (swing_highs[-1][0] - swing_highs[-2][0]) > eq_tol
-    has_hl = (swing_lows[-1][0] - swing_lows[-2][0]) > eq_tol
-    has_lh = (swing_highs[-2][0] - swing_highs[-1][0]) > eq_tol
-    has_ll = (swing_lows[-2][0] - swing_lows[-1][0]) > eq_tol
+    hh_mag = swing_highs[-1][0] - swing_highs[-2][0]
+    hl_mag = swing_lows[-1][0] - swing_lows[-2][0]
+    lh_mag = swing_highs[-2][0] - swing_highs[-1][0]
+    ll_mag = swing_lows[-2][0] - swing_lows[-1][0]
+    has_hh = hh_mag > eq_tol
+    has_hl = hl_mag > eq_tol
+    has_lh = lh_mag > eq_tol
+    has_ll = ll_mag > eq_tol
 
     curr_close = float(df['close'].iloc[-1])
     closes_arr = df['close'].values
@@ -420,6 +424,22 @@ def detect_market_structure(df, symbol=None, category=None):
         if last_bull_bos_idx > last_bear_bos_idx and curr_close > last_sh_val:
             return 'BULLISH'
         return 'BEARISH'
+    elif has_hh and has_ll:
+        # Broadening swings: prevent a sub-structural LL pullback (< min_amp) inside a strong HH rally from returning BEARISH,
+        # while preserving true sweep-and-dump BEARISH reversals (micro HH sweep < min_amp followed by >= min_amp breakdown).
+        if key_support is not None and curr_close < key_support:
+            return 'BEARISH'
+        if key_resistance is not None and curr_close > key_resistance:
+            return 'BULLISH'
+        if ll_mag < min_amp and hh_mag >= max(min_amp, ll_mag * 2.0):
+            return 'BULLISH' if (last_bull_bos_idx > last_bear_bos_idx and curr_close >= swing_highs[-2][0]) else 'NEUTRAL'
+        if hh_mag < min_amp and ll_mag >= min_amp and last_sl_idx > last_sh_idx:
+            return 'BEARISH'
+        if last_bear_bos_idx > last_bull_bos_idx and curr_close < last_sl_val:
+            return 'BEARISH'
+        if last_bull_bos_idx > last_bear_bos_idx and curr_close > last_sh_val:
+            return 'BULLISH'
+        return 'NEUTRAL'
     elif has_ll:
         if key_resistance is not None and curr_close > key_resistance:
             return 'BULLISH'

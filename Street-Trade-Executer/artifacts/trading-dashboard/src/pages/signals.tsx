@@ -169,6 +169,9 @@ export default function Signals() {
       if (sSt === "TP_HIT") {
         return <Badge variant="outline" className="bg-green-500/15 text-green-400 border-green-500/30 rounded-sm font-mono text-[9px] px-1 py-0 h-4">HIT 🎯</Badge>;
       }
+      if (sSt === "BE_HIT") {
+        return <Badge variant="outline" className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 rounded-sm font-mono text-[9px] px-1 py-0 h-4">BE 🛡️</Badge>;
+      }
       if (sSt === "SL_HIT") {
         return <Badge variant="outline" className="bg-red-500/15 text-red-400 border-red-500/30 rounded-sm font-mono text-[9px] px-1 py-0 h-4">SL ⛔</Badge>;
       }
@@ -221,7 +224,7 @@ export default function Signals() {
     const bufNote = isMetals ? "Sweep High/Low + $0.75 Buffer" : isIndices ? "Sweep High/Low + Structural Index Buffer" : "Sweep High/Low + Structural Pip Buffer";
     const actStr = isBuy ? "MARKET BUY 🟢" : "MARKET SELL 🔴";
     const sigSt = String(sig.signalStatus ?? "").toUpperCase();
-    const isClosedSim = sigSt === "TP_HIT" || sigSt === "SL_HIT";
+    const isClosedSim = sigSt === "TP_HIT" || sigSt === "SL_HIT" || sigSt === "BE_HIT";
     const isClosedReal = tradesList.length > 0 && tradesList[0].status === "CLOSED";
     const statusHeader = (isClosedReal || isClosedSim)
       ? `🏁 *[ POSITION CLOSED ]* 🏁`

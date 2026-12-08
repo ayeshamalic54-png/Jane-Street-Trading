@@ -47,7 +47,7 @@ from execution_bot import execute_three_part_trade, execute_three_part_hedge_tra
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
-from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login
+from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login
 
 if os.getenv("BOT_MT5_LOGIN"):
     set_active_bot_context(os.getenv("BOT_MT5_LOGIN"), os.getenv("BOT_MT5_LABEL"))
@@ -1640,7 +1640,11 @@ def _compute_signal_mode_profit(symbol_resolved: str, is_long: bool, lots: float
         sym_u = str(symbol_resolved or "").upper()
         if "XAU" in sym_u or "GOLD" in sym_u:
             return round(vol * signed_move * 100.0, 2)
-        if any(k in sym_u for k in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "US500", "SPX", "GER40", "GER30", "DAX", "DE40", "DE30")):
+        if "XAG" in sym_u or "SILVER" in sym_u:
+            return round(vol * signed_move * 5000.0, 2)
+        if any(k in sym_u for k in ("NAS100", "USTEC", "US100", "NDX")):
+            return round(vol * signed_move * 10.0, 2)
+        if any(k in sym_u for k in ("US30", "DJ30", "WS30", "DOW", "US500", "SPX", "GER40", "GER30", "DAX", "DE40", "DE30")):
             return round(vol * signed_move * 1.0, 2)
         if "JPY" in sym_u:
             return round(vol * signed_move * 1000.0, 2)
@@ -1648,10 +1652,113 @@ def _compute_signal_mode_profit(symbol_resolved: str, is_long: bool, lots: float
     except Exception:
         return 0.0
 
+def _simulate_signal_only_lifecycle(
+    sym_resolved: str,
+    is_long: bool,
+    lots_val: float,
+    entry_val: float,
+    sl_val: float,
+    tp1_val: float,
+    tp_val: float,
+    rates,
+    sig_open_utc: datetime.datetime,
+    tick,
+    be_trigger_usd: float,
+    is_be_enabled: bool,
+    be_buf: float,
+    digits: int,
+    can_split: bool,
+    lots_tp1: float,
+    lots_tp2: float,
+):
+    """
+    Replays M1 bars (then live tick) chronologically using Live execution's exact
+    TP1 (50% partial) + Breakeven lock + High-R BE protection ($72 10K / $180 25K).
+    Checks SL conservatively before TP/BE inside each M1 bar.
+    """
+    active_sl = float(sl_val)
+    tp1_booked = False
+    tp1_pnl_usd = 0.0
+    rem_lots = float(lots_val)
+    be_locked = False
+    be_sl_price = round((entry_val + be_buf) if is_long else (entry_val - be_buf), digits)
+
+    def _finish_at_sl():
+        leg2_pnl = _compute_signal_mode_profit(sym_resolved, is_long, rem_lots, entry_val, active_sl)
+        total_pnl = round(tp1_pnl_usd + leg2_pnl, 2)
+        if tp1_booked:
+            st = "TP_HIT" if total_pnl > 0.0 else "BE_HIT"
+            return st, active_sl, total_pnl, "Signals Mode — 50% TP1 Booked + Breakeven Exit"
+        if be_locked:
+            return "BE_HIT", active_sl, total_pnl, "Signals Mode — High-R Breakeven Lock"
+        return "SL_HIT", active_sl, total_pnl, "Signals Mode — Stop Loss (SL) Hit"
+
+    def _finish_at_tp2():
+        leg2_pnl = _compute_signal_mode_profit(sym_resolved, is_long, rem_lots, entry_val, tp_val)
+        total_pnl = round(tp1_pnl_usd + leg2_pnl, 2)
+        if tp1_booked:
+            return "TP_HIT", tp_val, total_pnl, "Signals Mode — TP1 Partial + Full TP2 Hit"
+        return "TP_HIT", tp_val, total_pnl, "Signals Mode — Take Profit (TP) Hit"
+
+    def _step_bar_or_tick(low_p: float, high_p: float):
+        nonlocal active_sl, tp1_booked, tp1_pnl_usd, rem_lots, be_locked
+        # 1. Conservative check: SL first
+        if (is_long and low_p <= active_sl) or ((not is_long) and high_p >= active_sl):
+            return _finish_at_sl()
+
+        # 2. TP1 50% Partial Close + Move remaining SL to Breakeven
+        if not tp1_booked and can_split and tp1_val > 0:
+            tp1_hit = (high_p >= tp1_val) if is_long else (low_p <= tp1_val)
+            if tp1_hit:
+                tp1_booked = True
+                tp1_pnl_usd = _compute_signal_mode_profit(sym_resolved, is_long, lots_tp1, entry_val, tp1_val)
+                rem_lots = lots_tp2
+                if is_be_enabled:
+                    be_locked = True
+                    active_sl = be_sl_price
+
+        # 3. Unsplit SINGLE fallback High-R Breakeven Lock ($72 10K / $180 25K)
+        if not tp1_booked and not be_locked and is_be_enabled and be_trigger_usd > 0:
+            fav_px = high_p if is_long else low_p
+            fav_pnl = _compute_signal_mode_profit(sym_resolved, is_long, lots_val, entry_val, fav_px)
+            if fav_pnl >= be_trigger_usd:
+                be_locked = True
+                active_sl = be_sl_price
+
+        # 4. Full TP2 Runner Exit
+        if (is_long and high_p >= tp_val) or ((not is_long) and low_p <= tp_val):
+            return _finish_at_tp2()
+        return None
+
+    if rates is not None and len(rates) > 0:
+        for bar in rates:
+            bar_utc = mt5_epoch_to_utc_naive(bar["time"], sym_resolved)
+            if bar_utc <= sig_open_utc:
+                continue
+            res = _step_bar_or_tick(float(bar["low"]), float(bar["high"]))
+            if res is not None:
+                return res
+
+    if tick:
+        mkt_px = float(tick.bid if is_long else tick.ask)
+        if mkt_px > 0:
+            res = _step_bar_or_tick(mkt_px, mkt_px)
+            if res is not None:
+                return res
+            age_hours = (utc_now_naive() - sig_open_utc).total_seconds() / 3600.0
+            if age_hours >= 24.0:
+                leg2_pnl = _compute_signal_mode_profit(sym_resolved, is_long, rem_lots, entry_val, mkt_px)
+                total_pnl = round(tp1_pnl_usd + leg2_pnl, 2)
+                st = "TP_HIT" if total_pnl > 0.0 else ("BE_HIT" if be_locked else "SL_HIT")
+                return st, mkt_px, total_pnl, "Signals Mode — 24h Expiry Mark-to-Market"
+
+    return None, None, None, None
+
+
 def monitor_open_signal_only_trades():
     """
     Tracks active Signals-Only alerts against live MT5 M1 candles & ticks scoped to this account
-    so when TP or SL hits, the Signals Page updates (HIT/SL + simulated PnL) and Discord receives a Close Signal notification.
+    with Live TP1 Partial + Pure Breakeven parity so Dashboard & Cooldown match real MT5 behavior.
     """
     try:
         if not ensure_mt5_connected():
@@ -1659,7 +1766,11 @@ def monitor_open_signal_only_trades():
         login_val = resolve_active_login()
         risk_prof = get_account_risk_profile(login_val)
         acct_scale = float(risk_prof["scale"])
-        open_sigs = get_open_signal_only_trades(lookback_hours=48, login_id=login_val)
+        be_trigger_base = float(risk_prof["be_trigger_usd"])
+        import risk_safeguards
+        is_be_enabled = bool(getattr(risk_safeguards, "BREAKEVEN_GUARD_ENABLED", True))
+
+        open_sigs = get_open_signal_only_trades(lookback_hours=48, login_id=login_val, include_tp1=True)
         if not open_sigs:
             return
 
@@ -1675,7 +1786,7 @@ def monitor_open_signal_only_trades():
         cur.close()
         conn.close()
 
-        for sig_id, sig_ts, symbol_a, action, entry_p, price_a, sl_p, tp_p, sig_lots, exec_mode in open_sigs:
+        for sig_id, sig_ts, symbol_a, action, entry_p, price_a, sl_p, tp_p, sig_lots, exec_mode, sig_tp1 in open_sigs:
             if int(sig_id) in executed_ids:
                 close_signal_only_trade(sig_id, "EXECUTED")
                 continue
@@ -1696,58 +1807,62 @@ def monitor_open_signal_only_trades():
             lots_val = float(sig_lots) if sig_lots is not None and float(sig_lots) > 0 else round((0.07 if cat == "metals" else (0.60 if cat == "indices" else 0.51)) * acct_scale, 2)
             sig_open_utc = sig_ts.replace(tzinfo=None) if hasattr(sig_ts, "tzinfo") and sig_ts.tzinfo else sig_ts
 
-            exit_status = None
-            exit_px = None
-            exit_reason = None
+            info_a = mt5.symbol_info(sym_resolved) if mt5 else None
+            digits = int(info_a.digits) if (info_a and getattr(info_a, "digits", None) is not None) else (2 if cat in ("metals", "indices") else 5)
+            min_vol = float(getattr(info_a, "volume_min", 0.01) or 0.01) if info_a else 0.01
+            vol_step = float(getattr(info_a, "volume_step", 0.01) or 0.01) if info_a else 0.01
+            step_s = f"{vol_step:.8f}".rstrip("0")
+            step_dec = len(step_s.split(".")[1]) if "." in step_s else 0
+            lots_tp1 = round(math.ceil((lots_val * 0.5) / vol_step - 1e-9) * vol_step, step_dec)
+            lots_tp2 = round(lots_val - lots_tp1, step_dec)
 
-            # 1. Inspect chronological M1 bars strictly after signal timestamp to catch fast intra-minute TP/SL fills
+            asset_prof = get_smc_asset_profile(symbol=sym_resolved, category=cat, ref_price=entry_val)
+            be_buf = float(asset_prof.get("be_buffer", 0.25 if cat == "metals" else (2.15 if cat == "indices" else 0.00020)))
+            is_mi = (cat in ("metals", "indices") or "XAU" in symbol_a.upper() or "XAG" in symbol_a.upper())
+            eff_be_trigger = max(be_trigger_base, round(72.0 * acct_scale, 2)) if is_mi else be_trigger_base
+
+            tp1_val = float(sig_tp1) if (sig_tp1 is not None and float(sig_tp1) > 0) else (
+                entry_val + (abs(tp_val - entry_val) * 0.60) if is_long else entry_val - (abs(tp_val - entry_val) * 0.60)
+            )
+            min_sep = float(asset_prof.get("min_dist", 0.01))
+            can_split = (
+                tp1_val > 0
+                and abs(tp_val - tp1_val) > min_sep
+                and ((is_long and entry_val < tp1_val < tp_val) or ((not is_long) and tp_val < tp1_val < entry_val))
+                and lots_tp1 >= min_vol
+                and lots_tp2 >= min_vol
+            )
+
             rates = mt5.copy_rates_from_pos(sym_resolved, mt5.TIMEFRAME_M1, 0, 1440)
-            if rates is not None and len(rates) > 0:
-                for bar in rates:
-                    bar_utc = mt5_epoch_to_utc_naive(bar["time"], sym_resolved)
-                    if bar_utc <= sig_open_utc:
-                        continue
-                    b_high = float(bar["high"])
-                    b_low = float(bar["low"])
-                    if is_long:
-                        if b_low <= sl_val:
-                            exit_status, exit_px, exit_reason = "SL_HIT", sl_val, "Signals Mode — Stop Loss (SL) Hit"
-                            break
-                        if b_high >= tp_val:
-                            exit_status, exit_px, exit_reason = "TP_HIT", tp_val, "Signals Mode — Take Profit (TP) Hit"
-                            break
-                    else:
-                        if b_high >= sl_val:
-                            exit_status, exit_px, exit_reason = "SL_HIT", sl_val, "Signals Mode — Stop Loss (SL) Hit"
-                            break
-                        if b_low <= tp_val:
-                            exit_status, exit_px, exit_reason = "TP_HIT", tp_val, "Signals Mode — Take Profit (TP) Hit"
-                            break
+            tick = mt5.symbol_info_tick(sym_resolved)
 
-            # 2. Check current live MT5 bid/ask tick
-            if exit_status is None:
-                tick = mt5.symbol_info_tick(sym_resolved)
-                if tick:
-                    mkt_px = float(tick.bid if is_long else tick.ask)
-                    if mkt_px > 0:
-                        if is_long:
-                            if mkt_px <= sl_val:
-                                exit_status, exit_px, exit_reason = "SL_HIT", sl_val, "Signals Mode — Stop Loss (SL) Hit"
-                            elif mkt_px >= tp_val:
-                                exit_status, exit_px, exit_reason = "TP_HIT", tp_val, "Signals Mode — Take Profit (TP) Hit"
-                        else:
-                            if mkt_px >= sl_val:
-                                exit_status, exit_px, exit_reason = "SL_HIT", sl_val, "Signals Mode — Stop Loss (SL) Hit"
-                            elif mkt_px <= tp_val:
-                                exit_status, exit_px, exit_reason = "TP_HIT", tp_val, "Signals Mode — Take Profit (TP) Hit"
+            exit_status, exit_px, sim_pnl, exit_reason = _simulate_signal_only_lifecycle(
+                sym_resolved=sym_resolved,
+                is_long=is_long,
+                lots_val=lots_val,
+                entry_val=entry_val,
+                sl_val=sl_val,
+                tp1_val=tp1_val,
+                tp_val=tp_val,
+                rates=rates,
+                sig_open_utc=sig_open_utc,
+                tick=tick,
+                be_trigger_usd=eff_be_trigger,
+                is_be_enabled=is_be_enabled,
+                be_buf=be_buf,
+                digits=digits,
+                can_split=can_split,
+                lots_tp1=lots_tp1,
+                lots_tp2=lots_tp2,
+            )
 
             if exit_status and exit_px is not None:
-                sim_pnl = _compute_signal_mode_profit(sym_resolved, is_long, lots_val, entry_val, exit_px)
                 if close_signal_only_trade(sig_id, exit_status, close_price=exit_px, simulated_profit=sim_pnl):
+                    set_pair_cooldown(symbol_a, symbol_a, cooldown_seconds=(2700 if exit_status == "SL_HIT" else 600))
                     side_lbl = "BUY" if is_long else "SELL"
                     logger.info(
                         f"🏁 [SIGNAL MODE CLOSED #{sig_id}] {symbol_a} ({side_lbl}) {exit_status} | "
-                        f"Entry: {entry_val} -> Exit: {exit_px} | Sim PnL: ${sim_pnl:+.2f} USD"
+                        f"Entry: {entry_val} -> Exit: {exit_px} | Sim PnL: ${sim_pnl:+.2f} USD ({exit_reason})"
                     )
                     send_discord_trade_closed_notification(
                         symbol=symbol_a,
@@ -2012,10 +2127,10 @@ def _get_correlated_base_symbols(symbol: str) -> tuple:
 
 def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
     """
-    Post-trade cooldown guard:
-    - 10-minute cooldown after ANY trade close on the same symbol.
+    Post-trade cooldown guard (enforced identically for BOTH Live trades AND Signals-Only outcomes):
+    - 10-minute cooldown after ANY trade/signal close on the same symbol.
     - Strict 45-minute Post-SL Loss Cooldown across the same asset AND its correlated cluster
-      (e.g. NAS100 SL loss locks NAS100 + US30 + US500 for 45 mins to stop Holiday/London whipsaws).
+      (e.g. NAS100 SL loss locks NAS100 + US30 + US500 for 45 mins to stop whipsaws).
     Returns: (in_cooldown: bool, reason: str)
     """
     pair_key = f"{symbol_a.upper().split('.')[0]}/{symbol_b.upper().split('.')[0]}"
@@ -2027,6 +2142,7 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
         base_a = str(symbol_a or "").upper().split(".")[0]
         base_b = str(symbol_b or "").upper().split(".")[0]
         cluster_bases = set(_get_correlated_base_symbols(base_a)) | {base_a, base_b}
+        login_val = resolve_active_login()
 
         conn = get_connection()
         cur = conn.cursor()
@@ -2034,16 +2150,29 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
         ten_mins_ago = now_utc - datetime.timedelta(minutes=10)
         loss_window = now_utc - datetime.timedelta(minutes=45)
 
-        cur.execute(
-            """
-            SELECT symbol, profit, close_time, entry_time, status
-            FROM trades
-            WHERE (entry_time >= %s OR close_time >= %s)
-            ORDER BY COALESCE(close_time, entry_time) DESC
-            LIMIT 20
-            """,
-            (loss_window, loss_window),
-        )
+        if login_val > 0:
+            cur.execute(
+                """
+                SELECT symbol, profit, close_time, entry_time, status
+                FROM trades
+                WHERE mt5_login = %s
+                  AND (entry_time >= %s OR close_time >= %s)
+                ORDER BY COALESCE(close_time, entry_time) DESC
+                LIMIT 20
+                """,
+                (login_val, loss_window, loss_window),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT symbol, profit, close_time, entry_time, status
+                FROM trades
+                WHERE (entry_time >= %s OR close_time >= %s)
+                ORDER BY COALESCE(close_time, entry_time) DESC
+                LIMIT 20
+                """,
+                (loss_window, loss_window),
+            )
         recent_rows = cur.fetchall()
         cur.close()
         conn.close()
@@ -2061,6 +2190,24 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
             if (tr_base == base_a or tr_base == base_b) and ref_time >= ten_mins_ago:
                 rem10 = max(1, int(round(10.0 - mins_ago)))
                 return True, f"10m Same-Asset Cooldown ({tr_base}, {rem10}m remaining)"
+
+        # Also enforce Post-SL / Post-Close cooldown on closed Signals-Only outcomes for this account
+        sig_rows = get_recent_closed_signal_outcomes(window_minutes=45, login_id=login_val)
+        for s_sym, s_st, s_pnl, s_closed_t, s_ts in sig_rows:
+            s_base = str(s_sym or "").upper().split(".")[0]
+            ref_time = s_closed_t or s_ts
+            if ref_time is None:
+                continue
+            ref_naive = ref_time.replace(tzinfo=None) if getattr(ref_time, "tzinfo", None) else ref_time
+            mins_ago = max(0.0, (now_utc - ref_naive).total_seconds() / 60.0)
+            st_u = str(s_st or "").upper()
+            is_sig_loss = (st_u == "SL_HIT") or (s_pnl is not None and float(s_pnl) <= -5.0)
+            if is_sig_loss and any(cb in s_base or s_base == cb for cb in cluster_bases) and mins_ago < 45.0:
+                rem = max(1, int(round(45.0 - mins_ago)))
+                return True, f"45m Signal Post-SL Lock ({s_base}, {rem}m remaining)"
+            if (s_base == base_a or s_base == base_b) and ref_naive >= ten_mins_ago:
+                rem10 = max(1, int(round(10.0 - mins_ago)))
+                return True, f"10m Same-Asset Signal Cooldown ({s_base}, {rem10}m remaining)"
 
         return False, ""
     except Exception:
@@ -3855,7 +4002,10 @@ def main():
                     COOLDOWN_DIRECTIONS[pk] = None
                     cooldown_dir = None
 
-                active_pairs_cnt, active_pairs_set, active_symbols_set = get_active_pairs_and_symbols()
+                active_pairs_cnt, active_pairs_set, active_symbols_set = get_active_pairs_and_symbols(
+                    include_signal_only=(not AUTO_EXECUTE),
+                    login_id=current_login,
+                )
 
                 
                 base_a_check = s_a_resolved.upper().split('.')[0]
@@ -3895,14 +4045,33 @@ def main():
                         cand_cat_b = get_symbol_category(s_b_resolved)
                         if (cand_cat_a == "crypto" or is_spread_valid(s_a_resolved)):
                             cand_candle_time = str(df_m5.iloc[-2]['time']) if (df_m5 is not None and not df_m5.empty) else str(datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+                            cand_is_long = (action == "BUY_SPREAD")
+                            cand_exec_entry = float(tick_a_scan.ask if cand_is_long else tick_a_scan.bid) if tick_a_scan else float(p_a)
+                            cand_sl_d = float(smc_sl_dist or 0.0)
+                            if smc_sl is not None and float(smc_sl) > 0 and cand_exec_entry > 0:
+                                cand_sl_d = (cand_exec_entry - float(smc_sl)) if cand_is_long else (float(smc_sl) - cand_exec_entry)
+                            cand_max_cap = float(asset_prof.get("max_sl_cap", 999999.0))
+                            if cand_cat_a != "crypto" and (cand_sl_d <= 0 or cand_sl_d > cand_max_cap + 1e-6):
+                                disc_msg = f"POST-TICK SL CAP GUARD (Live spread pushed SL to {cand_sl_d:.2f} > {cand_max_cap:.2f} Cap)"
+                                logger.info(f"🛑 [POST-TICK SL CAP] Skipping {s_a_resolved} ({action}): {disc_msg}")
+                                try:
+                                    send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=cand_exec_entry)
+                                except Exception:
+                                    pass
+                                continue
+
+                            cand_rrr = (abs(float(smc_tp) - cand_exec_entry) / cand_sl_d) if (smc_tp and cand_sl_d > 0) else 2.0
+                            if cand_cat_a != "crypto" and cand_rrr < 1.40:
+                                disc_msg = f"POST-TICK R:R GUARD (Live spread compressed R:R to {cand_rrr:.2f} < 1.40)"
+                                logger.info(f"🛑 [POST-TICK R:R GUARD] Skipping {s_a_resolved} ({action}): {disc_msg}")
+                                continue
+
                             smc_quality_val = 50.0
                             try:
                                 if "Quality:" in str(smc_reason):
                                     smc_quality_val = float(str(smc_reason).split("Quality:", 1)[1].split("|")[0].strip())
                             except Exception:
                                 smc_quality_val = 50.0
-                            cand_sl_d = float(smc_sl_dist or 0.0)
-                            cand_rrr = (abs(float(smc_tp) - float(p_a)) / cand_sl_d) if (smc_tp and cand_sl_d > 0) else 2.0
                             cand_composite = round(
                                 (0.55 * smc_quality_val)
                                 + (0.25 * float(win_rate or 50.0))
@@ -3926,7 +4095,8 @@ def main():
                                 "price_b": p_b,
                                 "smc_sl": smc_sl,
                                 "smc_tp": smc_tp,
-                                "smc_sl_dist": smc_sl_dist,
+                                "smc_sl_dist": cand_sl_d,
+                                "reason": smc_reason,
                                 "execution_mode": ("M1_LTF" if "M1 LTF" in str(smc_reason) else "M5_SMC"),
                                 "candle_time": cand_candle_time
                             })
@@ -3951,7 +4121,10 @@ def main():
             # ── 5. ALGO TRADING & AUTO-EXECUTION ──
             trades_today = get_trades_count_today()
             is_trade_limit_ok = (not RISK_LIMITS_ENABLED) or is_demo or (trades_today < MAX_DAILY_TRADES)
-            active_pairs_cnt, active_pairs_set, active_symbols_set = get_active_pairs_and_symbols()
+            active_pairs_cnt, active_pairs_set, active_symbols_set = get_active_pairs_and_symbols(
+                include_signal_only=(not AUTO_EXECUTE),
+                login_id=current_login,
+            )
             
             from risk_safeguards import is_session_time_allowed
             import risk_safeguards
@@ -4077,7 +4250,6 @@ def main():
                     else:
                         tp_dist = get_tp_distance(S_A, best_sig["price_a"], TP_PIPS)
                     
-                    COOLDOWN_DIRECTIONS[current_pair_context] = best_action
                     is_long = (best_action == "BUY_SPREAD")
                     
                     try:
@@ -4087,12 +4259,17 @@ def main():
                         entry_a = best_sig["tick_a"].ask if is_long else best_sig["tick_a"].bid
                         entry_b = best_sig["tick_b"].bid if is_long else best_sig["tick_b"].ask
 
-                        # Keep structural SL strictly anchored beyond sweep wick + buffer (never invent a fake SL if crossed)
+                        # Keep structural SL strictly anchored beyond sweep wick + buffer and re-enforce live cap before logging/execution
                         if best_sig.get("smc_sl") is not None and float(best_sig["smc_sl"]) > 0:
                             sl_a = float(best_sig["smc_sl"])
                             sl_dist = (entry_a - sl_a) if is_long else (sl_a - entry_a)
                         else:
                             sl_a = entry_a - sl_dist if is_long else entry_a + sl_dist
+
+                        exec_prof_chk = get_smc_asset_profile(symbol=S_A_resolved, category=best_cat_a, ref_price=entry_a)
+                        if best_cat_a != "crypto" and (sl_dist <= 0 or sl_dist > float(exec_prof_chk["max_sl_cap"]) + 1e-6):
+                            logger.warning(f"🛑 [POST-TICK SL CAP GUARD] {S_A_resolved} ({best_action}) SL dist {sl_dist:.2f} invalid or exceeds cap {float(exec_prof_chk['max_sl_cap']):.2f}. Skipping signal.")
+                            continue
 
                         # Condition 9: Pure SMC/ICT M15 Dual Structural Take Profit Targets (TP1 Partial + TP2 Runner)
                         if best_sig.get("smc_tp") and best_sig["smc_tp"] is not None:
@@ -4105,6 +4282,10 @@ def main():
                             tp_dist = 2.5 * sl_dist
                             tp1_val = entry_a + (1.85 * sl_dist) if is_long else entry_a - (1.85 * sl_dist)
                             tp2_val = entry_a + tp_dist if is_long else entry_a - tp_dist
+
+                        if best_cat_a != "crypto" and (tp_dist <= 0 or (tp_dist / sl_dist) < 1.40):
+                            logger.warning(f"🛑 [POST-TICK R:R GUARD] {S_A_resolved} ({best_action}) compressed R:R {(tp_dist / sl_dist) if sl_dist > 0 else 0:.2f} < 1.40. Skipping signal.")
+                            continue
 
                         info_pip_a = mt5.symbol_info(S_A_resolved)
                         pt_a = info_pip_a.point if info_pip_a else 0.0001
@@ -4129,6 +4310,8 @@ def main():
                         if (best_cat_a in ("metals", "indices") or "XAU" in S_A.upper() or "XAG" in S_A.upper()) and (sl_dist <= 0 or actual_lots_a <= 0):
                             logger.warning(f"🛑 [MAX ${dyn_max_risk_usd:.0f} RISK GUARD] {acct_exec_prof['banner']} Skipping {S_A_resolved} ({best_action}) — SL dist={sl_dist:.2f} invalid or broker min_vol exceeds ${dyn_max_risk_usd:.2f} cap.")
                             continue
+
+                        COOLDOWN_DIRECTIONS[current_pair_context] = best_action
                         
                         lots_b = get_hedge_quantity(S_A, S_B, actual_lots_a, best_sig["beta"], best_cat_a, best_cat_b)
                         
@@ -4150,6 +4333,7 @@ def main():
                                 best_action,
                                 entry_price=entry_a,
                                 sl=sl_a,
+                                tp1=tp1_val,
                                 tp=tp2_val,
                                 signal_lots=actual_lots_a,
                                 execution_mode=sig_exec_mode,

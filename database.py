@@ -319,6 +319,7 @@ def initialize_database():
         ALTER TABLE trades ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS entry_price NUMERIC(15, 5) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS sl NUMERIC(15, 5) DEFAULT NULL;
+        ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1 NUMERIC(15, 5) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp NUMERIC(15, 5) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS signal_lots NUMERIC(10, 2) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS execution_mode VARCHAR(20) DEFAULT NULL;
@@ -1066,20 +1067,39 @@ def purge_symbol_telemetry(symbol: str, symbol_pair: str = None, login_id=None):
         if conn:
             conn.close()
 
-def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price=None, sl=None, tp=None, signal_lots=None, execution_mode=None, signal_status=None, mt5_login=None, account_label=None, login_id=None):
+_SIGNALS_TP1_VERIFIED = False
+
+def _ensure_signals_tp1_column(conn):
+    global _SIGNALS_TP1_VERIFIED
+    if _SIGNALS_TP1_VERIFIED:
+        return
+    try:
+        cur = conn.cursor()
+        cur.execute("ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1 NUMERIC(15, 5) DEFAULT NULL;")
+        conn.commit()
+        cur.close()
+        _SIGNALS_TP1_VERIFIED = True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price=None, sl=None, tp=None, signal_lots=None, execution_mode=None, signal_status=None, mt5_login=None, account_label=None, login_id=None, tp1=None):
     """Logs a generated signal tagged with its owning mt5_login and account_label. Returns signal ID."""
     target_login = mt5_login if mt5_login is not None else login_id
     login_val, resolved_lbl, _, _ = get_account_branding(target_login)
     eff_login = login_val if login_val > 0 else None
     eff_lbl = account_label or (resolved_lbl if eff_login else None)
     query = """
-        INSERT INTO signals (symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price, sl, tp, signal_lots, execution_mode, signal_status, mt5_login, account_label)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO signals (symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, action, entry_price, sl, tp1, tp, signal_lots, execution_mode, signal_status, mt5_login, account_label)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id
     """
     conn = None
     try:
         conn = get_connection()
+        _ensure_signals_tp1_column(conn)
         cur = conn.cursor()
         cur.execute(query, (
             symbol_a, symbol_b,
@@ -1089,6 +1109,7 @@ def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, 
             action,
             float(entry_price) if entry_price is not None else float(price_a),
             float(sl) if sl is not None else None,
+            float(tp1) if tp1 is not None else None,
             float(tp) if tp is not None else None,
             float(signal_lots) if signal_lots is not None else None,
             str(execution_mode) if execution_mode else None,
@@ -1109,16 +1130,18 @@ def log_signal(symbol_a, symbol_b, price_a, price_b, beta, alpha, z_score, obi, 
             conn.close()
     return None
 
-def get_open_signal_only_trades(lookback_hours=48, login_id=None):
+def get_open_signal_only_trades(lookback_hours=48, login_id=None, include_tp1=False):
     """Fetches Signal-Only entries awaiting SL/TP resolution scoped cleanly to login_id."""
     login_val = resolve_active_login(login_id)
     conn = None
     try:
         conn = get_connection()
+        _ensure_signals_tp1_column(conn)
         cur = conn.cursor()
+        tp1_col = ", tp1" if include_tp1 else ""
         if login_val > 0:
-            cur.execute("""
-                SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode
+            cur.execute(f"""
+                SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode{tp1_col}
                 FROM signals
                 WHERE signal_status = 'OPEN'
                   AND sl IS NOT NULL
@@ -1128,8 +1151,8 @@ def get_open_signal_only_trades(lookback_hours=48, login_id=None):
                 ORDER BY timestamp ASC
             """, (login_val, str(int(lookback_hours))))
         else:
-            cur.execute("""
-                SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode
+            cur.execute(f"""
+                SELECT id, timestamp, symbol_a, action, entry_price, price_a, sl, tp, signal_lots, execution_mode{tp1_col}
                 FROM signals
                 WHERE signal_status = 'OPEN'
                   AND sl IS NOT NULL
@@ -1142,6 +1165,85 @@ def get_open_signal_only_trades(lookback_hours=48, login_id=None):
         return rows
     except Exception as e:
         print(f"Error loading open signal-only trades: {e}")
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+def get_active_signal_only_symbols(lookback_hours=24, login_id=None):
+    """
+    Returns base symbols currently OPEN in Signal-Only tracking (non-crypto, unexecuted on MT5)
+    so Signals-Only Mode enforces the same Single-Trade Concurrency Lock as Live execution.
+    """
+    login_val = resolve_active_login(login_id)
+    conn = None
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        if login_val > 0:
+            cur.execute("""
+                SELECT DISTINCT UPPER(SPLIT_PART(symbol_a, '.', 1))
+                FROM signals s
+                WHERE s.signal_status = 'OPEN'
+                  AND s.mt5_login = %s
+                  AND s.timestamp >= (CURRENT_TIMESTAMP - (%s || ' hours')::INTERVAL)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM trades t WHERE t.signal_id = s.id AND t.mt5_login = %s
+                  )
+            """, (login_val, str(int(lookback_hours)), login_val))
+        else:
+            cur.execute("""
+                SELECT DISTINCT UPPER(SPLIT_PART(symbol_a, '.', 1))
+                FROM signals s
+                WHERE s.signal_status = 'OPEN'
+                  AND s.timestamp >= (CURRENT_TIMESTAMP - (%s || ' hours')::INTERVAL)
+                  AND NOT EXISTS (SELECT 1 FROM trades t WHERE t.signal_id = s.id)
+            """, (str(int(lookback_hours)),))
+        syms = {
+            str(r[0]).strip().upper()
+            for r in cur.fetchall()
+            if r and r[0] and not any(c in str(r[0]).upper() for c in ("BTC", "ETH", "SOL", "BNB", "XRP", "USDT"))
+        }
+        cur.close()
+        return syms
+    except Exception as e:
+        print(f"Error loading active Signal-Only symbols: {e}")
+        return set()
+    finally:
+        if conn:
+            conn.close()
+
+def get_recent_closed_signal_outcomes(window_minutes=45, login_id=None):
+    """Fetches recently closed Signals-Only outcomes for Post-SL / Post-Close cooldown enforcement."""
+    login_val = resolve_active_login(login_id)
+    conn = None
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        if login_val > 0:
+            cur.execute("""
+                SELECT symbol_a, signal_status, simulated_profit, closed_at, timestamp
+                FROM signals
+                WHERE mt5_login = %s
+                  AND signal_status IN ('SL_HIT', 'TP_HIT', 'BE_HIT')
+                  AND COALESCE(closed_at, timestamp) >= (CURRENT_TIMESTAMP - (%s || ' minutes')::INTERVAL)
+                ORDER BY COALESCE(closed_at, timestamp) DESC
+                LIMIT 20
+            """, (login_val, str(int(window_minutes))))
+        else:
+            cur.execute("""
+                SELECT symbol_a, signal_status, simulated_profit, closed_at, timestamp
+                FROM signals
+                WHERE signal_status IN ('SL_HIT', 'TP_HIT', 'BE_HIT')
+                  AND COALESCE(closed_at, timestamp) >= (CURRENT_TIMESTAMP - (%s || ' minutes')::INTERVAL)
+                ORDER BY COALESCE(closed_at, timestamp) DESC
+                LIMIT 20
+            """, (str(int(window_minutes)),))
+        rows = cur.fetchall()
+        cur.close()
+        return rows
+    except Exception as e:
+        print(f"Error loading recent closed signals: {e}")
         return []
     finally:
         if conn:

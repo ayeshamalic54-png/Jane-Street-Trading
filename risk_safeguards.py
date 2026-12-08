@@ -2,7 +2,7 @@ import MetaTrader5 as mt5
 import datetime
 import logging
 import time
-from database import update_daily_metrics, get_connection, resolve_active_login, get_account_branding
+from database import update_daily_metrics, get_connection, resolve_active_login, get_account_branding, get_active_signal_only_symbols
 
 logger = logging.getLogger("SMC_Forex_Bot")
 
@@ -488,17 +488,17 @@ def is_spread_valid(symbol):
         price = (tick.bid + tick.ask) / 2.0
         max_spread = (price * 0.001) / pip_size
     elif any(x in s for x in ["XAU", "XPT", "XPD", "PLAT", "PALL"]):
-        max_spread = 60.0  # Prop firm spread threshold for Gold ($0.60 spread)
+        max_spread = 1.20  # Prop firm spread threshold for Gold ($1.20 max vs $60 typo at pip_size=1.0)
     elif "XAG" in s:
-        max_spread = 80.0
+        max_spread = 1.20  # $0.12 max Silver spread at pip_size=0.1 (was $8.00 typo)
     elif any(x in s for x in ["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"]):
         max_spread = 30.0
     elif any(x in s for x in ["US30", "DJ30", "WS30", "DOW", "DJI"]):
-        max_spread = 15.0  # Institutional US30 spread guard (15 pts max)
+        max_spread = 10.0  # Institutional US30 spread guard (10 pts max)
     elif any(x in s for x in ["NAS100", "USTEC", "US100", "NDX", "NQ"]):
-        max_spread = 10.0  # Institutional NAS100 spread guard (10 pts max)
+        max_spread = 8.0   # Institutional NAS100 spread guard (8 pts max)
     elif any(x in s for x in ["US500", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX"]):
-        max_spread = 12.0
+        max_spread = 8.0
         
     if spread_pips > max_spread:
         logger.warning(f"Spread for {symbol} is too wide: {spread_pips:.1f} pips (Max: {max_spread:.1f} pips)")
@@ -514,10 +514,11 @@ MAX_CONCURRENT_TRADES = 1
 
 
 
-def get_active_pairs_and_symbols():
+def get_active_pairs_and_symbols(include_signal_only=False, login_id=None):
     """
     Returns (active_pairs_count, active_pairs_set, active_symbols_set).
-    Strictly enforces single trade concurrency limit across all MT5 open positions & pending orders.
+    Strictly enforces single trade concurrency limit across all MT5 open positions & pending orders,
+    and (when include_signal_only=True in Signals-Only mode) active simulated OPEN signals.
     """
     active_pairs = set()
     active_symbols = set()
@@ -547,7 +548,13 @@ def get_active_pairs_and_symbols():
                 if ord_sym:
                     active_symbols.add(ord_sym)
 
-        # If MT5 has ANY active open position or pending order, active_pairs_count MUST be at least 1!
+        if include_signal_only:
+            sig_syms = get_active_signal_only_symbols(lookback_hours=24, login_id=login_id)
+            if sig_syms:
+                raw_positions_count += len(sig_syms)
+                active_symbols.update(sig_syms)
+
+        # If MT5 (or Signals-Only tracker when enabled) has ANY active trade/signal, count MUST be at least 1!
         pairs_count = len(active_pairs) if active_pairs else (1 if raw_positions_count > 0 else 0)
     except Exception as e:
         logger.error(f"Error fetching active pairs and symbols: {e}")
