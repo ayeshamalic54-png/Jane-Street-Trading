@@ -345,6 +345,103 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertEqual(len(mock_ms.call_args_list[0][0][0]), 30)
         self.assertEqual(len(mock_ms.call_args_list[1][0][0]), 30)
 
+    def test_h1_countertrend_block_and_closed_bar_slicing(self):
+        import smc_strategy_engine as se
+
+        # Build 65 bearish H1 bars sloping down so Close < EMA20 < EMA50 < EMA200
+        closes_dn = [51000.0 - i * 10.0 for i in range(65)]
+        df_h1_dn = pd.DataFrame({
+            "open": [c + 4.0 for c in closes_dn],
+            "high": [c + 12.0 for c in closes_dn],
+            "low": [c - 12.0 for c in closes_dn],
+            "close": closes_dn,
+        })
+        # Append huge bullish unclosed forming bar that should be ignored when is_already_closed=False
+        df_h1_live = pd.concat([
+            df_h1_dn,
+            pd.DataFrame({"open": [50360.0], "high": [53000.0], "low": [50350.0], "close": [52900.0]}),
+        ], ignore_index=True)
+
+        with patch.object(se, "detect_market_structure", return_value="BEARISH"):
+            blk_closed, msg_closed = se._is_h1_countertrend_blocked("BUY", df_h1_dn, is_already_closed=True, symbol="US30", category="indices")
+            blk_live, _ = se._is_h1_countertrend_blocked("BUY", df_h1_live, is_already_closed=False, symbol="US30", category="indices")
+            blk_sell, _ = se._is_h1_countertrend_blocked("SELL", df_h1_dn, is_already_closed=True, symbol="US30", category="indices")
+
+        self.assertTrue(blk_closed)
+        self.assertIn("Downtrend", msg_closed)
+        self.assertTrue(blk_live)
+        self.assertFalse(blk_sell)
+
+    def test_protected_anchor_rejects_shallow_retrace_without_burning_sweep(self):
+        import smc_indicators as si
+        import smc_strategy_engine as se
+
+        # Protected anchor low=50463.0 at idx=2, sweep_low=50505.0 at idx=8, high=50578.0 at idx=10,
+        # current pullback low=50535.0 -> 37.4% of (50463..50578=115) < 38.2% while SL=50456.5 is within 105pt cap
+        rows = [{"open": 50520.0, "high": 50530.0, "low": 50510.0, "close": 50520.0} for _ in range(13)]
+        rows[2] = {"open": 50490.0, "high": 50510.0, "low": 50463.0, "close": 50495.0}
+        rows[8] = {"open": 50530.0, "high": 50545.0, "low": 50505.0, "close": 50540.0}
+        rows[10] = {"open": 50550.0, "high": 50578.0, "low": 50545.0, "close": 50570.0}
+        rows[11] = {"open": 50570.0, "high": 50572.0, "low": 50540.0, "close": 50545.0}
+        rows[12] = {"open": 50545.0, "high": 50552.0, "low": 50535.0, "close": 50546.0}
+        eval_df = pd.DataFrame(rows)
+        df_m15 = pd.DataFrame({"open": [50500.0]*15, "high": [50800.0]*15, "low": [50450.0]*15, "close": [50550.0]*15})
+        prof = si.get_smc_asset_profile(symbol="US30", category="indices")
+        used = set()
+
+        sig_out, step8_s, _, _, _ = se._evaluate_m5_directional_entry(
+            is_bull=True, eval_df=eval_df, df_m15=df_m15,
+            sweep_idx=8, sweep_extreme=50505.0, choch_lvl=50545.0,
+            candles_since_choch=2, matched_fvg=(50530.0, 50550.0),
+            poi_kind="FVG", retrace_ratio=0.59,
+            closed_open=50545.0, closed_close=50546.0, closed_low=50535.0, closed_high=50552.0,
+            prev_closed_row=eval_df.iloc[11], candle_range=17.0, wick_val=10.0,
+            is_dir_close=True, price=50546.0, profile=prof, is_metals=False,
+            bypass_filters=False, sweep_already_used=False, sweep_key="BUY_SWEEP_TEST",
+            used_m5_sweeps=used, sl_prefix="", sl_suffix="pts",
+            cap_lbl="105.0pts", front_run_lbl="4.00pts", min_target_rrr=1.60,
+        )
+        self.assertIsNone(sig_out)
+        self.assertIn("Shallow Protected Anchor", step8_s)
+        self.assertNotIn("BUY_SWEEP_TEST", used)
+
+    def test_xag_retired_from_candidate_pairs_and_expected_beta(self):
+        import main
+
+        self.assertEqual(main.CANDIDATE_PAIRS["metals"], [("XAUUSD", "XAUUSD")])
+        for cat_pairs in main.CANDIDATE_PAIRS.values():
+            for a, b in cat_pairs:
+                self.assertNotIn("XAG", a.upper())
+                self.assertNotIn("XAG", b.upper())
+                self.assertNotIn("SILVER", a.upper())
+                self.assertNotIn("SILVER", b.upper())
+        for pk in main.EXPECTED_BETA_SIGN:
+            self.assertNotIn("XAG", pk.upper())
+            self.assertNotIn("SILVER", pk.upper())
+
+    def test_market_structure_broken_hl_retest_stays_neutral(self):
+        import smc_indicators as si
+
+        # US30 Dec 8 scenario: HH (50606 -> 50627) + HL (50383 -> 50513), then 10:30 closes 50499 (< 50513 HL),
+        # and subsequent M15 bars weakly bounce back to 50536 (>= 50513, <= 50627 SH). Must NOT snap back to BULLISH!
+        closes = [50500.0] * 12
+        closes[8] = 50499.0   # closes below last_sl_val=50513 after last_sh_idx=5
+        closes[9] = 50492.0
+        closes[10] = 50531.0
+        closes[11] = 50536.0  # retest above 50513 without breaking 50627 SH
+        df_retest = pd.DataFrame({
+            "open": closes,
+            "high": [c + 10.0 for c in closes],
+            "low": [c - 10.0 for c in closes],
+            "close": closes,
+        })
+        sh = [(50606.0, 2), (50627.0, 5)]
+        sl = [(50383.0, 1), (50513.0, 4)]
+        with patch.object(si, "get_swing_points", return_value=(sh, sl)):
+            self.assertEqual(si.detect_market_structure(df_retest, symbol="US30", category="indices"), "NEUTRAL")
+            # While actually closed below 50513 HL, remains BEARISH
+            self.assertEqual(si.detect_market_structure(df_retest.iloc[:10].reset_index(drop=True), symbol="US30", category="indices"), "BEARISH")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -295,14 +295,15 @@ def fetch_db_config(login_id=None):
             i_on = bool(row[8]) if row[8] is not None else True
             s_on = bool(row[16]) if len(row) > 16 and row[16] is not None else True
 
-            # If current active_pair belongs to a disabled category, pick first pair from an enabled category
+            # If current active_pair belongs to a disabled category or retired XAGUSD/Silver, pick first valid pair
             cat_a = get_symbol_category(raw_active.split('/')[0]) if '/' in raw_active else "forex"
+            has_retired_silver = ("XAG" in raw_active.upper()) or ("SILVER" in raw_active.upper())
             active_pair = raw_active
-            if (cat_a == "forex" and not f_on) or (cat_a == "metals" and not m_on) or (cat_a == "indices" and not i_on) or (cat_a == "stocks" and not s_on) or (cat_a == "crypto" and not c_on):
+            if has_retired_silver or (cat_a == "forex" and not f_on) or (cat_a == "metals" and not m_on) or (cat_a == "indices" and not i_on) or (cat_a == "stocks" and not s_on) or (cat_a == "crypto" and not c_on):
                 if f_on:
                     active_pair = "EURUSD/GBPUSD"
                 elif m_on:
-                    active_pair = "XAUUSD/XAGUSD"
+                    active_pair = "XAUUSD/XAUUSD"
                 elif i_on:
                     active_pair = "US30/NAS100"
                 elif s_on:
@@ -702,7 +703,7 @@ CANDIDATE_PAIRS = {
     ],
 
     "metals": [
-        ("XAUUSD", "XAGUSD"),
+        ("XAUUSD", "XAUUSD"),
     ],
     "crypto": [
         ("BTCUSDT", "ETHUSDT"),
@@ -776,7 +777,7 @@ EXPECTED_BETA_SIGN = {
     "AUDUSD/NZDUSD": 1,
     "EURUSD/USDCHF": -1,
     "GBPUSD/USDCHF": -1,
-    "XAUUSD/XAGUSD": 1,
+    "XAUUSD/XAUUSD": 1,
     "BTCUSDT/ETHUSDT": 1,
     "SOLUSDT/BTCUSDT": 1,
     "ETHUSDT/SOLUSDT": 1,
@@ -3555,8 +3556,8 @@ def main():
             if INDICES_ENABLED:
                 pairs_to_scan.extend(CANDIDATE_PAIRS["indices"])
 
-            # Include custom pair if set and not already in pool
-            if current_pair_context not in [f"{p[0]}/{p[1]}" for p in pairs_to_scan]:
+            # Include custom pair if set and not already in pool (never re-add retired XAG/Silver)
+            if current_pair_context not in [f"{p[0]}/{p[1]}" for p in pairs_to_scan] and not any(k in current_pair_context.upper() for k in ("XAG", "SILVER")):
                 parts = current_pair_context.split('/')
                 if len(parts) == 2 and parts[0] != parts[1]:
                     pairs_to_scan.append((parts[0], parts[1]))
@@ -3872,6 +3873,7 @@ def main():
 
                 df_a = get_rates_df(s_a_resolved, mt5.TIMEFRAME_M15, count=220)
                 df_m5 = get_rates_df(s_a_resolved, mt5.TIMEFRAME_M5, count=100)
+                df_h1 = get_rates_df(s_a_resolved, mt5.TIMEFRAME_H1, count=240) if cat_a != "crypto" else None
                 if df_a is not None and not df_a.empty:
                     df_a = calculate_zscore_and_ema(df_a)
                     df_a.attrs["symbol"] = s_a_resolved
@@ -3879,6 +3881,9 @@ def main():
                 if df_m5 is not None and not df_m5.empty:
                     df_m5.attrs["symbol"] = s_a_resolved
                     df_m5.attrs["category"] = cat_a
+                if df_h1 is not None and not df_h1.empty:
+                    df_h1.attrs["symbol"] = s_a_resolved
+                    df_h1.attrs["category"] = cat_a
 
                 asset_prof = get_smc_asset_profile(df_a, symbol=s_a_resolved, category=cat_a, ref_price=p_a)
                 m1_ltf_now = bool(M1_LTF_ENABLED and asset_prof.get("m1_ltf_enabled") and cat_a != "crypto")
@@ -3895,7 +3900,7 @@ def main():
                     _sweep_hist = _USED_M5_SWEEP_KEYS[s_a_resolved]
                 sweep_set = set(_sweep_hist)
 
-                # Pass live M1/M5/M15 data along with live broker tick price (p_a) and M1 LTF DB toggle
+                # Pass live M1/M5/M15/H1 data along with live broker tick price (p_a) and M1 LTF DB toggle
                 action = "NONE"
                 smc_sig, smc_tp, smc_sl, smc_sl_dist, smc_reason = evaluate_smc_strategy_signal(
                     df_a,
@@ -3908,6 +3913,7 @@ def main():
                     df_m1=df_m1 if m1_ltf_now else None,
                     used_m5_sweeps=sweep_set,
                     m1_ltf_override=M1_LTF_ENABLED,
+                    df_h1=df_h1,
                 )
                 new_sweep_keys = [k for k in sweep_set if k not in _sweep_hist]
                 vid_reason = smc_reason

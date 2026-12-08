@@ -67,7 +67,6 @@ interface InstrumentOption {
 
 const INSTRUMENTS: InstrumentOption[] = [
   { symbol: "XAUUSD", label: "Gold (XAU/USD)", category: "metals", defaultMaxSl: "10.00", digits: 2 },
-  { symbol: "XAGUSD", label: "Silver (XAG/USD)", category: "metals", defaultMaxSl: "0.50", digits: 3 },
   { symbol: "US30", label: "Dow Jones 30 (US30)", category: "indices", defaultMaxSl: "105.00", digits: 2 },
   { symbol: "NAS100", label: "Nasdaq 100 (NAS100)", category: "indices", defaultMaxSl: "85.00", digits: 2 },
   { symbol: "GER40", label: "Germany 40 / DAX (GER40)", category: "indices", defaultMaxSl: "80.00", digits: 2 },

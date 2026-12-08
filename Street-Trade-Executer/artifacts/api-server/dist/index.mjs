@@ -45685,7 +45685,7 @@ async function resolveScopedBotState(requestedLogin) {
           session2_enabled, session2_start_hour, session2_end_hour, is_bot_running, updated_at
         )
         VALUES (
-          ${requestedLogin}, ${lbl}, 'XAUUSD/XAGUSD', 'BOT OFFLINE',
+          ${requestedLogin}, ${lbl}, 'XAUUSD/XAUUSD', 'BOT OFFLINE',
           ${cap}, 0.00, 0.00, 0,
           10.0, 20.0, TRUE, FALSE,
           FALSE, TRUE, FALSE, TRUE, FALSE, FALSE,
@@ -45782,7 +45782,7 @@ async function listManagedAccountsSummary() {
 var router = (0, import_express.Router)();
 router.get("/smc_telemetry", async (req, res) => {
   try {
-    const pair = req.query.pair || "XAUUSD/XAGUSD";
+    const pair = req.query.pair || "XAUUSD/XAUUSD";
     const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const baseSym = pair.split("/")[0]?.trim().toUpperCase() || pair.toUpperCase();
     const prefixAliases = baseSym === "NAS100" ? ["NAS100", "USTEC", "US100", "NDX"] : baseSym === "US30" ? ["US30", "DJ30", "WS30", "DOW30", "DJI"] : ["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"].some((k) => baseSym.includes(k)) ? ["GER40", "GER30", "DAX40", "DAX", "DE40", "DE30"] : baseSym === "XAUUSD" ? ["XAUUSD", "GOLD"] : [baseSym];
@@ -45913,8 +45913,8 @@ router.get("/dashboard", async (req, res) => {
     const stocksOn = botState?.stocksEnabled ?? true;
     const isSymbolEnabled = (sym) => {
       const s = (sym || "").toUpperCase();
-      if (s.includes("USDT") || s.includes("US500") || s.includes("SPX")) return false;
-      if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
+      if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
+      if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
       if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
       if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
       return forexOn;
@@ -45926,12 +45926,12 @@ router.get("/dashboard", async (req, res) => {
       if (formatted) smcTelemetryAll[r.symbolPair] = formatted;
     }
     const smcTelemetryPayload = formatSmcTelemetryPayload(enabledTelRows[0] ?? smcTelRows[0]);
-    const rawPair = botState?.activePair ?? "XAUUSD/XAGUSD";
+    const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
     const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-    const isRawPairEnabled = isSymbolEnabled(pairSymA);
+    const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
     let effectiveCurrentPair = rawPair;
     if (!isRawPairEnabled) {
-      if (metalsOn) effectiveCurrentPair = "XAUUSD/XAGUSD";
+      if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
       else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
       else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
       else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
@@ -50245,8 +50245,8 @@ async function buildDashboardPayload(requestedLogin) {
   const stocksOn = botState?.stocksEnabled ?? true;
   const isSymbolEnabled = (sym) => {
     const s = (sym || "").toUpperCase();
-    if (s.includes("USDT") || s.includes("US500") || s.includes("SPX")) return false;
-    if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
+    if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
+    if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
     if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
     if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
     return forexOn;
@@ -50273,12 +50273,12 @@ async function buildDashboardPayload(requestedLogin) {
     sl: t.sl != null ? Number(t.sl) : 0,
     tp: t.tp != null ? Number(t.tp) : 0
   }));
-  const rawPair = botState?.activePair ?? "XAUUSD/XAGUSD";
+  const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
   const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-  const isRawPairEnabled = isSymbolEnabled(pairSymA);
+  const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
   let effectiveCurrentPair = rawPair;
   if (!isRawPairEnabled) {
-    if (metalsOn) effectiveCurrentPair = "XAUUSD/XAGUSD";
+    if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
     else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
     else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
     else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
@@ -50402,7 +50402,8 @@ router2.get("/config", async (req, res) => {
   try {
     const { botState: state, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, state);
-    const pair = state?.activePair ?? "XAUUSD/XAGUSD";
+    const rawStatePair = state?.activePair ?? "XAUUSD/XAUUSD";
+    const pair = /xag|silver/i.test(rawStatePair) ? "XAUUSD/XAUUSD" : rawStatePair;
     const parts = pair.split("/");
     return res.json({
       mt5Login: effectiveLogin,
@@ -50412,7 +50413,7 @@ router2.get("/config", async (req, res) => {
       beTriggerUsd: brandMeta.beTriggerUsd,
       activePair: pair,
       symbolA: parts[0] ?? "XAUUSD",
-      symbolB: parts[1] ?? "XAGUSD",
+      symbolB: parts[1] ?? "XAUUSD",
       zEntryThreshold: Number(state?.zEntryThreshold ?? 3),
       maxDailyTrades: Number(state?.maxTrades ?? 30),
       maxDailyLossPercent: 3,
@@ -50462,8 +50463,9 @@ router2.post("/config", async (req, res) => {
     const sess2Enabled = bodyObj.session2Enabled !== void 0 ? Boolean(bodyObj.session2Enabled) : bodyObj.session2_enabled !== void 0 ? Boolean(bodyObj.session2_enabled) : curSess.session2Enabled;
     const sess2Start = parseSessionHour(curSess.session2StartHour, bodyObj.session2StartHour, bodyObj.session2_start_hour);
     const sess2End = parseSessionHour(curSess.session2EndHour, bodyObj.session2EndHour, bodyObj.session2_end_hour);
-    const pairToSave = activePair || state?.activePair || "XAUUSD/XAGUSD";
-    let parts = ["XAUUSD", "XAGUSD"];
+    const rawPairToSave = activePair || state?.activePair || "XAUUSD/XAUUSD";
+    const pairToSave = /xag|silver/i.test(rawPairToSave) ? "XAUUSD/XAUUSD" : rawPairToSave;
+    let parts = ["XAUUSD", "XAUUSD"];
     if (pairToSave !== "ALL") {
       parts = pairToSave.split("/");
       if (parts.length !== 2 || !parts[0] || !parts[1]) {
@@ -51300,26 +51302,15 @@ router6.get("/prices", async (req, res) => {
       }
     }
     if (category === "all" || category === "metals") {
-      if (!seenSymbols.has("XAUUSD") || !seenSymbols.has("XAGUSD")) {
+      if (!seenSymbols.has("XAUUSD")) {
         let goldPrice = 0;
-        let silverPrice = 0;
         let goldUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        let silverUpdatedAt = (/* @__PURE__ */ new Date()).toISOString();
         try {
           const goldResp = await fetch("https://api.gold-api.com/price/XAU", { signal: AbortSignal.timeout(4e3) });
           if (goldResp.ok) {
             const goldData = await goldResp.json();
             goldPrice = Number(goldData.price);
             if (goldData.updatedAt) goldUpdatedAt = goldData.updatedAt;
-          }
-        } catch {
-        }
-        try {
-          const silverResp = await fetch("https://api.gold-api.com/price/XAG", { signal: AbortSignal.timeout(4e3) });
-          if (silverResp.ok) {
-            const silverData = await silverResp.json();
-            silverPrice = Number(silverData.price);
-            if (silverData.updatedAt) silverUpdatedAt = silverData.updatedAt;
           }
         } catch {
         }
@@ -51334,18 +51325,6 @@ router6.get("/prices", async (req, res) => {
             updatedAt: goldUpdatedAt
           });
           seenSymbols.add("XAUUSD");
-        }
-        if (!seenSymbols.has("XAGUSD") && silverPrice > 0) {
-          prices.push({
-            symbol: "XAGUSD",
-            price: silverPrice,
-            change24h: null,
-            changePct24h: null,
-            category: "metals",
-            source: "GoldAPI",
-            updatedAt: silverUpdatedAt
-          });
-          seenSymbols.add("XAGUSD");
         }
         if (!seenSymbols.has("XPTUSD")) {
           let platPrice = 0;
@@ -51834,7 +51813,7 @@ function resolveSymbolSpec(rawSymbol) {
     return spec;
   }
   if (!cleaned || CRYPTO_KEYWORDS.some((kw) => cleaned.includes(kw))) {
-    throw new Error(`Crypto symbols (${rawSymbol}) are disabled in this terminal. Select Metals (XAUUSD, XAGUSD), Indices (US30, NAS100, GER40), or Forex (EURUSD, GBPUSD, USDJPY).`);
+    throw new Error(`Crypto symbols (${rawSymbol}) are disabled in this terminal. Select Metals (XAUUSD), Indices (US30, NAS100, GER40), or Forex (EURUSD, GBPUSD, USDJPY).`);
   }
   throw new Error(`Unsupported symbol "${rawSymbol}". Allowed Metals, Indices & Forex: ${Object.keys(SYMBOL_SPECS).join(", ")}`);
 }

@@ -417,12 +417,18 @@ def detect_market_structure(df, symbol=None, category=None):
     key_support = min(recent_sl_levels[-2:]) if len(recent_sl_levels) >= 2 else (recent_sl_levels[-1] if recent_sl_levels else None)
 
     if has_hh and has_hl:
-        if last_bear_bos_idx > last_bull_bos_idx and curr_close < last_sl_val:
-            return 'BEARISH'
+        if last_bear_bos_idx > last_bull_bos_idx:
+            if curr_close < last_sl_val:
+                return 'BEARISH'
+            if curr_close <= last_sh_val:
+                return 'NEUTRAL'
         return 'BULLISH'
     elif has_lh and has_ll:
-        if last_bull_bos_idx > last_bear_bos_idx and curr_close > last_sh_val:
-            return 'BULLISH'
+        if last_bull_bos_idx > last_bear_bos_idx:
+            if curr_close > last_sh_val:
+                return 'BULLISH'
+            if curr_close >= last_sl_val:
+                return 'NEUTRAL'
         return 'BEARISH'
     elif has_hh and has_ll:
         # Broadening swings: prevent a sub-structural LL pullback (< min_amp) inside a strong HH rally from returning BEARISH,
@@ -463,10 +469,14 @@ def detect_market_structure(df, symbol=None, category=None):
     elif has_hl and not has_ll:
         if key_support is not None and curr_close < key_support:
             return 'BEARISH'
+        if last_bear_bos_idx > last_bull_bos_idx and curr_close <= last_sh_val:
+            return 'NEUTRAL'
         return 'BULLISH'
     elif has_lh and not has_hh:
         if key_resistance is not None and curr_close > key_resistance:
             return 'BULLISH'
+        if last_bull_bos_idx > last_bear_bos_idx and curr_close >= last_sl_val:
+            return 'NEUTRAL'
         return 'BEARISH'
     return 'NEUTRAL'
 

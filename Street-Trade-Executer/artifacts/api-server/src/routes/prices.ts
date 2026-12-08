@@ -172,11 +172,9 @@ router.get("/prices", async (req, res) => {
     }
 
     if (category === "all" || category === "metals") {
-      if (!seenSymbols.has("XAUUSD") || !seenSymbols.has("XAGUSD")) {
+      if (!seenSymbols.has("XAUUSD")) {
         let goldPrice = 0;
-        let silverPrice = 0;
         let goldUpdatedAt = new Date().toISOString();
-        let silverUpdatedAt = new Date().toISOString();
 
         try {
           const goldResp = await fetch("https://api.gold-api.com/price/XAU", { signal: AbortSignal.timeout(4000) });
@@ -184,15 +182,6 @@ router.get("/prices", async (req, res) => {
             const goldData = (await goldResp.json()) as { price: number; updatedAt?: string };
             goldPrice = Number(goldData.price);
             if (goldData.updatedAt) goldUpdatedAt = goldData.updatedAt;
-          }
-        } catch {}
-
-        try {
-          const silverResp = await fetch("https://api.gold-api.com/price/XAG", { signal: AbortSignal.timeout(4000) });
-          if (silverResp.ok) {
-            const silverData = (await silverResp.json()) as { price: number; updatedAt?: string };
-            silverPrice = Number(silverData.price);
-            if (silverData.updatedAt) silverUpdatedAt = silverData.updatedAt;
           }
         } catch {}
 
@@ -207,18 +196,6 @@ router.get("/prices", async (req, res) => {
             updatedAt: goldUpdatedAt,
           });
           seenSymbols.add("XAUUSD");
-        }
-        if (!seenSymbols.has("XAGUSD") && silverPrice > 0) {
-          prices.push({
-            symbol: "XAGUSD",
-            price: silverPrice,
-            change24h: null,
-            changePct24h: null,
-            category: "metals",
-            source: "GoldAPI",
-            updatedAt: silverUpdatedAt,
-          });
-          seenSymbols.add("XAGUSD");
         }
         if (!seenSymbols.has("XPTUSD")) {
           let platPrice = 0;

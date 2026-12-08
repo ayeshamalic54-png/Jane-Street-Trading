@@ -217,7 +217,7 @@ function MarketHoursCards() {
             <span className="text-xl sm:text-2xl p-1.5 sm:p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 shrink-0">🥇</span>
             <div className="min-w-0">
               <div className="font-semibold text-sm text-zinc-100 font-sans truncate">Precious Metals</div>
-              <div className="text-[11px] text-amber-300/70 font-mono truncate">Commodities (XAU/Gold, XAG, XPT)</div>
+              <div className="text-[11px] text-amber-300/70 font-mono truncate">Spot Gold (XAUUSD)</div>
             </div>
           </div>
           <span className={cn("shrink-0 whitespace-nowrap px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase tracking-wider border", isMetalsOpen ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/40 shadow-[0_0_12px_rgba(52,211,153,0.3)] animate-pulse" : isMetalBreak ? "bg-amber-500/20 text-amber-400 border-amber-500/40" : "bg-rose-500/20 text-rose-400 border-rose-500/40")}>
@@ -391,7 +391,7 @@ export default function Dashboard() {
     let active = true;
     const fetchSmcData = async () => {
       try {
-        const pair = selectedChartSymbol || "XAUUSD/XAGUSD";
+        const pair = selectedChartSymbol || "XAUUSD/XAUUSD";
         const res = await fetch(withAccountLogin(`/api/smc_telemetry?pair=${encodeURIComponent(pair)}`, selectedLogin));
         if (res.ok) {
           const data = await res.json();

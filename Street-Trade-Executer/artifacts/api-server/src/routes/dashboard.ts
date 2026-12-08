@@ -10,7 +10,7 @@ const router = Router();
 
 router.get("/smc_telemetry", async (req, res) => {
   try {
-    const pair = (req.query.pair as string) || "XAUUSD/XAGUSD";
+    const pair = (req.query.pair as string) || "XAUUSD/XAUUSD";
     const { effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const baseSym = pair.split("/")[0]?.trim().toUpperCase() || pair.toUpperCase();
     const prefixAliases =
@@ -172,8 +172,8 @@ router.get("/dashboard", async (req, res) => {
 
     const isSymbolEnabled = (sym: string) => {
       const s = (sym || "").toUpperCase();
-      if (s.includes("USDT") || s.includes("US500") || s.includes("SPX")) return false;
-      if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
+      if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
+      if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
       if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
       if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
       return forexOn;
@@ -187,13 +187,13 @@ router.get("/dashboard", async (req, res) => {
     }
     const smcTelemetryPayload = formatSmcTelemetryPayload(enabledTelRows[0] ?? smcTelRows[0]);
 
-    const rawPair = botState?.activePair ?? "XAUUSD/XAGUSD";
+    const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
     const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-    const isRawPairEnabled = isSymbolEnabled(pairSymA);
+    const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
 
     let effectiveCurrentPair = rawPair;
     if (!isRawPairEnabled) {
-      if (metalsOn) effectiveCurrentPair = "XAUUSD/XAGUSD";
+      if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
       else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
       else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
       else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";

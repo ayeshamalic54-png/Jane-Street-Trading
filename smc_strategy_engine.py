@@ -568,6 +568,36 @@ def _try_fvg_refined_sl_rescue(
     return None, raw_sl_dist, None
 
 
+def _is_h1_countertrend_blocked(
+    side: str,
+    df_h1: pd.DataFrame,
+    is_already_closed: bool,
+    symbol: str = None,
+    category: str = "forex",
+) -> tuple:
+    """Reject counter-trend M5/M1 entries opposing an intact H1 structural + EMA20/50/200 aligned trend."""
+    if df_h1 is None or len(df_h1) < 55 or "close" not in df_h1.columns:
+        return False, ""
+    h1_eval = (
+        df_h1.reset_index(drop=True)
+        if is_already_closed
+        else df_h1.iloc[:-1].reset_index(drop=True)
+    )
+    if len(h1_eval) < 55:
+        return False, ""
+    h1_struct = detect_market_structure(h1_eval, symbol=symbol, category=category)
+    closes = h1_eval["close"].astype(float)
+    h1_c = float(closes.iloc[-1])
+    h1_e20 = float(closes.ewm(span=20, adjust=False).mean().iloc[-1])
+    h1_e50 = float(closes.ewm(span=50, adjust=False).mean().iloc[-1])
+    h1_e200 = float(closes.ewm(span=200, adjust=False).mean().iloc[-1])
+    if side == "BUY" and h1_struct == "BEARISH" and h1_c < h1_e20 < h1_e50 < h1_e200:
+        return True, "H1 Bearish Full EMA20/50/200 Downtrend"
+    if side == "SELL" and h1_struct == "BULLISH" and h1_c > h1_e20 > h1_e50 > h1_e200:
+        return True, "H1 Bullish Full EMA20/50/200 Uptrend"
+    return False, ""
+
+
 def _evaluate_m5_directional_entry(
     *,
     is_bull: bool,
@@ -616,12 +646,27 @@ def _evaluate_m5_directional_entry(
     sl_dist = max(min_dist, (price - sl_price) if is_bull else (sl_price - price))
     sl_mode_lbl = f"{wick_buf:.2f} buf"
     is_fvg_refined_sl = False
+    prot_ote_failed = False
+    prot_retrace = 1.0
 
     if profile.get("protected_anchor_enabled"):
         prot_ext = find_protected_sweep_extreme(eval_df, sweep_idx, sweep_extreme, is_bullish=is_bull, lookback=12)
         prot_sl = round(prot_ext - wick_buf, digits) if is_bull else round(prot_ext + wick_buf, digits)
         prot_dist = max(min_dist, (price - prot_sl) if is_bull else (prot_sl - price))
         if prot_dist > sl_dist and prot_dist <= max_sl_cap:
+            anchor_expanded = (is_bull and prot_ext < sweep_extreme - 1e-9) or ((not is_bull) and prot_ext > sweep_extreme + 1e-9)
+            if anchor_expanded:
+                ws = max(0, sweep_idx - 12)
+                arr = eval_df["low" if is_bull else "high"].values[ws:sweep_idx + 1]
+                prot_idx = ws + int(np.argmin(arr) if is_bull else np.argmax(arr))
+                pull_lo = min(closed_low, float(prev_closed_row["low"]))
+                pull_hi = max(closed_high, float(prev_closed_row["high"]))
+                _, prot_retrace, _, _ = compute_impulse_retracement(
+                    eval_df, prot_idx, prot_ext, len(eval_df) - 1, pull_hi, pull_lo,
+                    is_bullish=is_bull, min_structural_depth=profile["min_structural_depth"], min_retrace_ratio=0.0,
+                )
+                if prot_retrace < 0.382:
+                    prot_ote_failed = True
             sl_price = prot_sl
             sl_dist = prot_dist
             sl_mode_lbl = f"Protected {wick_buf:.2f} buf"
@@ -648,7 +693,7 @@ def _evaluate_m5_directional_entry(
         is_bull, df_m15, price, sl_dist, is_metals, profile=profile, min_tp1_rrr=min_target_rrr
     )
     tp_price, target_rrr = tp2_price, tp2_rrr
-    is_sl_ok = ((m5_min_sl <= sl_dist <= max_sl_cap) and not is_chasing) or bypass_filters
+    is_sl_ok = ((m5_min_sl <= sl_dist <= max_sl_cap) and not is_chasing and not prot_ote_failed) or bypass_filters
     is_target_ok = (tp1_rrr >= min_target_rrr) or bypass_filters
 
     if is_sl_ok and is_target_ok and not sweep_already_used:
@@ -688,7 +733,9 @@ def _evaluate_m5_directional_entry(
     if sweep_already_used:
         step8_s = "WAITING ⚪ (M5 Sweep Already Traded)"
     elif not is_sl_ok:
-        if is_chasing:
+        if prot_ote_failed:
+            step8_s = f"FAIL 🔴 (Shallow Protected Anchor {prot_retrace*100:.0f}% < 38% OTE)"
+        elif is_chasing:
             cmp_sym, ref_b = (">", fvg_high) if is_bull else ("<", fvg_low)
             step8_s = f"FAIL 🔴 (Late Chasing {price:.2f} {cmp_sym} {poi_kind} {ref_b:.2f})"
         elif sl_dist < m5_min_sl:
@@ -721,6 +768,7 @@ def evaluate_smc_strategy_signal(
     df_m1: pd.DataFrame = None,
     used_m5_sweeps: set = None,
     m1_ltf_override: bool = None,
+    df_h1: pd.DataFrame = None,
 ):
     """
     Adaptive Pro MTF SMC Strategy Engine:
@@ -900,45 +948,62 @@ def evaluate_smc_strategy_signal(
     has_bull_zone = bool(bull_fvg_list or (allow_ob_only and bull_ob_list))
     has_bear_zone = bool(bear_fvg_list or (allow_ob_only and bear_ob_list))
 
+    h1_bull_blocked, h1_bull_msg = (
+        _is_h1_countertrend_blocked("BUY", df_h1, is_already_closed, symbol=symbol, category=category)
+        if (is_m15_bullish and has_sell_sweep and not bypass_filters)
+        else (False, "")
+    )
+    h1_bear_blocked, h1_bear_msg = (
+        _is_h1_countertrend_blocked("SELL", df_h1, is_already_closed, symbol=symbol, category=category)
+        if (is_m15_bearish and has_buy_sweep and not bypass_filters)
+        else (False, "")
+    )
+
     # ── 1. BUY SIGNAL EVALUATION (UNIFIED STRICT SMC + PROTECTED ANCHOR + RESCUE) ──
     if is_m15_bullish and has_sell_sweep and has_bull_choch and has_bull_zone and in_bull_fvg and p5_buy_rejection:
-        sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
-            is_bull=True, eval_df=eval_closed, df_m15=m15_eval,
-            sweep_idx=sell_sweep_idx, sweep_extreme=sweep_low_price, choch_lvl=bull_choch_lvl,
-            candles_since_choch=candles_since_bull_choch, matched_fvg=matched_bull_poi,
-            poi_kind=bull_poi_kind, retrace_ratio=bull_retrace,
-            closed_open=closed_open, closed_close=closed_close, closed_low=closed_low, closed_high=closed_high,
-            prev_closed_row=prev_closed_row, candle_range=bull_candle_range, wick_val=bull_lower_wick,
-            is_dir_close=bull_is_green, price=price, profile=profile, is_metals=is_metals,
-            bypass_filters=bypass_filters, sweep_already_used=sell_sweep_used, sweep_key=sell_sweep_key,
-            used_m5_sweeps=used_m5_sweeps, sl_prefix=sl_prefix, sl_suffix=sl_suffix,
-            cap_lbl=cap_lbl, front_run_lbl=front_run_lbl, min_target_rrr=min_target_rrr,
-        )
-        if sig_out is not None:
-            return sig_out
+        if h1_bull_blocked:
+            custom_step8_s = f"FAIL 🔴 ({h1_bull_msg})"
+        else:
+            sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
+                is_bull=True, eval_df=eval_closed, df_m15=m15_eval,
+                sweep_idx=sell_sweep_idx, sweep_extreme=sweep_low_price, choch_lvl=bull_choch_lvl,
+                candles_since_choch=candles_since_bull_choch, matched_fvg=matched_bull_poi,
+                poi_kind=bull_poi_kind, retrace_ratio=bull_retrace,
+                closed_open=closed_open, closed_close=closed_close, closed_low=closed_low, closed_high=closed_high,
+                prev_closed_row=prev_closed_row, candle_range=bull_candle_range, wick_val=bull_lower_wick,
+                is_dir_close=bull_is_green, price=price, profile=profile, is_metals=is_metals,
+                bypass_filters=bypass_filters, sweep_already_used=sell_sweep_used, sweep_key=sell_sweep_key,
+                used_m5_sweeps=used_m5_sweeps, sl_prefix=sl_prefix, sl_suffix=sl_suffix,
+                cap_lbl=cap_lbl, front_run_lbl=front_run_lbl, min_target_rrr=min_target_rrr,
+            )
+            if sig_out is not None:
+                return sig_out
 
     # ── 2. SELL SIGNAL EVALUATION (UNIFIED STRICT SMC + PROTECTED ANCHOR + RESCUE) ──
     if is_m15_bearish and has_buy_sweep and has_bear_choch and has_bear_zone and in_bear_fvg and p5_sell_rejection:
-        sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
-            is_bull=False, eval_df=eval_closed, df_m15=m15_eval,
-            sweep_idx=buy_sweep_idx, sweep_extreme=sweep_high_price, choch_lvl=bear_choch_lvl,
-            candles_since_choch=candles_since_bear_choch, matched_fvg=matched_bear_poi,
-            poi_kind=bear_poi_kind, retrace_ratio=bear_retrace,
-            closed_open=closed_open, closed_close=closed_close, closed_low=closed_low, closed_high=closed_high,
-            prev_closed_row=prev_closed_row, candle_range=bear_candle_range, wick_val=bear_upper_wick,
-            is_dir_close=bear_is_red, price=price, profile=profile, is_metals=is_metals,
-            bypass_filters=bypass_filters, sweep_already_used=buy_sweep_used, sweep_key=buy_sweep_key,
-            used_m5_sweeps=used_m5_sweeps, sl_prefix=sl_prefix, sl_suffix=sl_suffix,
-            cap_lbl=cap_lbl, front_run_lbl=front_run_lbl, min_target_rrr=min_target_rrr,
-        )
-        if sig_out is not None:
-            return sig_out
+        if h1_bear_blocked:
+            custom_step8_s = f"FAIL 🔴 ({h1_bear_msg})"
+        else:
+            sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
+                is_bull=False, eval_df=eval_closed, df_m15=m15_eval,
+                sweep_idx=buy_sweep_idx, sweep_extreme=sweep_high_price, choch_lvl=bear_choch_lvl,
+                candles_since_choch=candles_since_bear_choch, matched_fvg=matched_bear_poi,
+                poi_kind=bear_poi_kind, retrace_ratio=bear_retrace,
+                closed_open=closed_open, closed_close=closed_close, closed_low=closed_low, closed_high=closed_high,
+                prev_closed_row=prev_closed_row, candle_range=bear_candle_range, wick_val=bear_upper_wick,
+                is_dir_close=bear_is_red, price=price, profile=profile, is_metals=is_metals,
+                bypass_filters=bypass_filters, sweep_already_used=buy_sweep_used, sweep_key=buy_sweep_key,
+                used_m5_sweeps=used_m5_sweeps, sl_prefix=sl_prefix, sl_suffix=sl_suffix,
+                cap_lbl=cap_lbl, front_run_lbl=front_run_lbl, min_target_rrr=min_target_rrr,
+            )
+            if sig_out is not None:
+                return sig_out
 
     # ── 2B. INDICES M1 LTF EXECUTION REFINEMENT (M15 Bias -> M5 Sweep -> M1 CHoCH + FVG/OB + OTE) ──
     m1_ltf_active = bool(profile.get("m1_ltf_enabled")) if m1_ltf_override is None else bool(profile.get("m1_ltf_enabled") and m1_ltf_override)
     m1_info = {}
     if m1_ltf_active and df_m1 is not None and len(df_m1) >= 25:
-        if is_m15_bullish and has_sell_sweep:
+        if is_m15_bullish and has_sell_sweep and not h1_bull_blocked:
             m1_sig, m1_info = _evaluate_m1_ltf_refinement(
                 True, m15_eval, eval_closed, df_m1, sell_sweep_idx, sweep_low_price,
                 price, is_already_closed, profile, bypass_filters, sweep_already_used=sell_sweep_used,
@@ -946,7 +1011,7 @@ def evaluate_smc_strategy_signal(
             if m1_sig is not None:
                 _record_used_sweep(used_m5_sweeps, sell_sweep_key)
                 return m1_sig
-        elif is_m15_bearish and has_buy_sweep:
+        elif is_m15_bearish and has_buy_sweep and not h1_bear_blocked:
             m1_sig, m1_info = _evaluate_m1_ltf_refinement(
                 False, m15_eval, eval_closed, df_m1, buy_sweep_idx, sweep_high_price,
                 price, is_already_closed, profile, bypass_filters, sweep_already_used=buy_sweep_used,

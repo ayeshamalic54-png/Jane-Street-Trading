@@ -999,6 +999,10 @@ def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indic
         cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%US500%%' OR symbol_pair LIKE '%%SPX%%')", (login_val,))
         cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (symbol_pair LIKE '%%US500%%' OR symbol_pair LIKE '%%SPX%%')", (login_val,))
 
+        cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (UPPER(symbol) LIKE '%%XAG%%' OR UPPER(symbol) LIKE '%%SILVER%%')", (login_val,))
+        cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (UPPER(symbol_pair) LIKE '%%XAG%%' OR UPPER(symbol_pair) LIKE '%%SILVER%%')", (login_val,))
+        cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (UPPER(symbol_pair) LIKE '%%XAG%%' OR UPPER(symbol_pair) LIKE '%%SILVER%%')", (login_val,))
+
         if not stocks_enabled:
             cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (symbol LIKE '%%AAPL%%' OR symbol LIKE '%%MSFT%%' OR symbol LIKE '%%GOOGL%%' OR symbol LIKE '%%TSLA%%' OR symbol LIKE '%%NVDA%%' OR symbol LIKE '%%AMD%%' OR symbol LIKE '%%META%%' OR symbol LIKE '%%AMZN%%')", (login_val,))
             cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%AAPL%%' OR symbol_pair LIKE '%%MSFT%%' OR symbol_pair LIKE '%%GOOGL%%' OR symbol_pair LIKE '%%TSLA%%' OR symbol_pair LIKE '%%NVDA%%' OR symbol_pair LIKE '%%AMD%%' OR symbol_pair LIKE '%%META%%' OR symbol_pair LIKE '%%AMZN%%')", (login_val,))

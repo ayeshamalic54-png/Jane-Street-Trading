@@ -712,7 +712,7 @@
                     <span class="market-emoji">🥇</span>
                     <div>
                         <div class="market-name">Precious Metals</div>
-                        <div class="market-sub">Commodities (XAU/Gold, XAG, XPT, XPD)</div>
+                        <div class="market-sub">Commodities (XAU/Gold)</div>
                     </div>
                 </div>
                 <span class="market-badge badge-open" id="badge-metals">CHECKING...</span>
@@ -769,9 +769,9 @@
                 <span class="btn-icon">💱</span>
                 <span class="btn-text">Forex (EUR vs GBP)</span>
             </button>
-            <button class="btn" id="btn-metals" onclick="changeAssetClass('XAUUSD/XAGUSD')">
+            <button class="btn" id="btn-metals" onclick="changeAssetClass('XAUUSD/XAUUSD')">
                 <span class="btn-icon">🪙</span>
-                <span class="btn-text">Metals (Gold vs Silver)</span>
+                <span class="btn-text">Metals (Spot Gold)</span>
             </button>
             <button class="btn" id="btn-crypto" onclick="changeAssetClass('BTCUSD/ETHUSD')">
                 <span class="btn-icon">₿</span>
@@ -1087,7 +1087,7 @@
                     <div style="font-size: 11px; color: var(--text-muted);">Real-time Candlesticks with Live 7-Step Telemetry HUD Overlay & Zero Extra Indicator Noise</div>
                 </div>
             </div>
-            <span id="chart-pair-tag" class="market-badge badge-open" style="font-size: 11px; padding: 5px 12px;">XAUUSD / XAGUSD (M5)</span>
+            <span id="chart-pair-tag" class="market-badge badge-open" style="font-size: 11px; padding: 5px 12px;">XAUUSD / XAUUSD (M5)</span>
         </div>
 
         <!-- TOP-LEFT LIVE HUD SCANNER BANNER OVERLAY -->
@@ -1214,7 +1214,7 @@
         async function fetchSmcTelemetry(activePair) {
             initSmcChart();
             try {
-                const res = await fetch(`/api/smc_telemetry?pair=${encodeURIComponent(activePair || 'XAUUSD/XAGUSD')}`);
+                const res = await fetch(`/api/smc_telemetry?pair=${encodeURIComponent(activePair || 'XAUUSD/XAUUSD')}`);
                 if (!res.ok) return;
                 const smc = await res.json();
                 
@@ -1298,7 +1298,7 @@
                 // Update Top-Left Live HUD Overlay Banner on Chart
                 const hudBanner = document.getElementById('smc-hud-banner');
                 if (hudBanner) {
-                    const pairName = smc.symbol_pair || activePair || 'XAUUSD/XAGUSD';
+                    const pairName = smc.symbol_pair || activePair || 'XAUUSD/XAUUSD';
                     const s1Str = smc.m15_bias || 'NEUTRAL ⚪';
                     const s2Str = smc.sweep_status || 'FAIL ⚪';
                     const s3Str = smc.choch_status || 'FAIL ⚪';
@@ -1593,9 +1593,9 @@
                 }
                 
                 // Highlight active asset class button
-                let activePair = data.current_coin || data.active_pair || "XAUUSD vs XAGUSD";
+                let activePair = data.current_coin || data.active_pair || "XAUUSD vs XAUUSD";
                 if (data.forex_enabled === false && (activePair.includes("EURUSD") || activePair.includes("GBPUSD"))) {
-                    if (data.metals_enabled !== false) activePair = "XAUUSD vs XAGUSD";
+                    if (data.metals_enabled !== false) activePair = "XAUUSD vs XAUUSD";
                     else if (data.indices_enabled !== false) activePair = "US30 vs NAS100";
                     else if (data.stocks_enabled !== false) activePair = "AAPL vs MSFT";
                 }
@@ -1678,7 +1678,7 @@
             
             if (pairKey === 'EURUSD/GBPUSD') {
                 document.getElementById('btn-forex').className = 'btn active';
-            } else if (pairKey === 'XAUUSD/XAGUSD') {
+            } else if (pairKey === 'XAUUSD/XAUUSD') {
                 document.getElementById('btn-metals').className = 'btn active';
             } else if (pairKey === 'BTCUSD/ETHUSD') {
                 document.getElementById('btn-crypto').className = 'btn active';

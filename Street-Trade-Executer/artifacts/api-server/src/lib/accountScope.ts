@@ -60,7 +60,7 @@ export async function resolveScopedBotState(requestedLogin?: number | null) {
           session2_enabled, session2_start_hour, session2_end_hour, is_bot_running, updated_at
         )
         VALUES (
-          ${requestedLogin}, ${lbl}, 'XAUUSD/XAGUSD', 'BOT OFFLINE',
+          ${requestedLogin}, ${lbl}, 'XAUUSD/XAUUSD', 'BOT OFFLINE',
           ${cap}, 0.00, 0.00, 0,
           10.0, 20.0, TRUE, FALSE,
           FALSE, TRUE, FALSE, TRUE, FALSE, FALSE,

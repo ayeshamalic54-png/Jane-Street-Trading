@@ -21,7 +21,8 @@ router.get("/config", async (req, res) => {
   try {
     const { botState: state, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, state);
-    const pair = state?.activePair ?? "XAUUSD/XAGUSD";
+    const rawStatePair = state?.activePair ?? "XAUUSD/XAUUSD";
+    const pair = /xag|silver/i.test(rawStatePair) ? "XAUUSD/XAUUSD" : rawStatePair;
     const parts = pair.split("/");
 
     return res.json({
@@ -32,7 +33,7 @@ router.get("/config", async (req, res) => {
       beTriggerUsd: brandMeta.beTriggerUsd,
       activePair: pair,
       symbolA: parts[0] ?? "XAUUSD",
-      symbolB: parts[1] ?? "XAGUSD",
+      symbolB: parts[1] ?? "XAUUSD",
       zEntryThreshold: Number(state?.zEntryThreshold ?? 3.0),
       maxDailyTrades: Number(state?.maxTrades ?? 30),
       maxDailyLossPercent: 3.0,
@@ -88,8 +89,9 @@ router.post("/config", async (req, res) => {
     const sess2Start = parseSessionHour(curSess.session2StartHour, bodyObj.session2StartHour, bodyObj.session2_start_hour);
     const sess2End = parseSessionHour(curSess.session2EndHour, bodyObj.session2EndHour, bodyObj.session2_end_hour);
 
-    const pairToSave = activePair || state?.activePair || "XAUUSD/XAGUSD";
-    let parts: string[] = ["XAUUSD", "XAGUSD"];
+    const rawPairToSave = activePair || state?.activePair || "XAUUSD/XAUUSD";
+    const pairToSave = /xag|silver/i.test(rawPairToSave) ? "XAUUSD/XAUUSD" : rawPairToSave;
+    let parts: string[] = ["XAUUSD", "XAUUSD"];
     if (pairToSave !== "ALL") {
       parts = pairToSave.split("/");
       if (parts.length !== 2 || !parts[0] || !parts[1]) {

@@ -56,7 +56,7 @@ const PAIR_CATEGORIES: Record<Category, { label: string; pairs: string[] }> = {
   metals: {
     label: "Metals",
     pairs: [
-      "XAUUSD/XAGUSD", "XAGUSD/XAUUSD", "XPTUSD/XPDUSD", "XAUUSD/XPTUSD",
+      "XAUUSD/XAUUSD", "XPTUSD/XPDUSD", "XAUUSD/XPTUSD",
       "XAUUSD/EURUSD", "XAUUSD/GBPUSD", "XAUUSD/USDJPY",
     ],
   },
@@ -842,9 +842,9 @@ export default function Config() {
                         <FormItem>
                           <div className="flex items-center justify-between gap-4">
                             <div className="min-w-0 flex-1 space-y-0.5">
-                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Metals (Gold/Silver)</FormLabel>
+                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Metals (Spot Gold)</FormLabel>
                               <FormDescription className="text-xs leading-relaxed">
-                                Enable trading Spot Gold and Silver.
+                                Enable trading Spot Gold (XAUUSD).
                               </FormDescription>
                             </div>
                             <FormControl>
