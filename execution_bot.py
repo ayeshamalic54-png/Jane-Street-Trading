@@ -22,7 +22,7 @@ def _detect_mt5_broker_offset_sec(symbol=None):
 
     now_utc_ts = time.time()
     candidates = []
-    for sym in (symbol, "XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD"):
+    for sym in (symbol, "XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "US30", "BTCUSD"):
         if sym and sym not in candidates:
             candidates.append(sym)
 
@@ -32,6 +32,26 @@ def _detect_mt5_broker_offset_sec(symbol=None):
             tk = mt5.symbol_info_tick(sym)
             if tk and getattr(tk, "time", 0) and float(tk.time) > 1_000_000_000:
                 tick_times.append(float(tk.time))
+        except Exception:
+            pass
+
+    # Fallback: if broker uses symbol suffixes (e.g., XAUUSDm / EURUSD.pro), probe active positions or visible symbols
+    if not tick_times:
+        try:
+            for p in (mt5.positions_get() or ()):
+                psym = getattr(p, "symbol", None)
+                if psym:
+                    tk = mt5.symbol_info_tick(psym)
+                    if tk and getattr(tk, "time", 0) and float(tk.time) > 1_000_000_000:
+                        tick_times.append(float(tk.time))
+            if not tick_times and hasattr(mt5, "symbols_get"):
+                for s_info in (mt5.symbols_get() or [])[:30]:
+                    if getattr(s_info, "visible", False):
+                        tk = mt5.symbol_info_tick(s_info.name)
+                        if tk and getattr(tk, "time", 0) and float(tk.time) > 1_000_000_000:
+                            tick_times.append(float(tk.time))
+                            if len(tick_times) >= 3:
+                                break
         except Exception:
             pass
 
@@ -45,8 +65,11 @@ def _detect_mt5_broker_offset_sec(symbol=None):
         if -43200 <= diff <= 50400 and (tick_advanced or prev_off is None):
             utc_now = datetime.datetime.now(datetime.timezone.utc)
             utc_wd, utc_hr = utc_now.weekday(), utc_now.hour
-            is_fx_weekend = (utc_wd == 5) or (utc_wd == 4 and utc_hr >= 22) or (utc_wd == 6 and utc_hr < 22)
-            if tick_advanced or not is_fx_weekend:
+            # Cover both NY EDT (21:00 UTC) and EST (22:00 UTC) FX weekend rollovers
+            is_fx_weekend = (utc_wd == 5) or (utc_wd == 4 and utc_hr >= 21) or (utc_wd == 6 and utc_hr < 22)
+            # If the freshest tick is genuinely recent (e.g., weekend crypto or Sunday open), trust it
+            tick_is_fresh = abs(diff) <= 50400 and (not is_fx_weekend or tick_advanced or (now_utc_ts - ref_tick_time) < 7200)
+            if tick_advanced or tick_is_fresh or not is_fx_weekend:
                 est = int(round(diff / 1800.0) * 1800)
                 _BROKER_UTC_OFFSET_CACHE["offset_sec"] = est
                 _BROKER_UTC_OFFSET_CACHE["last_tick_time"] = ref_tick_time
@@ -72,12 +95,12 @@ def is_retcode_success(res):
     if res is None:
         return False
     if isinstance(res, int):
-        return res in [mt5.TRADE_RETCODE_DONE, 10008, 10009, 0]
+        return res in [mt5.TRADE_RETCODE_DONE, 10009]
     retcode = getattr(res, 'retcode', None)
     comment = str(getattr(res, 'comment', '') or '').lower()
-    if retcode in [mt5.TRADE_RETCODE_DONE, 10008, 10009, 0]:
+    if retcode in [mt5.TRADE_RETCODE_DONE, 10009]:
         return True
-    if comment in ["done", "request executed", "order executed"]:
+    if retcode is None and comment in ["done", "request executed", "order executed"]:
         return True
     return False
 
@@ -245,15 +268,9 @@ def send_order(symbol, order_type, price, volume, sl, tp, comment, max_risk_usd=
             logger.error(f"Order rejected due to invalid volume: {result.comment}")
             return None
             
-        # Check if stops are invalid (e.g. SL too close for stock CFD) and retry with sl=0.0
+        # Reject cleanly if stops are invalid instead of ever submitting a naked sl=0.0 order
         if result.retcode == 10016:
-            logger.warning(f"[STOPS HEAL] Retrying order for {symbol} with sl=0.0 due to invalid broker stops level: {result.comment}")
-            request["sl"] = 0.0
-            res_retry = mt5.order_send(request)
-            if is_retcode_success(res_retry):
-                logger.info(f"Order filled successfully after stops auto-correction.")
-                return res_retry
-            logger.error(f"Order rejected due to invalid stops: {result.comment}")
+            logger.error(f"[SAFETY] Order rejected for {symbol} due to invalid broker stops level ({result.comment}); refusing to retry with sl=0.0.")
             return None
 
         # Check if error is due to insufficient margin (10019 "No money")
@@ -546,6 +563,7 @@ def modify_position_sl(ticket, symbol, new_sl):
 
 _SPLIT_ROLE_BY_TICKET = {}
 _NETTING_TP1_TARGETS = {}
+_HYDRATED_NETTING_TICKETS = set()
 
 
 def register_split_tickets(tp1_ticket=None, tp2_ticket=None):
@@ -557,6 +575,12 @@ def register_split_tickets(tp1_ticket=None, tp2_ticket=None):
         _SPLIT_ROLE_BY_TICKET[int(tp1_ticket)] = "TP1"
     if tp2_ticket:
         _SPLIT_ROLE_BY_TICKET[int(tp2_ticket)] = "TP2"
+
+
+def promote_ticket_to_single(ticket):
+    """Demotes a split TP1 ticket to SINGLE role if Leg 2 failed/skipped so BE protection still guards it."""
+    if ticket:
+        _SPLIT_ROLE_BY_TICKET[int(ticket)] = "SINGLE"
 
 
 def register_netting_tp1_target(ticket, symbol, tp1_price, tp1_lots, is_long, entry_price):
@@ -574,6 +598,105 @@ def register_netting_tp1_target(ticket, symbol, tp1_price, tp1_lots, is_long, en
         "entry_price": float(entry_price),
         "completed": False,
     }
+
+
+def hydrate_netting_tp1_targets_from_db(active_positions, login_id=None):
+    """Rebuilds _NETTING_TP1_TARGETS from Postgres after bot restarts for open netting/single trades."""
+    global _HYDRATED_NETTING_TICKETS
+    if not active_positions:
+        return 0
+    unseen = []
+    for pos in active_positions:
+        tid = int(getattr(pos, "ticket", 0) or 0)
+        if tid > 0 and tid not in _NETTING_TP1_TARGETS and tid not in _HYDRATED_NETTING_TICKETS:
+            unseen.append((tid, pos))
+    if not unseen:
+        return 0
+
+    if len(_HYDRATED_NETTING_TICKETS) > 200:
+        _HYDRATED_NETTING_TICKETS = set(list(_HYDRATED_NETTING_TICKETS)[-100:])
+
+    added = 0
+    login_val = resolve_active_login(login_id)
+    acc_info = mt5.account_info() if mt5 else None
+    hedging_mode = getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING", 2)
+    is_hedging_acc = bool(acc_info and getattr(acc_info, "margin_mode", hedging_mode) == hedging_mode)
+
+    conn = None
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        for tid, pos in unseen:
+            _HYDRATED_NETTING_TICKETS.add(tid)
+            if login_val > 0:
+                cur.execute(
+                    """
+                    SELECT t.symbol, t.order_type, t.entry_price, t.comment, s.tp1
+                    FROM trades t
+                    LEFT JOIN signals s ON t.signal_id = s.id
+                    WHERE t.ticket = %s AND t.mt5_login = %s AND t.status = 'OPEN'
+                    LIMIT 1
+                    """,
+                    (tid, login_val),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT t.symbol, t.order_type, t.entry_price, t.comment, s.tp1
+                    FROM trades t
+                    LEFT JOIN signals s ON t.signal_id = s.id
+                    WHERE t.ticket = %s AND t.status = 'OPEN'
+                    LIMIT 1
+                    """,
+                    (tid,),
+                )
+            row = cur.fetchone()
+            if not row:
+                continue
+            db_sym, db_side, db_ep, db_cmt, sig_tp1 = row
+            cmt_u = str(db_cmt or "").upper()
+            # Skip positions whose TP1 was already booked (JS_TP2_NETTING / JS_TP2) or non-netting fallback
+            if "TP2" in cmt_u:
+                _SPLIT_ROLE_BY_TICKET[tid] = "TP2"
+                continue
+            if "TP1" in cmt_u:
+                _SPLIT_ROLE_BY_TICKET[tid] = "TP1"
+                continue
+            if cmt_u not in ("JS_SMC_NETTED", "JS_SMC_STRUCTURE"):
+                continue
+            if is_hedging_acc and cmt_u != "JS_SMC_NETTED":
+                continue
+            if sig_tp1 is None or float(sig_tp1) <= 0:
+                continue
+
+            sym = str(getattr(pos, "symbol", db_sym) or db_sym)
+            pos_vol = float(getattr(pos, "volume", 0.0) or 0.0)
+            entry_px = float(getattr(pos, "price_open", 0.0) or db_ep or 0.0)
+            is_long = (str(db_side or "").upper() == "BUY") or (getattr(pos, "type", 0) == 0)
+            tp1_f = float(sig_tp1)
+            if entry_px <= 0 or ((is_long and tp1_f <= entry_px) or ((not is_long) and tp1_f >= entry_px)):
+                continue
+
+            info = mt5.symbol_info(sym) if mt5 else None
+            min_vol = float(getattr(info, "volume_min", 0.01) or 0.01) if info else 0.01
+            vol_step = float(getattr(info, "volume_step", 0.01) or 0.01) if info else 0.01
+            tp1_lots = max(min_vol, round(round((pos_vol * 0.5) / vol_step) * vol_step, 2))
+            if pos_vol - tp1_lots < min_vol - 1e-9:
+                continue
+
+            register_netting_tp1_target(tid, sym, tp1_f, tp1_lots, is_long, entry_px)
+            added += 1
+            logger.info(f"🔄 [NETTING HYDRATE] Restored TP1 partial target for #{tid} ({sym}) @ {tp1_f:.5f} ({tp1_lots:.2f}/{pos_vol:.2f} lots)")
+        cur.close()
+        conn.close()
+    except Exception as e_hy:
+        logger.debug(f"Netting TP1 DB hydration skipped: {e_hy}")
+        try:
+            if conn:
+                conn.close()
+        except Exception:
+            pass
+    return added
 
 
 def _get_ticket_role(pos) -> str:
@@ -615,7 +738,10 @@ def manage_netting_tp1_partial_and_be(active_positions, modify_fn=None, login_id
     On Netting accounts (1 combined MT5 position), automatically closes 50% at TP1 price,
     updates remaining volume in DB, promotes ticket role to TP2, and moves SL to Breakeven.
     """
-    if not active_positions or not _NETTING_TP1_TARGETS:
+    if not active_positions:
+        return False
+    hydrate_netting_tp1_targets_from_db(active_positions, login_id=login_id)
+    if not _NETTING_TP1_TARGETS:
         return False
 
     any_partial = False
@@ -735,16 +861,34 @@ def apply_pure_breakeven_guard(active_positions, floating_profit=0.0, peak_float
         if entry_p <= 0.0:
             continue
 
-        is_metals = any(m in sym_up for m in ("XAU", "GOLD", "XAG", "SILVER"))
-        is_indices = any(idx in sym_up for idx in ("US30", "DJ30", "WS30", "DOW", "NAS100", "USTEC", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30"))
+        is_gold = any(m in sym_up for m in ("XAU", "GOLD"))
+        is_silver = any(m in sym_up for m in ("XAG", "SILVER"))
+        is_metals = is_gold or is_silver
+        is_indices = any(idx in sym_up for idx in (
+            "US30", "DJ30", "WS30", "DOW", "USIND30", "USA30", "WALLST30",
+            "NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100",
+            "GER40", "GER30", "DAX", "DE40", "DE30", "US500", "SPX", "UK100",
+        ))
+        is_jpy = "JPY" in sym_up
         info = mt5.symbol_info(sym) if mt5 else None
-        digits = int(info.digits) if (info and getattr(info, "digits", None) is not None) else (2 if (is_metals or is_indices) else 5)
-        if is_metals:
+        digits = int(info.digits) if (info and getattr(info, "digits", None) is not None) else (3 if is_silver else (2 if (is_gold or is_indices) else (3 if is_jpy else 5)))
+        if is_gold:
             be_buf = gold_buf
             tol = 0.01
+        elif is_silver:
+            be_buf = 0.02
+            tol = 0.002
         elif is_indices:
-            be_buf = 2.15
+            if any(k in sym_up for k in ("US500", "SPX")):
+                be_buf = 0.50
+            elif any(k in sym_up for k in ("GER40", "GER30", "DAX", "DE40", "DE30")):
+                be_buf = 1.50
+            else:
+                be_buf = 2.15
             tol = 0.05
+        elif is_jpy:
+            be_buf = round(max(fx_buf * 100.0, 0.015), 3)
+            tol = 0.005
         else:
             be_buf = fx_buf
             tol = 0.00005

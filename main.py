@@ -38,16 +38,16 @@ import requests
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
 from data_ingestion import initialize_mt5, ensure_mt5_connected, rebind_pinned_login, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
-from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES, get_account_risk_profile
+from risk_safeguards import check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today, get_broker_today_date, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume, MAX_DAILY_LOSS_PERCENT, get_active_pairs_and_symbols, MAX_CONCURRENT_TRADES, get_account_risk_profile
 from video_strategy_engine import calculate_zscore_and_ema, evaluate_video_strategy_signal
 from smc_strategy_engine import evaluate_smc_strategy_signal, extract_dual_tp_from_reason
 
 
-from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd, register_split_tickets, register_netting_tp1_target, manage_netting_tp1_partial_and_be
+from execution_bot import execute_three_part_trade, execute_three_part_hedge_trade, close_all_positions, modify_sl_for_trade, check_closed_trades, MAGIC_NUMBER, send_order, close_position_by_ticket, is_retcode_success, modify_position_sl, mt5_epoch_to_utc_naive, apply_pure_breakeven_guard, estimate_sl_loss_usd, register_split_tickets, promote_ticket_to_single, register_netting_tp1_target, manage_netting_tp1_partial_and_be
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
-from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login
+from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login
 
 if os.getenv("BOT_MT5_LOGIN"):
     set_active_bot_context(os.getenv("BOT_MT5_LOGIN"), os.getenv("BOT_MT5_LABEL"))
@@ -1120,6 +1120,14 @@ def execute_mt5_smc_order(
     risk_arg = eff_max_risk if category_a in ("metals", "indices") else None
     filled_legs = []
 
+    if can_split_dual and risk_arg is not None:
+        pre_r1 = estimate_sl_loss_usd(symbol_resolved, trade_type, lots_tp1, exec_entry, sl_val, info=info_a) or 0.0
+        pre_rem = round(max(0.0, eff_max_risk - pre_r1), 2)
+        pre_min_r = estimate_sl_loss_usd(symbol_resolved, trade_type, min_vol_a, exec_entry, sl_val, info=info_a)
+        if pre_min_r is not None and pre_min_r > pre_rem + 1e-6:
+            logger.info(f"ℹ️ [SINGLE RUNNER SWITCH] {acct_banner} Remaining budget after TP1 leg (${pre_rem:.2f}) < min-lot risk (${pre_min_r:.2f}); sending full-size SINGLE order instead of half split.")
+            can_split_dual = False
+
     if can_split_dual:
         budget_1 = round(eff_max_risk * (lots_tp1 / max(lots_a, 1e-9)), 2) if risk_arg is not None else None
         res_1 = send_order(
@@ -1131,16 +1139,18 @@ def execute_mt5_smc_order(
             px1 = float(getattr(res_1, "price", 0.0) or exec_entry)
             r1 = estimate_sl_loss_usd(symbol_resolved, trade_type, v1, px1, sl_val, info=info_a) or 0.0
             log_trade_entry(res_1.order, symbol_resolved, side_str, v1, px1, utc_now_naive(), "JS_TP1", signal_id, login_id=login_val, sl=sl_val, tp=tp1_val, suppress_discord=True)
-            filled_legs.append(("TP1", res_1, v1, px1, float(tp1_val), r1))
+            filled_legs.append(["TP1", res_1, v1, px1, float(tp1_val), r1])
 
             rem_risk = round(max(0.0, eff_max_risk - r1), 2) if risk_arg is not None else None
             min_lot_risk = estimate_sl_loss_usd(symbol_resolved, trade_type, min_vol_a, px1, sl_val, info=info_a)
+            leg2_filled = False
             if rem_risk is None or (min_lot_risk is not None and min_lot_risk <= rem_risk + 1e-6):
                 res_2 = send_order(
                     symbol_resolved, trade_type, px1, lots_tp2, sl_val, tp_val, "JS_TP2",
                     max_risk_usd=rem_risk,
                 )
                 if res_2 and is_retcode_success(res_2):
+                    leg2_filled = True
                     v2 = float(getattr(res_2, "volume", 0.0) or lots_tp2)
                     px2 = float(getattr(res_2, "price", 0.0) or px1)
                     r2 = estimate_sl_loss_usd(symbol_resolved, trade_type, v2, px2, sl_val, info=info_a) or 0.0
@@ -1163,11 +1173,43 @@ def execute_mt5_smc_order(
                         except Exception:
                             pass
                         register_netting_tp1_target(res_1.order, symbol_resolved, tp1_val, v1, is_long, comb_px)
-                        filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
+                        filled_legs.append(["TP2", res_2, v2, px2, float(tp_val), r2])
                     else:
                         log_trade_entry(res_2.order, symbol_resolved, side_str, v2, px2, utc_now_naive(), "JS_TP2", signal_id, login_id=login_val, sl=sl_val, tp=tp_val, suppress_discord=True)
                         register_split_tickets(res_1.order, res_2.order)
-                        filled_legs.append(("TP2", res_2, v2, px2, float(tp_val), r2))
+                        filled_legs.append(["TP2", res_2, v2, px2, float(tp_val), r2])
+
+            # Promote solo Leg 1 if Leg 2 skipped/failed so BE protection still guards it
+            if not leg2_filled:
+                promote_ticket_to_single(res_1.order)
+                filled_legs[0][0] = "SINGLE"
+                filled_legs[0][4] = float(tp_val)
+                try:
+                    info_d = mt5.symbol_info(symbol_resolved)
+                    digits_d = int(getattr(info_d, "digits", 2) or 2) if info_d else 2
+                    mt5.order_send({
+                        "action": mt5.TRADE_ACTION_SLTP,
+                        "position": int(res_1.order),
+                        "symbol": symbol_resolved,
+                        "sl": round(float(sl_val), digits_d),
+                        "tp": round(float(tp_val), digits_d),
+                        "magic": MAGIC_NUMBER,
+                    })
+                except Exception:
+                    pass
+                try:
+                    conn_p = get_connection()
+                    cur_p = conn_p.cursor()
+                    cur_p.execute(
+                        "UPDATE trades SET comment = 'JS_SMC_STRUCTURE', tp = %s WHERE ticket = %s AND mt5_login = %s",
+                        (float(tp_val), int(res_1.order), login_val),
+                    )
+                    conn_p.commit()
+                    cur_p.close()
+                    conn_p.close()
+                except Exception:
+                    pass
+                logger.warning(f"⚠️ [SPLIT LEG 2 SKIPPED/FAILED] Promoted solo #{res_1.order} ({symbol_resolved}) to JS_SMC_STRUCTURE (SINGLE BE protection + TP2 {tp_val:.2f}).")
         else:
             # Split failed on leg 1 -> clean fallback to single structural order at primary target
             can_split_dual = False
@@ -2117,8 +2159,27 @@ _CORRELATED_CLUSTER_MAP = {
 }
 
 
+def _normalize_asset_key(symbol: str) -> str:
+    """Normalizes broker symbols across dotted (.m) and non-dotted (EURUSDm) suffixes."""
+    s = str(symbol or "").upper().split(".")[0]
+    for canon, aliases in (
+        ("US30", ("US30", "DJ30", "WS30", "DOW", "USIND30", "USA30", "WALLST30", "DJI")),
+        ("NAS100", ("NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100")),
+        ("US500", ("US500", "SPX", "SP500")),
+        ("GER40", ("GER40", "GER30", "DAX", "DE40", "DE30")),
+        ("XAUUSD", ("XAUUSD", "GOLD")),
+        ("XAGUSD", ("XAGUSD", "SILVER")),
+    ):
+        if any(a in s for a in aliases):
+            return canon
+    for fx_len in (6,):
+        if len(s) > fx_len and s[:6].isalpha() and s[6:].isalpha():
+            return s[:6]
+    return s
+
+
 def _get_correlated_base_symbols(symbol: str) -> tuple:
-    base = str(symbol or "").upper().split(".")[0]
+    base = _normalize_asset_key(symbol)
     for key, cluster in _CORRELATED_CLUSTER_MAP.items():
         if key in base:
             return cluster
@@ -2133,15 +2194,15 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
       (e.g. NAS100 SL loss locks NAS100 + US30 + US500 for 45 mins to stop whipsaws).
     Returns: (in_cooldown: bool, reason: str)
     """
-    pair_key = f"{symbol_a.upper().split('.')[0]}/{symbol_b.upper().split('.')[0]}"
+    base_a = _normalize_asset_key(symbol_a)
+    base_b = _normalize_asset_key(symbol_b)
+    pair_key = f"{base_a}/{base_b}"
     expiry = GLOBAL_PAIR_COOLDOWNS.get(pair_key, 0)
     if time.time() < expiry:
         return True, "Memory Cooldown Active"
 
     try:
-        base_a = str(symbol_a or "").upper().split(".")[0]
-        base_b = str(symbol_b or "").upper().split(".")[0]
-        cluster_bases = set(_get_correlated_base_symbols(base_a)) | {base_a, base_b}
+        cluster_bases = {_normalize_asset_key(x) for x in _get_correlated_base_symbols(base_a)} | {base_a, base_b}
         login_val = resolve_active_login()
 
         conn = get_connection()
@@ -2153,23 +2214,23 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
         if login_val > 0:
             cur.execute(
                 """
-                SELECT symbol, profit, close_time, entry_time, status
+                SELECT ticket, signal_id, symbol, profit, close_time, entry_time, status
                 FROM trades
                 WHERE mt5_login = %s
                   AND (entry_time >= %s OR close_time >= %s)
                 ORDER BY COALESCE(close_time, entry_time) DESC
-                LIMIT 20
+                LIMIT 30
                 """,
                 (login_val, loss_window, loss_window),
             )
         else:
             cur.execute(
                 """
-                SELECT symbol, profit, close_time, entry_time, status
+                SELECT ticket, signal_id, symbol, profit, close_time, entry_time, status
                 FROM trades
                 WHERE (entry_time >= %s OR close_time >= %s)
                 ORDER BY COALESCE(close_time, entry_time) DESC
-                LIMIT 20
+                LIMIT 30
                 """,
                 (loss_window, loss_window),
             )
@@ -2177,24 +2238,37 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
         cur.close()
         conn.close()
 
-        for tr_sym, tr_profit, tr_close_t, tr_entry_t, tr_status in recent_rows:
-            tr_base = str(tr_sym or "").upper().split(".")[0]
+        # Aggregate split TP1+TP2 legs per signal_id so two -$4 legs correctly register as -$8 SL loss
+        closed_signal_groups = {}
+        for tr_ticket, tr_sig_id, tr_sym, tr_profit, tr_close_t, tr_entry_t, tr_status in recent_rows:
+            tr_base = _normalize_asset_key(tr_sym)
             ref_time = tr_close_t or tr_entry_t
             if ref_time is None:
                 continue
-            mins_ago = max(0.0, (now_utc - ref_time).total_seconds() / 60.0)
-            is_closed_loss = (str(tr_status or "").upper() == "CLOSED") and (tr_profit is not None) and (float(tr_profit) <= -5.0)
-            if is_closed_loss and any(cb in tr_base or tr_base == cb for cb in cluster_bases) and mins_ago < 45.0:
-                rem = max(1, int(round(45.0 - mins_ago)))
-                return True, f"45m Post-SL Correlated Lock ({tr_base} ${float(tr_profit):.2f}, {rem}m remaining)"
-            if (tr_base == base_a or tr_base == base_b) and ref_time >= ten_mins_ago:
+            ref_naive = ref_time.replace(tzinfo=None) if getattr(ref_time, "tzinfo", None) else ref_time
+            mins_ago = max(0.0, (now_utc - ref_naive).total_seconds() / 60.0)
+            if (tr_base == base_a or tr_base == base_b) and ref_naive >= ten_mins_ago:
                 rem10 = max(1, int(round(10.0 - mins_ago)))
                 return True, f"10m Same-Asset Cooldown ({tr_base}, {rem10}m remaining)"
+            if str(tr_status or "").upper() == "CLOSED" and tr_profit is not None:
+                grp_key = f"sig:{int(tr_sig_id)}" if tr_sig_id is not None else f"tkt:{int(tr_ticket)}"
+                grp = closed_signal_groups.setdefault(grp_key, {"base": tr_base, "profit": 0.0, "ref": ref_naive})
+                grp["profit"] += float(tr_profit)
+                if ref_naive > grp["ref"]:
+                    grp["ref"] = ref_naive
+
+        for grp in closed_signal_groups.values():
+            tr_base = grp["base"]
+            tr_profit = grp["profit"]
+            mins_ago = max(0.0, (now_utc - grp["ref"]).total_seconds() / 60.0)
+            if tr_profit <= -5.0 and (tr_base in cluster_bases) and mins_ago < 45.0:
+                rem = max(1, int(round(45.0 - mins_ago)))
+                return True, f"45m Post-SL Correlated Lock ({tr_base} ${tr_profit:.2f}, {rem}m remaining)"
 
         # Also enforce Post-SL / Post-Close cooldown on closed Signals-Only outcomes for this account
         sig_rows = get_recent_closed_signal_outcomes(window_minutes=45, login_id=login_val)
         for s_sym, s_st, s_pnl, s_closed_t, s_ts in sig_rows:
-            s_base = str(s_sym or "").upper().split(".")[0]
+            s_base = _normalize_asset_key(s_sym)
             ref_time = s_closed_t or s_ts
             if ref_time is None:
                 continue
@@ -2202,7 +2276,7 @@ def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
             mins_ago = max(0.0, (now_utc - ref_naive).total_seconds() / 60.0)
             st_u = str(s_st or "").upper()
             is_sig_loss = (st_u == "SL_HIT") or (s_pnl is not None and float(s_pnl) <= -5.0)
-            if is_sig_loss and any(cb in s_base or s_base == cb for cb in cluster_bases) and mins_ago < 45.0:
+            if is_sig_loss and (s_base in cluster_bases) and mins_ago < 45.0:
                 rem = max(1, int(round(45.0 - mins_ago)))
                 return True, f"45m Signal Post-SL Lock ({s_base}, {rem}m remaining)"
             if (s_base == base_a or s_base == base_b) and ref_naive >= ten_mins_ago:
@@ -2291,10 +2365,14 @@ def manage_spread_positions(symbol_a, symbol_b, z_score, kf=None):
     """
     conn = None
     try:
+        login_val = resolve_active_login()
         conn = get_connection()
         cur = conn.cursor()
-        # Find ALL signal_ids that have at least one OPEN trade in DB (regardless of currently focused pair context)
-        cur.execute("SELECT DISTINCT COALESCE(signal_id, 999999) FROM trades WHERE status = 'OPEN'")
+        # Find ALL signal_ids that have at least one OPEN trade in DB strictly for this MT5 account
+        if login_val > 0:
+            cur.execute("SELECT DISTINCT COALESCE(signal_id, 999999) FROM trades WHERE status = 'OPEN' AND mt5_login = %s", (login_val,))
+        else:
+            cur.execute("SELECT DISTINCT COALESCE(signal_id, 999999) FROM trades WHERE status = 'OPEN'")
         active_signal_ids = [row[0] for row in cur.fetchall()]
         
         if not active_signal_ids:
@@ -2315,10 +2393,16 @@ def manage_spread_positions(symbol_a, symbol_b, z_score, kf=None):
             conds.append("signal_id IS NULL")
             
         where_clause = " OR ".join(conds)
-        cur.execute(
-            f"SELECT ticket, symbol, order_type, lots, comment, COALESCE(signal_id, 999999), entry_time, status FROM trades WHERE {where_clause}",
-            tuple(params)
-        )
+        if login_val > 0:
+            cur.execute(
+                f"SELECT ticket, symbol, order_type, lots, comment, COALESCE(signal_id, 999999), entry_time, status FROM trades WHERE mt5_login = %s AND ({where_clause})",
+                (login_val, *params),
+            )
+        else:
+            cur.execute(
+                f"SELECT ticket, symbol, order_type, lots, comment, COALESCE(signal_id, 999999), entry_time, status FROM trades WHERE {where_clause}",
+                tuple(params),
+            )
         all_trades_for_signals = cur.fetchall()
         cur.close()
         conn.close()
@@ -3061,6 +3145,17 @@ def main():
     last_disk_clean_ts = time.monotonic()
     SMC_ZONES_CACHE = {}
     _USED_M5_SWEEP_KEYS = {}
+    try:
+        for _sig_sym, _sig_act, _sig_ts in get_recent_signal_timestamps(window_minutes=15, login_id=boot_login):
+            if _sig_sym and _sig_act and _sig_ts:
+                _ts_u = to_utc_naive(_sig_ts)
+                if _ts_u is not None:
+                    # Estimate closed M5 bar boundary just prior to insertion time
+                    _bar_dt = _ts_u - datetime.timedelta(minutes=(_ts_u.minute % 5) + 5, seconds=_ts_u.second, microseconds=_ts_u.microsecond)
+                    _p_key = f"{_sig_sym}_{_sig_act}"
+                    LAST_LOGGED_SIGNAL_BAR.setdefault(_p_key, _bar_dt.strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        pass
     smc_counter_cache = {}
     aamd_normal_cache = {}
     _purged_missing_pairs = set()
@@ -3794,10 +3889,11 @@ def main():
                         df_m1.attrs["symbol"] = s_a_resolved
                         df_m1.attrs["category"] = cat_a
 
-                sweep_set = _USED_M5_SWEEP_KEYS.setdefault(s_a_resolved, set())
-                if len(sweep_set) > 60:
-                    for _old_sw in list(sweep_set)[:len(sweep_set) - 60]:
-                        sweep_set.discard(_old_sw)
+                _sweep_hist = _USED_M5_SWEEP_KEYS.setdefault(s_a_resolved, [])
+                if len(_sweep_hist) > 60:
+                    _USED_M5_SWEEP_KEYS[s_a_resolved] = _sweep_hist[-60:]
+                    _sweep_hist = _USED_M5_SWEEP_KEYS[s_a_resolved]
+                sweep_set = set(_sweep_hist)
 
                 # Pass live M1/M5/M15 data along with live broker tick price (p_a) and M1 LTF DB toggle
                 action = "NONE"
@@ -3813,6 +3909,7 @@ def main():
                     used_m5_sweeps=sweep_set,
                     m1_ltf_override=M1_LTF_ENABLED,
                 )
+                new_sweep_keys = [k for k in sweep_set if k not in _sweep_hist]
                 vid_reason = smc_reason
                 if smc_sig == "BUY":
                     action = "BUY_SPREAD"
@@ -4098,7 +4195,9 @@ def main():
                                 "smc_sl_dist": cand_sl_d,
                                 "reason": smc_reason,
                                 "execution_mode": ("M1_LTF" if "M1 LTF" in str(smc_reason) else "M5_SMC"),
-                                "candle_time": cand_candle_time
+                                "candle_time": cand_candle_time,
+                                "sweep_symbol": s_a_resolved,
+                                "new_sweep_keys": new_sweep_keys,
                             })
                         else:
                             disc_msg = f"SPREAD CHECK FAILED (Spread for {s_a_resolved} exceeded max threshold)"
@@ -4197,7 +4296,7 @@ def main():
                         logger.info(f"🏆 [HIGHEST PROBABILITY RANKING (Single-Trade Lock)] {rank_summary}")
                     best_sig = qualifying_candidates[0]
                 
-                if best_sig is not None:
+                for _exec_pass in ([1] if best_sig is not None else []):
                     best_pair = best_sig["pair"]
                     best_action = best_sig["action"]
                     best_s_a, best_s_b = best_pair
@@ -4220,7 +4319,7 @@ def main():
                             logger.info(f"ML Filter Evaluation for {best_s_a}/{best_s_b} | Win Probability: {proba_success*100:.1f}%")
                             if proba_success < 0.65:
                                 logger.info(f"ML Filter: Skipping trade because probability {proba_success*100:.1f}% is below threshold 65%")
-                                continue
+                                break
                         except Exception as ml_err:
                             logger.error(f"ML inference error: {ml_err}")
                             
@@ -4269,7 +4368,7 @@ def main():
                         exec_prof_chk = get_smc_asset_profile(symbol=S_A_resolved, category=best_cat_a, ref_price=entry_a)
                         if best_cat_a != "crypto" and (sl_dist <= 0 or sl_dist > float(exec_prof_chk["max_sl_cap"]) + 1e-6):
                             logger.warning(f"🛑 [POST-TICK SL CAP GUARD] {S_A_resolved} ({best_action}) SL dist {sl_dist:.2f} invalid or exceeds cap {float(exec_prof_chk['max_sl_cap']):.2f}. Skipping signal.")
-                            continue
+                            break
 
                         # Condition 9: Pure SMC/ICT M15 Dual Structural Take Profit Targets (TP1 Partial + TP2 Runner)
                         if best_sig.get("smc_tp") and best_sig["smc_tp"] is not None:
@@ -4285,7 +4384,7 @@ def main():
 
                         if best_cat_a != "crypto" and (tp_dist <= 0 or (tp_dist / sl_dist) < 1.40):
                             logger.warning(f"🛑 [POST-TICK R:R GUARD] {S_A_resolved} ({best_action}) compressed R:R {(tp_dist / sl_dist) if sl_dist > 0 else 0:.2f} < 1.40. Skipping signal.")
-                            continue
+                            break
 
                         info_pip_a = mt5.symbol_info(S_A_resolved)
                         pt_a = info_pip_a.point if info_pip_a else 0.0001
@@ -4309,10 +4408,8 @@ def main():
                         actual_lots_a = lots_a
                         if (best_cat_a in ("metals", "indices") or "XAU" in S_A.upper() or "XAG" in S_A.upper()) and (sl_dist <= 0 or actual_lots_a <= 0):
                             logger.warning(f"🛑 [MAX ${dyn_max_risk_usd:.0f} RISK GUARD] {acct_exec_prof['banner']} Skipping {S_A_resolved} ({best_action}) — SL dist={sl_dist:.2f} invalid or broker min_vol exceeds ${dyn_max_risk_usd:.2f} cap.")
-                            continue
+                            break
 
-                        COOLDOWN_DIRECTIONS[current_pair_context] = best_action
-                        
                         lots_b = get_hedge_quantity(S_A, S_B, actual_lots_a, best_sig["beta"], best_cat_a, best_cat_b)
                         
                         order_type_b, side_b, price_b, sl_sign_b = get_hedge_execution_parameters(best_action, best_sig["beta"], best_sig["tick_b"])
@@ -4323,64 +4420,67 @@ def main():
                         pair_sig_key = f"{S_A}_{best_action}"
                         
                         sig_exec_mode = best_sig.get("execution_mode") or ("M1_LTF" if (best_cat_a == "indices" and M1_LTF_ENABLED) else "M5_SMC")
-                        if LAST_LOGGED_SIGNAL_BAR.get(pair_sig_key) != sig_bar_time:
-                            LAST_LOGGED_SIGNAL_BAR[pair_sig_key] = sig_bar_time
-                            signal_id = log_signal(
-                                S_A, S_B, 
-                                best_sig["price_a"], best_sig["price_b"], 
-                                best_sig["beta"], 0.0, 
-                                best_sig["z_score"], best_sig["net_obi"], 
-                                best_action,
-                                entry_price=entry_a,
-                                sl=sl_a,
-                                tp1=tp1_val,
-                                tp=tp2_val,
-                                signal_lots=actual_lots_a,
-                                execution_mode=sig_exec_mode,
-                                signal_status=("OPEN" if not AUTO_EXECUTE else "EXECUTED"),
-                                mt5_login=current_login,
-                                account_label=acct_exec_prof["label"],
-                            )
-                            logger.info(f"✅ [SIGNAL RECORDED #{signal_id}] {acct_exec_prof['banner']} {S_A} ({best_action}) | Mode: {sig_exec_mode} | Lots: {actual_lots_a:.2f} | Entry: {entry_a:.5f} | SL: {sl_a:.5f} | TP: {tp2_val:.5f} | Bar: {sig_bar_time}")
-                            # When Auto-Execute is OFF, send Signals-Only Discord alert once.
-                            # When Auto-Execute is ON, execute_mt5_smc_order sends ONE unified post-fill Discord alert (prevents 2x Discord spam).
-                            if not AUTO_EXECUTE:
-                                try:
-                                    send_discord_signal_notification(
-                                        action=best_action,
-                                        symbol_a=S_A,
-                                        symbol_b=S_B,
-                                        z_score=best_sig["z_score"],
-                                        entry_a=entry_a,
-                                        sl_a=sl_a,
-                                        tp1=tp1_val,
-                                        tp2=tp2_val,
-                                        tp3=tp3_val,
-                                        lots_a=actual_lots_a,
-                                        entry_b=entry_b,
-                                        sl_b=sl_b,
-                                        lots_b=lots_b,
-                                        side_b=side_b,
-                                        is_signal_only=True,
-                                        execution_mode=sig_exec_mode,
-                                        login_id=current_login,
-                                    )
-                                except Exception as e_notify:
-                                    logger.error(f"Error preparing Discord notification: {e_notify}")
-                        else:
-                            signal_id = None
-                            logger.info(f"⏳ [SIGNAL DEDUP] Signal {pair_sig_key} for bar {sig_bar_time} already recorded. Skipping duplicate signal.")
+                        if LAST_LOGGED_SIGNAL_BAR.get(pair_sig_key) == sig_bar_time:
+                            logger.info(f"⏳ [SIGNAL DEDUP] Signal {pair_sig_key} for bar {sig_bar_time} already recorded. Skipping duplicate execution.")
+                            break
 
-                        # If Auto-Execution is toggled OFF (Signals Only Mode), stop here!
+                        init_sig_status = "OPEN" if not AUTO_EXECUTE else "PENDING"
+                        signal_id = log_signal(
+                            S_A, S_B, 
+                            best_sig["price_a"], best_sig["price_b"], 
+                            best_sig["beta"], 0.0, 
+                            best_sig["z_score"], best_sig["net_obi"], 
+                            best_action,
+                            entry_price=entry_a,
+                            sl=sl_a,
+                            tp1=tp1_val,
+                            tp=tp2_val,
+                            signal_lots=actual_lots_a,
+                            execution_mode=sig_exec_mode,
+                            signal_status=init_sig_status,
+                            mt5_login=current_login,
+                            account_label=acct_exec_prof["label"],
+                        )
                         if not AUTO_EXECUTE:
+                            LAST_LOGGED_SIGNAL_BAR[pair_sig_key] = sig_bar_time
+                            COOLDOWN_DIRECTIONS[current_pair_context] = best_action
+                            sw_sym = best_sig.get("sweep_symbol")
+                            if sw_sym and best_sig.get("new_sweep_keys"):
+                                sw_lst = _USED_M5_SWEEP_KEYS.setdefault(sw_sym, [])
+                                for _nk in best_sig["new_sweep_keys"]:
+                                    if _nk not in sw_lst:
+                                        sw_lst.append(_nk)
+                            logger.info(f"✅ [SIGNAL RECORDED #{signal_id}] {acct_exec_prof['banner']} {S_A} ({best_action}) | Mode: {sig_exec_mode} | Lots: {actual_lots_a:.2f} | Entry: {entry_a:.5f} | SL: {sl_a:.5f} | TP: {tp2_val:.5f} | Bar: {sig_bar_time}")
+                            try:
+                                send_discord_signal_notification(
+                                    action=best_action,
+                                    symbol_a=S_A,
+                                    symbol_b=S_B,
+                                    z_score=best_sig["z_score"],
+                                    entry_a=entry_a,
+                                    sl_a=sl_a,
+                                    tp1=tp1_val,
+                                    tp2=tp2_val,
+                                    tp3=tp3_val,
+                                    lots_a=actual_lots_a,
+                                    entry_b=entry_b,
+                                    sl_b=sl_b,
+                                    lots_b=lots_b,
+                                    side_b=side_b,
+                                    is_signal_only=True,
+                                    execution_mode=sig_exec_mode,
+                                    login_id=current_login,
+                                )
+                            except Exception as e_notify:
+                                logger.error(f"Error preparing Discord notification: {e_notify}")
                             logger.info(f"📢 [SIGNALS ONLY MODE 🟢] {acct_exec_prof['banner']} {sig_exec_mode} SMC conditions verified. Signal #{signal_id} logged to Dashboard & Discord (tracking TP/SL exit automatically). MT5 order placement SKIPPED per user configuration.")
-                            continue
+                            break
 
                     except Exception as e_sig_prep:
                         logger.error(f"Error in signal preparation / logging: {e_sig_prep}")
-                        if not AUTO_EXECUTE:
-                            continue
-                    
+                        break
+
+                    exec_filled = False
                     if is_long:
                         if best_cat_a == "crypto":
                             usdt_bal, _ = get_binance_usdt_balance()
@@ -4392,6 +4492,7 @@ def main():
                                 best_sig["price_a"] + sl_dist, best_sig["price_a"] + max(tp_dist, sl_dist * 1.5), best_sig["price_a"] + max(tp_dist * 1.5, sl_dist * 3.5),
                                 signal_id=signal_id
                             ):
+                                exec_filled = True
                                 order_type_b, side_b, price_b, sl_sign_b = get_hedge_execution_parameters(best_action, best_sig["beta"], best_sig["tick_b"])
                                 sl_b = price_b + sl_sign_b * sl_dist_b
                                 if best_cat_b == "crypto":
@@ -4408,7 +4509,7 @@ def main():
                                     if res_hedge and res_hedge.retcode == mt5.TRADE_RETCODE_DONE:
                                         log_trade_entry(res_hedge.order, S_B, side_b, qty_b, res_hedge.price, utc_now_naive(), "JS_HEDGE", signal_id)
                         else:
-                            execute_mt5_smc_order(
+                            res_mt5_buy = execute_mt5_smc_order(
                                 symbol_resolved=S_A_resolved,
                                 symbol_b_resolved=S_B_resolved,
                                 category_a=best_cat_a,
@@ -4422,6 +4523,7 @@ def main():
                                 signal_id=signal_id,
                                 max_risk_usd=dyn_max_risk_usd,
                             )
+                            exec_filled = (res_mt5_buy is not None)
 
                     else:
                         if best_cat_a == "crypto":
@@ -4434,6 +4536,7 @@ def main():
                                 best_sig["price_a"] - sl_dist, best_sig["price_a"] - max(tp_dist, sl_dist * 1.5), best_sig["price_a"] - max(tp_dist * 1.5, sl_dist * 3.5),
                                 signal_id=signal_id
                             ):
+                                exec_filled = True
                                 order_type_b, side_b, price_b, sl_sign_b = get_hedge_execution_parameters(best_action, best_sig["beta"], best_sig["tick_b"])
                                 sl_b = price_b + sl_sign_b * sl_dist_b
                                 if best_cat_b == "crypto":
@@ -4450,7 +4553,7 @@ def main():
                                     if res_hedge and res_hedge.retcode == mt5.TRADE_RETCODE_DONE:
                                         log_trade_entry(res_hedge.order, S_B, side_b, qty_b, res_hedge.price, utc_now_naive(), "JS_HEDGE", signal_id)
                         else:
-                            execute_mt5_smc_order(
+                            res_mt5_sell = execute_mt5_smc_order(
                                 symbol_resolved=S_A_resolved,
                                 symbol_b_resolved=S_B_resolved,
                                 category_a=best_cat_a,
@@ -4464,6 +4567,23 @@ def main():
                                 signal_id=signal_id,
                                 max_risk_usd=dyn_max_risk_usd,
                             )
+                            exec_filled = (res_mt5_sell is not None)
+
+                    if exec_filled:
+                        update_signal_execution_status(signal_id, "EXECUTED")
+                        LAST_LOGGED_SIGNAL_BAR[pair_sig_key] = sig_bar_time
+                        COOLDOWN_DIRECTIONS[current_pair_context] = best_action
+                        sw_sym = best_sig.get("sweep_symbol")
+                        if sw_sym and best_sig.get("new_sweep_keys"):
+                            sw_lst = _USED_M5_SWEEP_KEYS.setdefault(sw_sym, [])
+                            for _nk in best_sig["new_sweep_keys"]:
+                                if _nk not in sw_lst:
+                                    sw_lst.append(_nk)
+                        peak_floating_profit = 0.0
+                        logger.info(f"✅ [SIGNAL RECORDED #{signal_id}] {acct_exec_prof['banner']} {S_A} ({best_action}) EXECUTED | Mode: {sig_exec_mode} | Lots: {actual_lots_a:.2f} | Entry: {entry_a:.5f} | SL: {sl_a:.5f} | TP: {tp2_val:.5f} | Bar: {sig_bar_time}")
+                    else:
+                        update_signal_execution_status(signal_id, "FAILED")
+                        logger.warning(f"⚠️ [EXECUTION ABORTED] {S_A_resolved} ({best_action}) did not fill; marked signal #{signal_id} FAILED without burning sweep key.")
                     invalidate_trades_cache()
 
             # ── POST-TP1 & HIGH-R PURE RISK-FREE BREAKEVEN PROTECTION (NO TRAILING STOP, NO STAGNATION) ──
@@ -4540,7 +4660,7 @@ def main():
             )
 
             update_daily_metrics(
-                datetime.date.today(),
+                get_broker_today_date(),
                 start_equity=daily_start_equity,
                 current_equity=current_equity,
                 max_dd=peak_dd_p,

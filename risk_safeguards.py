@@ -149,18 +149,32 @@ def increment_trades_count():
 
 def get_broker_today_date():
     """
-    Returns today's date adjusted to the broker's MT5 server time.
-    Falls back to system date if MT5 is not connected or symbol tick cannot be read.
+    Returns today's date adjusted to the broker's MT5 server time (decoded in UTC).
+    MT5 tick.time stores broker server time as a pseudo-UTC epoch, so decoding
+    with datetime.timezone.utc prevents local OS timezone (+5h PKT) day shifts.
     """
     try:
-        tick = mt5.symbol_info_tick("EURUSD")
+        tick = None
+        for probe in ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "US30", "BTCUSD"):
+            tk = mt5.symbol_info_tick(probe)
+            if tk and getattr(tk, "time", 0) and float(tk.time) > 1_000_000_000:
+                tick = tk
+                break
+        if tick is None and hasattr(mt5, "symbols_get"):
+            for sym_info in (mt5.symbols_get() or [])[:25]:
+                nm = getattr(sym_info, "name", None)
+                if not nm:
+                    continue
+                tk = mt5.symbol_info_tick(nm)
+                if tk and getattr(tk, "time", 0) and float(tk.time) > 1_000_000_000:
+                    tick = tk
+                    break
         if tick:
-            # tick.time is epoch timestamp of the broker server
-            broker_time = datetime.datetime.fromtimestamp(tick.time)
+            broker_time = datetime.datetime.fromtimestamp(float(tick.time), datetime.timezone.utc)
             return broker_time.date()
     except Exception:
         pass
-    return datetime.date.today()
+    return datetime.datetime.now(datetime.timezone.utc).date()
 
 def get_or_create_daily_start_equity(current_equity):
     """
@@ -444,9 +458,9 @@ def get_pip_size(symbol: str) -> float:
     s = symbol.upper()
     if "JPY" in s:
         return 0.01
-    if any(x in s for x in ["XAU", "XPT", "XPD", "PLAT", "PALL"]):
+    if any(x in s for x in ["XAU", "GOLD", "XPT", "XPD", "PLAT", "PALL"]):
         return 1.0
-    if "XAG" in s:
+    if any(x in s for x in ["XAG", "SILVER"]):
         return 0.1
     if "BTC" in s:
         return 1.0
@@ -457,7 +471,11 @@ def get_pip_size(symbol: str) -> float:
     if any(x in s for x in ["XRP", "ADA", "DOGE", "MATIC"]):
         return 0.0001
     # Handle Indices & Stocks
-    if any(x in s for x in ["US500", "US30", "NAS100", "USTEC", "US100", "DJ30", "WS30", "DOW", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX", "DJI", "NDX"]):
+    if any(x in s for x in [
+        "US500", "SPX", "US30", "DJ30", "WS30", "DOW", "DJI", "USIND30", "USA30", "WALLST30",
+        "NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100",
+        "GER40", "GER30", "DAX", "DE40", "DE30", "UK100",
+    ]):
         return 1.0
     if any(x in s for x in ["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"]):
         return 0.1
@@ -466,16 +484,22 @@ def get_pip_size(symbol: str) -> float:
 def is_spread_valid(symbol):
     """Returns True if the current market spread is below the threshold and market is open."""
     info = mt5.symbol_info(symbol)
-    if info and info.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL:
+    if info is None:
+        logger.warning(f"Market info unavailable for {symbol}; blocking entry as spread/market status cannot be verified.")
+        return False
+    if info.trade_mode != mt5.SYMBOL_TRADE_MODE_FULL:
         logger.warning(f"Market for {symbol} is currently closed (Broker Trade Mode: {info.trade_mode}). US stock market opens at 9:30 AM EST / 6:30 PM PKT.")
         return False
 
     tick = mt5.symbol_info_tick(symbol)
     if tick is None or tick.bid <= 0 or tick.ask <= 0:
         return False
-        
+
     spread = tick.ask - tick.bid
-    
+    if spread < 0:
+        logger.warning(f"Corrupt/crossed quote for {symbol}: bid={tick.bid}, ask={tick.ask}")
+        return False
+
     # Calculate spread in pips
     pip_size = get_pip_size(symbol)
     spread_pips = spread / pip_size
@@ -487,15 +511,15 @@ def is_spread_valid(symbol):
         # For crypto, use 0.1% of current price as the threshold in pips
         price = (tick.bid + tick.ask) / 2.0
         max_spread = (price * 0.001) / pip_size
-    elif any(x in s for x in ["XAU", "XPT", "XPD", "PLAT", "PALL"]):
+    elif any(x in s for x in ["XAU", "GOLD", "XPT", "XPD", "PLAT", "PALL"]):
         max_spread = 1.20  # Prop firm spread threshold for Gold ($1.20 max vs $60 typo at pip_size=1.0)
-    elif "XAG" in s:
+    elif any(x in s for x in ["XAG", "SILVER"]):
         max_spread = 1.20  # $0.12 max Silver spread at pip_size=0.1 (was $8.00 typo)
     elif any(x in s for x in ["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"]):
         max_spread = 30.0
-    elif any(x in s for x in ["US30", "DJ30", "WS30", "DOW", "DJI"]):
+    elif any(x in s for x in ["US30", "DJ30", "WS30", "DOW", "DJI", "USIND30", "USA30", "WALLST30"]):
         max_spread = 10.0  # Institutional US30 spread guard (10 pts max)
-    elif any(x in s for x in ["NAS100", "USTEC", "US100", "NDX", "NQ"]):
+    elif any(x in s for x in ["NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100", "NQ"]):
         max_spread = 8.0   # Institutional NAS100 spread guard (8 pts max)
     elif any(x in s for x in ["US500", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "SPX"]):
         max_spread = 8.0

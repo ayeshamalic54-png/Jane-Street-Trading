@@ -1281,6 +1281,73 @@ def close_signal_only_trade(signal_id, status, close_price=None, simulated_profi
         if conn:
             conn.close()
 
+
+def update_signal_execution_status(signal_id, status):
+    """Updates signals.signal_status cleanly (e.g. PENDING -> EXECUTED or FAILED)."""
+    if not signal_id:
+        return False
+    conn = None
+    try:
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE signals SET signal_status = %s WHERE id = %s",
+            (str(status), int(signal_id)),
+        )
+        changed = cur.rowcount > 0
+        conn.commit()
+        cur.close()
+        return changed
+    except Exception as e:
+        print(f"Error updating signal status #{signal_id} -> {status}: {e}")
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def get_recent_signal_timestamps(window_minutes=15, login_id=None):
+    """Returns recent non-FAILED signals for boot-time duplicate-bar hydration."""
+    conn = None
+    try:
+        login_val = resolve_active_login(login_id)
+        conn = get_connection()
+        cur = conn.cursor()
+        if login_val > 0:
+            cur.execute(
+                """
+                SELECT symbol_a, action, timestamp
+                FROM signals
+                WHERE COALESCE(mt5_login, %s) = %s
+                  AND COALESCE(UPPER(signal_status), '') <> 'FAILED'
+                  AND timestamp >= (CURRENT_TIMESTAMP - (%s * INTERVAL '1 minute'))
+                ORDER BY id DESC
+                LIMIT 30
+                """,
+                (login_val, login_val, int(window_minutes)),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT symbol_a, action, timestamp
+                FROM signals
+                WHERE COALESCE(UPPER(signal_status), '') <> 'FAILED'
+                  AND timestamp >= (CURRENT_TIMESTAMP - (%s * INTERVAL '1 minute'))
+                ORDER BY id DESC
+                LIMIT 30
+                """,
+                (int(window_minutes),),
+            )
+        rows = cur.fetchall()
+        cur.close()
+        return rows
+    except Exception:
+        return []
+    finally:
+        if conn:
+            conn.close()
+
+
 def send_discord_message(content, login_id=None):
     """Sends a general plain text message or embed to the Discord Webhook (per-login optional)."""
     import requests

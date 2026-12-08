@@ -384,7 +384,7 @@ def detect_market_structure(df, symbol=None, category=None):
     if len(swing_highs) < 2 or len(swing_lows) < 2:
         swing_highs, swing_lows = get_swing_points(df, n_left=2, n_right=2, min_amplitude=min_amp * 0.65)
     if len(swing_highs) < 2 or len(swing_lows) < 2:
-        swing_highs, swing_lows = get_swing_points(df, n_left=2, n_right=2)
+        swing_highs, swing_lows = get_swing_points(df, n_left=2, n_right=2, min_amplitude=min_amp * 0.40)
 
     if len(swing_highs) < 2 or len(swing_lows) < 2:
         return 'NEUTRAL'
@@ -461,8 +461,12 @@ def detect_market_structure(df, symbol=None, category=None):
             return 'BULLISH'
         return 'NEUTRAL'
     elif has_hl and not has_ll:
+        if key_support is not None and curr_close < key_support:
+            return 'BEARISH'
         return 'BULLISH'
     elif has_lh and not has_hh:
+        if key_resistance is not None and curr_close > key_resistance:
+            return 'BULLISH'
         return 'BEARISH'
     return 'NEUTRAL'
 
@@ -739,24 +743,11 @@ def detect_smc_zones(df, min_idx=0, sweep_low=None, sweep_high=None, symbol=None
     last_price = closes[-1]
 
     profile = get_smc_asset_profile(df, symbol=symbol, category=category, ref_price=last_price)
-    if profile["key"] in ("us30", "nas100", "ger40", "gold"):
-        min_gap = profile["min_fvg_gap"]
-        max_dist = profile["max_dist"]
-        min_ob_disp = profile["min_ob_disp"]
-        mit_tol = profile["mit_tol"]
-        sweep_margin = profile["sweep_margin"]
-    elif last_price > 20:
-        min_gap = 0.04       # Silver / Platinum / JPY
-        max_dist = 2.00
-        min_ob_disp = 0.06
-        mit_tol = 0.02
-        sweep_margin = 0.50
-    else:
-        min_gap = 0.00018    # Forex (1.8 pips)
-        max_dist = 0.0080
-        min_ob_disp = 0.00025
-        mit_tol = 0.00010
-        sweep_margin = 0.50
+    min_gap = profile["min_fvg_gap"]
+    max_dist = profile["max_dist"]
+    min_ob_disp = profile["min_ob_disp"]
+    mit_tol = profile["mit_tol"]
+    sweep_margin = profile["sweep_margin"]
 
     raw_bull_fvgs = []
     raw_bear_fvgs = []
@@ -931,27 +922,27 @@ def compute_impulse_retracement(
     Returns (in_discount_premium: bool, retrace_ratio: float, fib_100: float, fib_0: float).
     """
     if df is None or sweep_idx < 0 or closed_idx <= sweep_idx + 1:
-        return True, 1.0, float(sweep_extreme), float(sweep_extreme)
+        return False, 0.0, float(sweep_extreme), float(sweep_extreme)
 
     highs = df['high'].values
     lows = df['low'].values
     end_slice = min(len(df), int(closed_idx))
     if end_slice <= sweep_idx + 1:
-        return True, 1.0, float(sweep_extreme), float(sweep_extreme)
+        return False, 0.0, float(sweep_extreme), float(sweep_extreme)
 
     if is_bullish:
         fib_100 = min(float(sweep_extreme), float(np.min(lows[sweep_idx:end_slice])))
         fib_0 = float(np.max(highs[sweep_idx:end_slice]))
         leg_range = fib_0 - fib_100
         if leg_range < float(min_structural_depth or 0.0) or leg_range <= 1e-9:
-            return True, 1.0, fib_100, fib_0
+            return False, 0.0, fib_100, fib_0
         retrace_ratio = max(0.0, (fib_0 - float(closed_low)) / leg_range)
     else:
         fib_100 = max(float(sweep_extreme), float(np.max(highs[sweep_idx:end_slice])))
         fib_0 = float(np.min(lows[sweep_idx:end_slice]))
         leg_range = fib_100 - fib_0
         if leg_range < float(min_structural_depth or 0.0) or leg_range <= 1e-9:
-            return True, 1.0, fib_100, fib_0
+            return False, 0.0, fib_100, fib_0
         retrace_ratio = max(0.0, (float(closed_high) - fib_0) / leg_range)
 
     return (retrace_ratio >= min_retrace_ratio), round(retrace_ratio, 4), fib_100, fib_0

@@ -737,23 +737,28 @@ def evaluate_smc_strategy_signal(
         return "NONE", None, None, 0.0, "Insufficient candle history for closed candle confirmation"
 
     if is_already_closed:
-        closed_idx = len(eval_df) - 1
-        closed_row = eval_df.iloc[-1]
-        prev_closed_row = eval_df.iloc[-2]
-        price = live_price if live_price is not None else float(closed_row['close'])
+        m15_eval = df_m15
+        eval_closed = eval_df
+        price = live_price if live_price is not None else float(eval_closed.iloc[-1]['close'])
     else:
         curr_live_row = eval_df.iloc[-1]
-        closed_idx = len(eval_df) - 2
-        closed_row = eval_df.iloc[-2]      # STRICT CLOSED CONFIRMATION BAR
-        prev_closed_row = eval_df.iloc[-3] # Prior closed bar for 2-candle retest+rejection
+        eval_closed = eval_df.iloc[:-1].reset_index(drop=True)
+        m15_eval = df_m15.iloc[:-1].reset_index(drop=True) if len(df_m15) > 15 else df_m15
         price = live_price if live_price is not None else float(curr_live_row['close'])
+
+    if len(eval_closed) < 4:
+        return "NONE", None, None, 0.0, "Insufficient closed candle history"
+
+    closed_idx = len(eval_closed) - 1
+    closed_row = eval_closed.iloc[-1]      # STRICT CLOSED CONFIRMATION BAR
+    prev_closed_row = eval_closed.iloc[-2] # Prior closed bar for 2-candle retest+rejection
 
     closed_close = float(closed_row['close'])
     closed_open = float(closed_row['open'])
     closed_low = float(closed_row['low'])
     closed_high = float(closed_row['high'])
 
-    profile = get_smc_asset_profile(df_m15, symbol=symbol, category=category, ref_price=closed_close)
+    profile = get_smc_asset_profile(m15_eval, symbol=symbol, category=category, ref_price=closed_close)
     is_metals = (profile["category"] == "metals")
     is_high_pt = profile["is_high_point"]
     wick_buf = profile["wick_buf"]
@@ -769,23 +774,23 @@ def evaluate_smc_strategy_signal(
     sl_prefix = "$" if is_metals else ("" if is_high_pt else "")
     sl_suffix = "" if is_metals else ("pts" if is_high_pt else "")
 
-    # S1: M15 Market Structure Bias
-    structure = detect_market_structure(df_m15, symbol=symbol, category=category)
+    # S1: Closed M15 Market Structure Bias
+    structure = detect_market_structure(m15_eval, symbol=symbol, category=category)
     is_m15_bullish = (structure == 'BULLISH')
     is_m15_bearish = (structure == 'BEARISH')
 
-    # S2: M5 Liquidity Sweep (SL Hunt)
-    sell_sweep, buy_sweep = detect_liquidity_sweep(eval_df, symbol=symbol, category=category)
+    # S2: M5 Liquidity Sweep (SL Hunt on closed candles only)
+    sell_sweep, buy_sweep = detect_liquidity_sweep(eval_closed, symbol=symbol, category=category)
     has_sell_sweep, sweep_low_price, sl_swing_val, sell_sweep_idx = sell_sweep
     has_buy_sweep, sweep_high_price, sh_swing_val, buy_sweep_idx = buy_sweep
 
     # S3: M5 CHoCH / BOS Reversal (After Sweep)
-    has_bull_choch, bull_choch_lvl, bull_choch_idx = detect_choch_bos(eval_df, sell_sweep_idx, is_bullish=True) if has_sell_sweep else (False, 0.0, -1)
-    has_bear_choch, bear_choch_lvl, bear_choch_idx = detect_choch_bos(eval_df, buy_sweep_idx, is_bullish=False) if has_buy_sweep else (False, 0.0, -1)
+    has_bull_choch, bull_choch_lvl, bull_choch_idx = detect_choch_bos(eval_closed, sell_sweep_idx, is_bullish=True) if has_sell_sweep else (False, 0.0, -1)
+    has_bear_choch, bear_choch_lvl, bear_choch_idx = detect_choch_bos(eval_closed, buy_sweep_idx, is_bullish=False) if has_buy_sweep else (False, 0.0, -1)
 
     # S4: Displacement Leg FVG + Fresh Post-Sweep Order Blocks (OB)
-    zones_bull = detect_smc_zones(eval_df, min_idx=sell_sweep_idx, sweep_low=sweep_low_price, symbol=symbol, category=category) if has_bull_choch else {'bullish_fvg': [], 'bullish_ob': []}
-    zones_bear = detect_smc_zones(eval_df, min_idx=buy_sweep_idx, sweep_high=sweep_high_price, symbol=symbol, category=category) if has_bear_choch else {'bearish_fvg': [], 'bearish_ob': []}
+    zones_bull = detect_smc_zones(eval_closed, min_idx=sell_sweep_idx, sweep_low=sweep_low_price, symbol=symbol, category=category) if has_bull_choch else {'bullish_fvg': [], 'bullish_ob': []}
+    zones_bear = detect_smc_zones(eval_closed, min_idx=buy_sweep_idx, sweep_high=sweep_high_price, symbol=symbol, category=category) if has_bear_choch else {'bearish_fvg': [], 'bearish_ob': []}
 
     # S5: Confirmed Closed-Candle POI Retest (FVG / OB+FVG / OB) + >=45% Discount/Premium OTE Gate
     bull_fvg_list = zones_bull.get('bullish_fvg_meta') or zones_bull.get('bullish_fvg', [])
@@ -814,14 +819,14 @@ def evaluate_smc_strategy_signal(
     pull_hi_m5 = max(closed_high, float(prev_closed_row['high']))
     bull_in_ote, bull_retrace, _, _ = (
         compute_impulse_retracement(
-            eval_df, sell_sweep_idx, sweep_low_price, closed_idx, pull_hi_m5, pull_lo_m5,
+            eval_closed, sell_sweep_idx, sweep_low_price, closed_idx, pull_hi_m5, pull_lo_m5,
             is_bullish=True, min_structural_depth=profile["min_structural_depth"], min_retrace_ratio=min_ote_ratio,
         )
         if in_bull_poi else (False, 0.0, 0.0, 0.0)
     )
     bear_in_ote, bear_retrace, _, _ = (
         compute_impulse_retracement(
-            eval_df, buy_sweep_idx, sweep_high_price, closed_idx, pull_hi_m5, pull_lo_m5,
+            eval_closed, buy_sweep_idx, sweep_high_price, closed_idx, pull_hi_m5, pull_lo_m5,
             is_bullish=False, min_structural_depth=profile["min_structural_depth"], min_retrace_ratio=min_ote_ratio,
         )
         if in_bear_poi else (False, 0.0, 0.0, 0.0)
@@ -855,7 +860,7 @@ def evaluate_smc_strategy_signal(
     )
 
     # Freshness & Structure Invalidation Guard (18 M5 bars = 90 mins window)
-    n_candles = len(eval_df)
+    n_candles = len(eval_closed)
     candles_since_bear_choch = 0
     candles_since_bull_choch = 0
     if has_bear_choch:
@@ -887,8 +892,8 @@ def evaluate_smc_strategy_signal(
     front_run_lbl = "$1.10" if is_metals else (f"{profile['ob_buf']:.2f}pts" if is_high_pt else "3.5p")
     min_target_rrr = 1.60
 
-    sell_sweep_key = _get_sweep_key(True, sell_sweep_idx, sweep_low_price, eval_df) if has_sell_sweep else None
-    buy_sweep_key = _get_sweep_key(False, buy_sweep_idx, sweep_high_price, eval_df) if has_buy_sweep else None
+    sell_sweep_key = _get_sweep_key(True, sell_sweep_idx, sweep_low_price, eval_closed) if has_sell_sweep else None
+    buy_sweep_key = _get_sweep_key(False, buy_sweep_idx, sweep_high_price, eval_closed) if has_buy_sweep else None
     sell_sweep_used = bool(sell_sweep_key and used_m5_sweeps is not None and sell_sweep_key in used_m5_sweeps)
     buy_sweep_used = bool(buy_sweep_key and used_m5_sweeps is not None and buy_sweep_key in used_m5_sweeps)
 
@@ -898,7 +903,7 @@ def evaluate_smc_strategy_signal(
     # ── 1. BUY SIGNAL EVALUATION (UNIFIED STRICT SMC + PROTECTED ANCHOR + RESCUE) ──
     if is_m15_bullish and has_sell_sweep and has_bull_choch and has_bull_zone and in_bull_fvg and p5_buy_rejection:
         sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
-            is_bull=True, eval_df=eval_df, df_m15=df_m15,
+            is_bull=True, eval_df=eval_closed, df_m15=m15_eval,
             sweep_idx=sell_sweep_idx, sweep_extreme=sweep_low_price, choch_lvl=bull_choch_lvl,
             candles_since_choch=candles_since_bull_choch, matched_fvg=matched_bull_poi,
             poi_kind=bull_poi_kind, retrace_ratio=bull_retrace,
@@ -915,7 +920,7 @@ def evaluate_smc_strategy_signal(
     # ── 2. SELL SIGNAL EVALUATION (UNIFIED STRICT SMC + PROTECTED ANCHOR + RESCUE) ──
     if is_m15_bearish and has_buy_sweep and has_bear_choch and has_bear_zone and in_bear_fvg and p5_sell_rejection:
         sig_out, custom_step8_s, custom_step9_s, m5_candidate_sl, scan_tp = _evaluate_m5_directional_entry(
-            is_bull=False, eval_df=eval_df, df_m15=df_m15,
+            is_bull=False, eval_df=eval_closed, df_m15=m15_eval,
             sweep_idx=buy_sweep_idx, sweep_extreme=sweep_high_price, choch_lvl=bear_choch_lvl,
             candles_since_choch=candles_since_bear_choch, matched_fvg=matched_bear_poi,
             poi_kind=bear_poi_kind, retrace_ratio=bear_retrace,
@@ -935,7 +940,7 @@ def evaluate_smc_strategy_signal(
     if m1_ltf_active and df_m1 is not None and len(df_m1) >= 25:
         if is_m15_bullish and has_sell_sweep:
             m1_sig, m1_info = _evaluate_m1_ltf_refinement(
-                True, df_m15, eval_df, df_m1, sell_sweep_idx, sweep_low_price,
+                True, m15_eval, eval_closed, df_m1, sell_sweep_idx, sweep_low_price,
                 price, is_already_closed, profile, bypass_filters, sweep_already_used=sell_sweep_used,
             )
             if m1_sig is not None:
@@ -943,7 +948,7 @@ def evaluate_smc_strategy_signal(
                 return m1_sig
         elif is_m15_bearish and has_buy_sweep:
             m1_sig, m1_info = _evaluate_m1_ltf_refinement(
-                False, df_m15, eval_df, df_m1, buy_sweep_idx, sweep_high_price,
+                False, m15_eval, eval_closed, df_m1, buy_sweep_idx, sweep_high_price,
                 price, is_already_closed, profile, bypass_filters, sweep_already_used=buy_sweep_used,
             )
             if m1_sig is not None:
@@ -1036,11 +1041,11 @@ def evaluate_smc_strategy_signal(
             if is_m15_bullish:
                 sl_p_check = (sweep_low_price - wick_buf) if has_sell_sweep else (price - fallback_sl_dist)
                 sl_d_check = max(min_dist, price - sl_p_check)
-                scan_tp, scan_rrr = _compute_m15_opposing_target(True, df_m15, price, sl_d_check, is_metals, profile=profile)
+                scan_tp, scan_rrr = _compute_m15_opposing_target(True, m15_eval, price, sl_d_check, is_metals, profile=profile)
             elif is_m15_bearish:
                 sl_p_check = (sweep_high_price + wick_buf) if has_buy_sweep else (price + fallback_sl_dist)
                 sl_d_check = max(min_dist, sl_p_check - price)
-                scan_tp, scan_rrr = _compute_m15_opposing_target(False, df_m15, price, sl_d_check, is_metals, profile=profile)
+                scan_tp, scan_rrr = _compute_m15_opposing_target(False, m15_eval, price, sl_d_check, is_metals, profile=profile)
             else:
                 scan_rrr = 2.00
                 scan_tp = 0.0

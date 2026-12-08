@@ -175,6 +175,176 @@ class SignalParityAndGuardTests(unittest.TestCase):
             bias_us30 = si.detect_market_structure(us_df, symbol="US30", category="indices")
         self.assertEqual(bias_us30, "BEARISH")
 
+    def test_send_order_rejects_10016_without_naked_sl_zero(self):
+        import execution_bot as eb
+
+        self.assertFalse(eb.is_retcode_success(0))
+        self.assertFalse(eb.is_retcode_success(10008))
+        self.assertTrue(eb.is_retcode_success(10009))
+
+        sent_requests = []
+        mock_info = types.SimpleNamespace(
+            digits=2, volume_min=0.01, volume_step=0.01, filling_mode=1, trade_tick_size=0.01, trade_tick_value=0.01
+        )
+        mock_tick = types.SimpleNamespace(bid=3800.00, ask=3800.30, time=1765180000)
+
+        def fake_order_send(req):
+            sent_requests.append(dict(req))
+            return types.SimpleNamespace(retcode=10016, comment="Invalid stops")
+
+        with patch.object(eb.mt5, "symbol_info", return_value=mock_info), \
+             patch.object(eb.mt5, "symbol_info_tick", return_value=mock_tick), \
+             patch.object(eb.mt5, "order_send", side_effect=fake_order_send), \
+             patch.object(eb.mt5, "last_error", return_value=(10016, "Invalid stops")):
+            res = eb.send_order("XAUUSD", 0, 3800.30, 0.05, 3795.00, 3820.00, "JS_TP1", max_risk_usd=None)
+
+        self.assertIsNone(res)
+        self.assertTrue(len(sent_requests) >= 1)
+        self.assertTrue(all(r.get("sl", 0.0) > 0.0 for r in sent_requests), "Must never retry with sl=0.0 on retcode 10016")
+
+    def test_broker_today_date_and_spread_guard_hardening(self):
+        import risk_safeguards as rs
+
+        # 2026-12-08 21:30:00 UTC pseudo-epoch on broker clock (e.g. UTC+2 -> Dec 8 23:30)
+        broker_pseudo_ts = datetime.datetime(2026, 12, 8, 23, 30, 0, tzinfo=datetime.timezone.utc).timestamp()
+        with patch.object(rs.mt5, "symbol_info_tick", return_value=types.SimpleNamespace(time=broker_pseudo_ts)):
+            self.assertEqual(rs.get_broker_today_date(), datetime.date(2026, 12, 8))
+
+        # Missing symbol_info must fail safe (False), crossed quotes (ask < bid) must fail, NQ100 must use index pip_size=1.0
+        with patch.object(rs.mt5, "symbol_info", return_value=None):
+            self.assertFalse(rs.is_spread_valid("NQ100"))
+
+        ok_info = types.SimpleNamespace(trade_mode=getattr(rs.mt5, "SYMBOL_TRADE_MODE_FULL", 4))
+        with patch.object(rs.mt5, "symbol_info", return_value=ok_info):
+            with patch.object(rs.mt5, "symbol_info_tick", return_value=types.SimpleNamespace(bid=26000.0, ask=25999.0)):
+                self.assertFalse(rs.is_spread_valid("NQ100"))
+            with patch.object(rs.mt5, "symbol_info_tick", return_value=types.SimpleNamespace(bid=26000.0, ask=26003.5)):
+                self.assertTrue(rs.is_spread_valid("NQ100"))
+            with patch.object(rs.mt5, "symbol_info_tick", return_value=types.SimpleNamespace(bid=26000.0, ask=26012.0)):
+                self.assertFalse(rs.is_spread_valid("NQ100"))
+
+    def test_cooldown_aggregates_split_leg_losses_and_matches_suffixes(self):
+        import main
+
+        main.GLOBAL_PAIR_COOLDOWNS.clear()
+        now_naive = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        # Split TP1 + TP2 under signal_id=77 each lose -$4.50 (total -$9.00 <= -$5.00), closing 15m ago on non-dotted US30m
+        rows = [
+            (1001, 77, "US30m", -4.50, now_naive - datetime.timedelta(minutes=15), now_naive - datetime.timedelta(minutes=30), "CLOSED"),
+            (1002, 77, "US30m", -4.50, now_naive - datetime.timedelta(minutes=15), now_naive - datetime.timedelta(minutes=30), "CLOSED"),
+        ]
+        fake_conn = unittest.mock.MagicMock()
+        fake_conn.cursor.return_value.fetchall.return_value = rows
+        with patch.object(main, "resolve_active_login", return_value=530316), \
+             patch.object(main, "get_connection", return_value=fake_conn), \
+             patch.object(main, "get_recent_closed_signal_outcomes", return_value=[]):
+            in_cd, rsn = main.is_pair_in_cooldown("NAS100.a", "NAS100.a")
+        self.assertTrue(in_cd)
+        self.assertIn("45m Post-SL Correlated Lock", rsn)
+
+    def test_hydrate_netting_tp1_targets_from_db(self):
+        import execution_bot as eb
+
+        eb._NETTING_TP1_TARGETS.clear()
+        eb._HYDRATED_NETTING_TICKETS.clear()
+        pos_net = types.SimpleNamespace(ticket=9901, symbol="XAUUSD", volume=0.06, price_open=3770.0, type=0)
+        pos_done = types.SimpleNamespace(ticket=9902, symbol="US30", volume=0.50, price_open=50400.0, type=1)
+        fake_conn = unittest.mock.MagicMock()
+        fake_cur = fake_conn.cursor.return_value
+        fake_cur.fetchone.side_effect = [
+            ("XAUUSD", "BUY", 3770.0, "JS_SMC_NETTED", 3790.0),
+            ("US30", "SELL", 50400.0, "JS_TP2_NETTING", 50250.0),
+        ]
+        sym_info = types.SimpleNamespace(volume_min=0.01, volume_step=0.01)
+        acc_net = types.SimpleNamespace(margin_mode=0)
+        with patch.object(eb, "resolve_active_login", return_value=530316), \
+             patch.object(eb, "get_connection", return_value=fake_conn), \
+             patch.object(eb.mt5, "account_info", return_value=acc_net), \
+             patch.object(eb.mt5, "symbol_info", return_value=sym_info):
+            added = eb.hydrate_netting_tp1_targets_from_db([pos_net, pos_done], login_id=530316)
+
+        self.assertEqual(added, 1)
+        self.assertIn(9901, eb._NETTING_TP1_TARGETS)
+        self.assertAlmostEqual(eb._NETTING_TP1_TARGETS[9901]["tp1_price"], 3790.0)
+        self.assertAlmostEqual(eb._NETTING_TP1_TARGETS[9901]["tp1_lots"], 0.03)
+        self.assertNotIn(9902, eb._NETTING_TP1_TARGETS)
+
+    def test_detect_smc_zones_uses_silver_profile_margin(self):
+        import smc_indicators as si
+
+        # 5-bar Silver DF where bull FVG low_b=32.45 (i=4: lows[4]=32.55, highs[2]=32.45) sits 0.25 below sweep_low=32.70.
+        # Under silver profile (sweep_margin=0.05), 32.45 < 32.70 - 0.05 = 32.65 -> MUST NOT attach FVG!
+        df = pd.DataFrame({
+            "open":  [32.40, 32.42, 32.43, 32.50, 32.56],
+            "high":  [32.44, 32.46, 32.45, 32.60, 32.68],
+            "low":   [32.38, 32.40, 32.41, 32.46, 32.55],
+            "close": [32.42, 32.44, 32.44, 32.58, 32.65],
+        })
+        zones = si.detect_smc_zones(df, min_idx=0, sweep_low=32.70, symbol="XAGUSD", category="metals")
+        self.assertEqual(zones["bullish_fvg"], [])
+
+    def test_compute_impulse_retracement_rejects_weak_or_short_legs(self):
+        import smc_indicators as si
+
+        df = pd.DataFrame({
+            "high":  [3800.0, 3800.4, 3800.5, 3800.3, 3800.4],
+            "low":   [3799.5, 3799.9, 3800.0, 3799.8, 3800.0],
+            "close": [3800.0, 3800.3, 3800.4, 3800.1, 3800.3],
+        })
+        ok_short, r_short, _, _ = si.compute_impulse_retracement(df, 1, 3799.9, 2, 3800.5, 3800.0, is_bullish=True, min_structural_depth=2.5)
+        self.assertFalse(ok_short)
+        self.assertEqual(r_short, 0.0)
+
+        ok_weak, r_weak, _, _ = si.compute_impulse_retracement(df, 0, 3799.5, 4, 3800.4, 3800.0, is_bullish=True, min_structural_depth=2.5)
+        self.assertFalse(ok_weak)
+        self.assertEqual(r_weak, 0.0)
+
+    def test_market_structure_hl_break_and_no_zero_amplitude_noise(self):
+        import smc_indicators as si
+
+        # Micro $0.20 oscillations on Gold (min_amp=$3.0 -> 0.40 floor=$1.20) must return NEUTRAL
+        micro_prices = [3800.0 + (0.15 if i % 2 == 0 else -0.15) for i in range(25)]
+        df_micro = pd.DataFrame({
+            "open": micro_prices,
+            "high": [p + 0.1 for p in micro_prices],
+            "low": [p - 0.1 for p in micro_prices],
+            "close": micro_prices,
+        })
+        self.assertEqual(si.detect_market_structure(df_micro, symbol="XAUUSD", category="metals"), "NEUTRAL")
+
+        # HL with close below key_support must flip BEARISH
+        df_break = pd.DataFrame({"open": [3800.0] * 10, "high": [3805.0] * 10, "low": [3795.0] * 10, "close": [3780.0] * 10})
+        sh_hl = [(3810.0, 2), (3810.0, 6)]
+        sl_hl = [(3790.0, 1), (3798.0, 5)]
+        with patch.object(si, "get_swing_points", return_value=(sh_hl, sl_hl)):
+            self.assertEqual(si.detect_market_structure(df_break, symbol="XAUUSD", category="metals"), "BEARISH")
+
+    def test_evaluate_smc_strategy_live_slices_unclosed_bars_identically(self):
+        import smc_strategy_engine as se
+
+        # Build closed M15 and M5 series and append extreme forming dummy bars at the end
+        t15 = pd.date_range("2026-12-08 00:00", periods=30, freq="15min")
+        c15 = [3800.0 + (i * 0.4) for i in range(30)]
+        df15_closed = pd.DataFrame({"time": t15, "open": c15, "high": [x + 1.0 for x in c15], "low": [x - 1.0 for x in c15], "close": c15})
+        df15_live = pd.concat([df15_closed, pd.DataFrame({"time": [t15[-1] + pd.Timedelta(minutes=15)], "open": [3812.0], "high": [3950.0], "low": [3650.0], "close": [3660.0]})], ignore_index=True)
+
+        t5 = pd.date_range("2026-12-08 04:00", periods=20, freq="5min")
+        c5 = [3810.0 + ((-1) ** i) * 0.3 for i in range(20)]
+        df5_closed = pd.DataFrame({"time": t5, "open": c5, "high": [x + 0.8 for x in c5], "low": [x - 0.8 for x in c5], "close": c5})
+        df5_live = pd.concat([df5_closed, pd.DataFrame({"time": [t5[-1] + pd.Timedelta(minutes=5)], "open": [3810.0], "high": [3999.0], "low": [3500.0], "close": [3510.0]})], ignore_index=True)
+
+        with patch.object(se, "detect_market_structure", side_effect=lambda df, **kw: "BEARISH" if float(df["close"].iloc[-1]) < 3700 else "BULLISH") as mock_ms:
+            res_closed = se.evaluate_smc_strategy_signal(df15_closed, df5_closed, category="metals", symbol="XAUUSD", live_price=3812.0, is_already_closed=True)
+            res_live = se.evaluate_smc_strategy_signal(df15_live, df5_live, category="metals", symbol="XAUUSD", live_price=3812.0, is_already_closed=False)
+
+        self.assertEqual(res_closed[0], res_live[0])
+        self.assertEqual(res_closed[1], res_live[1])
+        self.assertEqual(res_closed[2], res_live[2])
+        self.assertEqual(mock_ms.call_count, 2)
+        # Neither call saw the extreme 3660 unclosed M15 bar!
+        self.assertEqual(len(mock_ms.call_args_list[0][0][0]), 30)
+        self.assertEqual(len(mock_ms.call_args_list[1][0][0]), 30)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
