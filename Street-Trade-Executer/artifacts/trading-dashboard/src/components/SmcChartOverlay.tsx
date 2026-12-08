@@ -41,7 +41,6 @@ function TradingViewEmbedded({ symbol, interval = "5" }: { symbol: string; inter
     if (s === "USDCHF") return "FX:USDCHF";
     if (s === "NZDUSD") return "FX:NZDUSD";
     if (s === "XAUUSD" || s === "GOLD") return "OANDA:XAUUSD";
-    if (s === "XAGUSD" || s === "SILVER") return "OANDA:XAGUSD";
     if (s === "BTCUSD" || s === "BTCUSDT") return "BINANCE:BTCUSDT";
     if (s === "ETHUSD" || s === "ETHUSDT") return "BINANCE:ETHUSDT";
     if (s === "SOLUSD" || s === "SOLUSDT") return "BINANCE:SOLUSDT";
@@ -171,7 +170,6 @@ export function SmcChartOverlay({
   const symUp = symbol.toUpperCase();
   const isMetals =
     symUp.includes("XAU") ||
-    symUp.includes("XAG") ||
     symUp.includes("GOLD");
   const isUs30 = ["US30", "DJ30", "WS30", "DOW", "DJI"].some((k) => symUp.includes(k));
   const isNas100 = ["NAS100", "USTEC", "US100", "NDX", "NQ100"].some((k) => symUp.includes(k));
@@ -225,6 +223,49 @@ export function SmcChartOverlay({
 
   const isPassText = (val: string) =>
     typeof val === "string" && (val.includes("PASS") || val.includes("🟢"));
+
+  const telemetryMeta = useMemo(() => {
+    try {
+      const rawJson = telemetry?.fvg_bounds_json ?? telemetry?.fvgBoundsJson;
+      if (!rawJson) return null;
+      return typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+    } catch {
+      return null;
+    }
+  }, [telemetry]);
+
+  const accountRiskUsd = Number(telemetryMeta?.account_risk_usd ?? telemetry?.account_risk_usd ?? 0) > 0
+    ? Number(telemetryMeta?.account_risk_usd ?? telemetry?.account_risk_usd)
+    : 52;
+  const maxRiskLabel = `$${Math.round(accountRiskUsd)}`;
+
+  const activeBlackoutInfo = useMemo(() => {
+    if (telemetryMeta?.blackout_active && telemetryMeta?.blackout_reason) {
+      return { active: true, reason: String(telemetryMeta.blackout_reason) };
+    }
+    const now = new Date();
+    const utcHm = now.getUTCHours() * 60 + now.getUTCMinutes();
+    if (utcHm >= 8 * 60 && utcHm < 8 * 60 + 30) {
+      return { active: true, reason: "EU/London Open Drive Blackout (08:00-08:30 UTC)" };
+    }
+    if (!isGer40) {
+      try {
+        const parts = new Intl.DateTimeFormat("en-US", {
+          timeZone: "America/New_York",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).formatToParts(now);
+        const hh = Number(parts.find((p) => p.type === "hour")?.value ?? -1) % 24;
+        const mm = Number(parts.find((p) => p.type === "minute")?.value ?? -1);
+        const nyHm = hh * 60 + mm;
+        if (nyHm >= 9 * 60 + 15 && nyHm < 9 * 60 + 45) {
+          return { active: true, reason: "NYSE Cash Open Volatility Blackout (09:15-09:45 ET)" };
+        }
+      } catch {}
+    }
+    return { active: false, reason: "" };
+  }, [telemetryMeta, isGer40]);
 
   // Check Step 1 (M15 Bias)
   const isM15Bullish = rawM15Bias.includes("BULLISH");
@@ -2002,6 +2043,12 @@ export function SmcChartOverlay({
 
         {/* Live Metrics Pills - Clean, High Contrast */}
         <div className="flex flex-wrap items-center gap-2 self-end md:self-center font-mono text-xs">
+          {activeBlackoutInfo.active && (
+            <div className="px-3 py-1 rounded bg-rose-950/90 border border-rose-400 text-rose-200 font-bold shadow-sm flex items-center gap-1.5 animate-pulse text-[11px]">
+              <span className="w-2 h-2 rounded-full bg-rose-400" />
+              <span>🚫 {activeBlackoutInfo.reason}</span>
+            </div>
+          )}
           {isMetals && new Date().getUTCHours() === 21 && (
             <div className="px-3 py-1 rounded bg-amber-950/90 border border-amber-400 text-amber-200 font-bold shadow-sm flex items-center gap-1.5 animate-pulse text-[11px]">
               <span className="w-2 h-2 rounded-full bg-amber-400" />
@@ -2037,9 +2084,9 @@ export function SmcChartOverlay({
               {isTradeActive
                 ? Math.abs(slPrice - entryPrice) < (isIndices ? 2.5 : isMetals ? 0.40 : (isJpy ? 0.04 : 0.0004))
                   ? `🛡️ BREAKEVEN SL: ${pricePrefix}${fmtPx(slPrice)} (Risk-Free)`
-                  : `🔴 ACTIVE SL: ${pricePrefix}${fmtPx(slPrice)} (${(isMetals || isIndices) ? "~$52 Risk" : "Max $52"})`
+                  : `🔴 ACTIVE SL: ${pricePrefix}${fmtPx(slPrice)} (~${maxRiskLabel} | 1.40R BE)`
                 : s2Pass
-                ? `🔒 SL (${bufBadgeStr} Buf): ${pricePrefix}${fmtPx(slPrice)} (Max $52)`
+                ? `🔒 SL (${bufBadgeStr} Buf): ${pricePrefix}${fmtPx(slPrice)} (Max ${maxRiskLabel})`
                 : "⏳ SL: Locks at Sweep (C2)"}
             </div>
             <div className={cn(
@@ -2208,10 +2255,8 @@ export function SmcChartOverlay({
                   {chartTimeframe === "M1" && hasRealM1
                     ? "⚡ REAL MT5 M1 (1m) FEED ⇄"
                     : hasRealM5
-                    ? (chartTimeframe === "M1" ? "📐 M1 VIEW (LOADING MT5 M1) ⇄" : "⚡ REAL MT5 M5 (5m) FEED ⇄")
-                    : chartTimeframe === "M1"
-                    ? "📐 M1 (1m) CANVAS ⇄"
-                    : "📐 M5 (5m) CANVAS ⇄"}
+                    ? (chartTimeframe === "M1" ? "⏳ M1 LOADING (SHOWING MT5 M5) ⇄" : "⚡ REAL MT5 M5 (5m) FEED ⇄")
+                    : `⏳ SCHEMATIC PREVIEW — AWAITING MT5 ${chartTimeframe} SYNC ⇄`}
                 </button>
               </div>
 
@@ -2389,7 +2434,12 @@ export function SmcChartOverlay({
 
         {/* ACTIVE CHART DISPLAY: REAL TRADINGVIEW (M1 / M5) OR SMC DIAGRAM CANVAS */}
         {activeTab === "tv" ? (
-          <TradingViewEmbedded key={`${symbol}_${chartTimeframe}`} symbol={symbol} interval={chartTimeframe === "M1" ? "1" : "5"} />
+          <div>
+            <div className="px-3 py-1 bg-indigo-950/50 border-b border-indigo-500/20 text-[10px] font-mono text-indigo-200 flex items-center justify-between">
+              <span>TradingView Feed ({symbol} CFD) — Reference OANDA/CFD chart; Bot executes on exact MT5 Broker candles in the SMC tab.</span>
+            </div>
+            <TradingViewEmbedded key={`${symbol}_${chartTimeframe}`} symbol={symbol} interval={chartTimeframe === "M1" ? "1" : "5"} />
+          </div>
         ) : (
           <>
           {/* SVG Canvas with Crisp Rendering and Real-time Mouse + Mobile Touch Tracking */}
@@ -3487,7 +3537,7 @@ export function SmcChartOverlay({
                 ) : (
                   <Clock className="w-4 h-4 text-zinc-500" />
                 )}
-                {showM1Mode ? "C4: M1 Displacement FVG / OB" : "C4: M5 Displacement FVG / OB"}
+                {showM1Mode ? "C4: M1 Displacement FVG" : "C4: M5 Displacement FVG"}
               </span>
               <Badge
                 variant="outline"
@@ -3503,8 +3553,8 @@ export function SmcChartOverlay({
             </div>
             <p className="text-[11px] text-zinc-300 leading-snug">
               {s4Pass
-                ? `Institutional POI (${String(fvgStatus).includes("M1") ? "M1 FVG/OB" : "M5 FVG/OB"}) formed on Sweep-to-CHoCH leg.`
-                : `Waiting for ${showM1Mode ? "M1" : "M5"} displacement Fair Value Gap or Order Block.`}
+                ? `Institutional POI (${String(fvgStatus).includes("M1") ? "M1 FVG" : "M5 FVG"}) formed on Sweep-to-CHoCH leg (naked OB-only blocked).`
+                : `Waiting for ${showM1Mode ? "M1" : "M5"} displacement Fair Value Gap (naked OB-only disabled).`}
             </p>
           </div>
 
@@ -3548,10 +3598,10 @@ export function SmcChartOverlay({
             </div>
             <p className="text-[11px] text-zinc-300 leading-snug">
               {closedRejectPass
-                ? `Closed ${String(s7Status).includes("M1") || showM1Mode ? "M1 LTF" : "M5"} candle tapped FVG/OB inside Discount/Premium (OTE) & rejected.`
+                ? `Closed ${String(s7Status).includes("M1") || showM1Mode ? "M1 LTF" : "M5"} matching-color candle tapped FVG (OTE 38.2%+) & rejected.`
                 : closedRejectFail
                 ? (String(s7Status).includes("FAIL") ? s7Status : s6Status || "Closed POI rejection check failed — awaiting fresh setup.")
-                : `Waits for pullback into FVG/OB (50%+ Fib Discount/Premium) + closed rejection.`}
+                : `Waits for pullback into FVG (38.2%+ OTE) + strict directional candle close.`}
             </p>
           </div>
 
@@ -3594,8 +3644,8 @@ export function SmcChartOverlay({
                 {slTpFail
                   ? (s8Fail ? s8Status : s9Status)
                   : slTpPass
-                  ? `Tight M1 SL (${pricePrefix}${fmtPx(slPrice)}, 38pt+ floor / ${capBadgeStr} cap) + M15 TP ${effectiveTpPrice > 0 ? `${pricePrefix}${fmtPx(effectiveTpPrice)} ` : ""}(>=1.85R, <=$52 risk).`
-                  : `Enforces 38pt min SL floor, ${capBadgeStr} cap, <=$52 risk & >=1.85R M15 Target.`}
+                  ? `Tight M1 SL (${pricePrefix}${fmtPx(slPrice)}, 38pt+ floor / ${capBadgeStr} cap) + M15 TP ${effectiveTpPrice > 0 ? `${pricePrefix}${fmtPx(effectiveTpPrice)} ` : ""}(>=1.85R, max ${maxRiskLabel} risk, 1.40R BE).`
+                  : `Enforces 38pt min SL floor, ${capBadgeStr} cap, <=${maxRiskLabel} risk & >=1.85R M15 Target.`}
               </p>
             </div>
           ) : (
@@ -3629,7 +3679,7 @@ export function SmcChartOverlay({
                     ? s8Status
                     : s8Pass
                     ? `${String(s8Status).includes("FVG-Refined") ? "FVG-Defense Refined SL" : `Sweep ± ${bufBadgeStr}`} (${pricePrefix}${fmtPx(slPrice)}) within ${capBadgeStr} (${defaultMaxSlCap.toFixed(isMetals || isIndices ? 1 : 4)}) cap.`
-                    : `Will lock ${bufBadgeStr} behind Sweep extreme (max ${capBadgeStr} cap, <=$52 risk).`}
+                    : `Will lock ${bufBadgeStr} behind Sweep extreme (max ${capBadgeStr} cap, <=${maxRiskLabel} risk, 1.40R BE).`}
                 </p>
               </div>
 

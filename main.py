@@ -4059,6 +4059,21 @@ def main():
                     zone_dict["m1_active"] = bool(m1_ltf_now)
                     zone_dict["execution_mode"] = exec_mode_str
                     zone_dict["conditions_count"] = 6 if m1_ltf_now else 7
+                    try:
+                        acct_tel_prof = get_account_risk_profile(current_login, current_equity)
+                        zone_dict["account_risk_usd"] = float(acct_tel_prof.get("max_risk_usd", 52.0))
+                        zone_dict["be_trigger_r"] = 1.40
+                        zone_dict["allow_ob_only"] = False
+                        blk_tel, blk_tel_reason = is_market_microstructure_blackout(
+                            symbol=s_a_resolved,
+                            end_hour=risk_safeguards.SESSION_END_HOUR,
+                            session2_enabled=getattr(risk_safeguards, "SESSION2_ENABLED", True),
+                            end2_hour=getattr(risk_safeguards, "SESSION2_END_HOUR", 22.0),
+                        )
+                        zone_dict["blackout_active"] = bool(blk_tel)
+                        zone_dict["blackout_reason"] = str(blk_tel_reason or "")
+                    except Exception:
+                        pass
 
                     sig_tp1_v, sig_tp2_v = extract_dual_tp_from_reason(vid_reason, opposing_tp_val)
                     eff_tp2 = float(sig_tp2_v if sig_tp2_v > 0 else opposing_tp_val)
