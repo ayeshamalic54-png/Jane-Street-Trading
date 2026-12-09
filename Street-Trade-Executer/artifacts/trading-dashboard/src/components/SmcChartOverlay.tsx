@@ -804,10 +804,26 @@ export function SmcChartOverlay({
         const disp = Math.abs(candles[i].close - candles[i].open);
         if (disp < minDisp) continue;
         if (!foundBull && candles[i - 1].close < candles[i - 1].open && candles[i].close > candles[i].open && candles[i].close > candles[i - 2].high) {
-          foundBull = [candles[i - 1].low, candles[i - 1].high];
+          const obLow = candles[i - 1].low;
+          let mit = false;
+          for (let k = i + 1; k < candles.length - 1; k++) {
+            if (candles[k].close < obLow) {
+              mit = true;
+              break;
+            }
+          }
+          if (!mit) foundBull = [obLow, candles[i - 1].high];
         }
         if (!foundBear && candles[i - 1].close > candles[i - 1].open && candles[i].close < candles[i].open && candles[i].close < candles[i - 2].low) {
-          foundBear = [candles[i - 1].low, candles[i - 1].high];
+          const obHigh = candles[i - 1].high;
+          let mit = false;
+          for (let k = i + 1; k < candles.length - 1; k++) {
+            if (candles[k].close > obHigh) {
+              mit = true;
+              break;
+            }
+          }
+          if (!mit) foundBear = [candles[i - 1].low, obHigh];
         }
         if (foundBull && foundBear) break;
       }
@@ -2253,7 +2269,7 @@ export function SmcChartOverlay({
                   )}
                 >
                   {chartTimeframe === "M1" && hasRealM1
-                    ? "⚡ REAL MT5 M1 (1m) FEED ⇄"
+                    ? (showM1Mode ? "⚡ REAL MT5 M1 (1m) FEED ⇄" : "👁️ MT5 M1 VIEW (BOT RUNS M5) ⇄")
                     : hasRealM5
                     ? (chartTimeframe === "M1" ? "⏳ M1 LOADING (SHOWING MT5 M5) ⇄" : "⚡ REAL MT5 M5 (5m) FEED ⇄")
                     : `⏳ SCHEMATIC PREVIEW — AWAITING MT5 ${chartTimeframe} SYNC ⇄`}

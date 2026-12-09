@@ -712,7 +712,7 @@ def _detect_order_blocks_impl(df, min_disp=0.80, max_dist=18.0, min_idx=0):
             active_bull_obs.append((low_b, high_b))
             active_bull_meta.append((low_b, high_b, int(ob_idx)))
         elif broken_as_breaker:
-            if closes[-1] >= low_b and abs(last_price - low_b) <= max_dist:
+            if closes[-1] <= high_b and abs(last_price - high_b) <= max_dist:
                 breaker_bear_obs.append((low_b, high_b))
 
     for low_b, high_b, ob_idx in raw_bear_obs:
@@ -727,7 +727,7 @@ def _detect_order_blocks_impl(df, min_disp=0.80, max_dist=18.0, min_idx=0):
             active_bear_obs.append((low_b, high_b))
             active_bear_meta.append((low_b, high_b, int(ob_idx)))
         elif broken_as_breaker:
-            if closes[-1] <= high_b and abs(last_price - high_b) <= max_dist:
+            if closes[-1] >= low_b and abs(last_price - low_b) <= max_dist:
                 breaker_bull_obs.append((low_b, high_b))
 
     return active_bull_obs[-2:], active_bear_obs[-2:], breaker_bull_obs[-2:], breaker_bear_obs[-2:], active_bull_meta[-2:], active_bear_meta[-2:]

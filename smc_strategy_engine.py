@@ -672,9 +672,10 @@ def _evaluate_m5_directional_entry(
             sl_mode_lbl = f"Protected {wick_buf:.2f} buf"
 
     fvg_low, fvg_high = matched_fvg
-    # Disable M5 Late Chasing throttle by default (validated +$1,740.02 / 61.9% WR / PF 3.09 over 70-84d)
+    # Allow up to 2.0x max_chase_dist for fast-bounce M5 FVG rescue when Late Chasing guard is disabled
     # while strictly preserving Max SL Cap, Noise SL Floor, and M15 >= 1.60R Target guards.
-    raw_chasing = (price > (fvg_high + max_chase_dist)) if is_bull else (price < (fvg_low - max_chase_dist))
+    eff_chase_dist = max_chase_dist * (1.0 if bool(profile.get("late_chasing_guard_enabled", False)) else 2.0)
+    raw_chasing = (price > (fvg_high + eff_chase_dist)) if is_bull else (price < (fvg_low - eff_chase_dist))
     is_chasing = raw_chasing if bool(profile.get("late_chasing_guard_enabled", False)) else False
 
     if not raw_chasing and sl_dist > max_sl_cap:
@@ -1024,13 +1025,13 @@ def evaluate_smc_strategy_signal(
         step2_s = "PASS 🟢 (Sell-Side Sweep)" if has_sell_sweep else "WAITING ⚪ (Awaiting Fresh Sweep)"
         step3_s = "PASS 🟢 (Bullish CHoCH)" if has_bull_choch else "WAITING ⚪ (Awaiting Fresh CHoCH)"
         b_zone_lbl = "OB+FVG" if (bull_fvg_list and bull_ob_list) else ("OB" if bull_ob_list else "FVG")
-        step4_s = f"PASS 🟢 (Displacement {b_zone_lbl})" if has_bull_zone else "WAITING ⚪ (Awaiting Displacement FVG/OB)"
+        step4_s = f"PASS 🟢 (Displacement {b_zone_lbl})" if has_bull_zone else "WAITING ⚪ (Awaiting Displacement FVG)"
         if in_bull_fvg:
             step5_s = f"PASS 🟢 ({bull_poi_kind} @ {bull_retrace*100:.0f}% OTE)"
         elif in_bull_poi:
             step5_s = f"WAITING ⚪ (Awaiting >=50% Discount/{bull_poi_kind} Pullback: {bull_retrace*100:.0f}%)"
         else:
-            step5_s = "WAITING ⚪ (Awaiting FVG/OB Retest)"
+            step5_s = "WAITING ⚪ (Awaiting FVG Retest)"
         step6_s = "PASS 🟢 (Bullish Rejection)" if p5_buy_rejection else ("WAITING ⚪ (Awaiting Rejection Candle)" if in_bull_fvg else "WAITING ⚪ (Awaiting Retest)")
         step7_s = "PASS 🟢 (Candle Closed)" if p5_buy_rejection else "WAITING ⚪ (Awaiting Candle Close)"
         m5_step = 7 if p5_buy_rejection else (5 if in_bull_fvg else (4 if has_bull_zone else (3 if has_bull_choch else (2 if has_sell_sweep else 1))))
@@ -1039,13 +1040,13 @@ def evaluate_smc_strategy_signal(
         step2_s = "PASS 🔴 (Buy-Side Sweep)" if has_buy_sweep else "WAITING ⚪ (Awaiting Fresh Sweep)"
         step3_s = "PASS 🔴 (Bearish CHoCH)" if has_bear_choch else "WAITING ⚪ (Awaiting Fresh CHoCH)"
         s_zone_lbl = "OB+FVG" if (bear_fvg_list and bear_ob_list) else ("OB" if bear_ob_list else "FVG")
-        step4_s = f"PASS 🔴 (Displacement {s_zone_lbl})" if has_bear_zone else "WAITING ⚪ (Awaiting Displacement FVG/OB)"
+        step4_s = f"PASS 🔴 (Displacement {s_zone_lbl})" if has_bear_zone else "WAITING ⚪ (Awaiting Displacement FVG)"
         if in_bear_fvg:
             step5_s = f"PASS 🔴 ({bear_poi_kind} @ {bear_retrace*100:.0f}% OTE)"
         elif in_bear_poi:
             step5_s = f"WAITING ⚪ (Awaiting >=50% Premium/{bear_poi_kind} Pullback: {bear_retrace*100:.0f}%)"
         else:
-            step5_s = "WAITING ⚪ (Awaiting FVG/OB Retest)"
+            step5_s = "WAITING ⚪ (Awaiting FVG Retest)"
         step6_s = "PASS 🔴 (Bearish Rejection)" if p5_sell_rejection else ("WAITING ⚪ (Awaiting Rejection Candle)" if in_bear_fvg else "WAITING ⚪ (Awaiting Retest)")
         step7_s = "PASS 🔴 (Candle Closed)" if p5_sell_rejection else "WAITING ⚪ (Awaiting Candle Close)"
         m5_step = 7 if p5_sell_rejection else (5 if in_bear_fvg else (4 if has_bear_zone else (3 if has_bear_choch else (2 if has_buy_sweep else 1))))

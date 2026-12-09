@@ -52141,7 +52141,7 @@ function detectOrderBlocksAndBreakers(bars, minDisp, maxDist) {
       }
     }
     if (!mit) bullOb.push(b);
-    else if (lastPrice >= b.low && Math.abs(lastPrice - b.low) <= maxDist) bearBreaker.push(b);
+    else if (lastPrice <= b.high && Math.abs(lastPrice - b.high) <= maxDist) bearBreaker.push(b);
   }
   for (const b of rawBear) {
     let mit = false;
@@ -52152,7 +52152,7 @@ function detectOrderBlocksAndBreakers(bars, minDisp, maxDist) {
       }
     }
     if (!mit) bearOb.push(b);
-    else if (lastPrice <= b.high && Math.abs(lastPrice - b.high) <= maxDist) bullBreaker.push(b);
+    else if (lastPrice >= b.low && Math.abs(lastPrice - b.low) <= maxDist) bullBreaker.push(b);
   }
   return {
     bullOb: bullOb.slice(-2),
@@ -52375,7 +52375,7 @@ function runSmcBacktest(params) {
     const dirCloseOk = bodyAbs > 0 && bodyAbs >= 0.04 * range;
     const zoneBoundOk = isBull ? closedBar.close >= matched.low : closedBar.close <= matched.high;
     if (!zoneBoundOk || !dirCloseOk) return null;
-    const notChasing = isBull ? entryPrice <= matched.high + spec.maxChaseDist : entryPrice >= matched.low - spec.maxChaseDist;
+    const notChasing = isBull ? entryPrice <= matched.high + spec.maxChaseDist * 2 : entryPrice >= matched.low - spec.maxChaseDist * 2;
     if (!notChasing) return null;
     let slPrice = rnd(isBull ? sw.sweepExtreme - spec.wickBuf : sw.sweepExtreme + spec.wickBuf);
     let slDist = isBull ? entryPrice - slPrice : slPrice - entryPrice;

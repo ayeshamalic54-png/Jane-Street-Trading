@@ -621,6 +621,98 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertEqual(added, 1)
         self.assertIn(9903, eb._NETTING_TP1_TARGETS)
 
+    def test_detect_order_blocks_breaker_side_invariance(self):
+        import smc_indicators as si
+
+        # Bullish OB [50470, 50510] at idx=2, displaced by bullish candle at idx=3, broken (< 50470) at idx=5.
+        rows = [{"open": 50520.0, "high": 50535.0, "low": 50505.0, "close": 50520.0} for _ in range(9)]
+        rows[2] = {"open": 50495.0, "high": 50510.0, "low": 50470.0, "close": 50475.0}
+        rows[3] = {"open": 50475.0, "high": 50620.0, "low": 50474.0, "close": 50610.0}
+        rows[4] = {"open": 50590.0, "high": 50600.0, "low": 50520.0, "close": 50530.0}
+        rows[5] = {"open": 50530.0, "high": 50535.0, "low": 50440.0, "close": 50450.0}
+        # Price at or below breaker ceiling (50510) -> valid overhead Bearish Breaker
+        rows[-1] = {"open": 50480.0, "high": 50505.0, "low": 50475.0, "close": 50495.0}
+        zones_valid = si.detect_smc_zones(pd.DataFrame(rows), min_idx=0, symbol="US30", category="indices")
+        self.assertEqual(zones_valid["bullish_ob"], [])
+        self.assertIn((50470.0, 50510.0), zones_valid["bearish_breaker"])
+
+        # Price closes back ABOVE breaker ceiling (50540 > 50510) -> MUST NOT classify as Bearish Breaker
+        rows_above = [dict(r) for r in rows]
+        rows_above[-1] = {"open": 50515.0, "high": 50545.0, "low": 50512.0, "close": 50540.0}
+        zones_invalid = si.detect_smc_zones(pd.DataFrame(rows_above), min_idx=0, symbol="US30", category="indices")
+        self.assertNotIn((50470.0, 50510.0), zones_invalid["bearish_breaker"])
+
+        # Mirror: Bearish OB [50500, 50540] at idx=2, displaced down at idx=3, broken (> 50540) at idx=5.
+        rows_b = [{"open": 50490.0, "high": 50505.0, "low": 50475.0, "close": 50490.0} for _ in range(9)]
+        rows_b[2] = {"open": 50505.0, "high": 50540.0, "low": 50500.0, "close": 50535.0}
+        rows_b[3] = {"open": 50535.0, "high": 50536.0, "low": 50380.0, "close": 50390.0}
+        rows_b[4] = {"open": 50400.0, "high": 50480.0, "low": 50395.0, "close": 50470.0}
+        rows_b[5] = {"open": 50470.0, "high": 50570.0, "low": 50465.0, "close": 50560.0}
+        # Price holds at/above breaker floor (50500) -> valid Bullish Breaker support
+        rows_b[-1] = {"open": 50525.0, "high": 50535.0, "low": 50505.0, "close": 50515.0}
+        zones_b_valid = si.detect_smc_zones(pd.DataFrame(rows_b), min_idx=0, symbol="US30", category="indices")
+        self.assertEqual(zones_b_valid["bearish_ob"], [])
+        self.assertIn((50500.0, 50540.0), zones_b_valid["bullish_breaker"])
+
+        # Price closes BELOW breaker floor (50470 < 50500) -> MUST NOT classify as Bullish Breaker
+        rows_b_below = [dict(r) for r in rows_b]
+        rows_b_below[-1] = {"open": 50495.0, "high": 50498.0, "low": 50465.0, "close": 50470.0}
+        zones_b_invalid = si.detect_smc_zones(pd.DataFrame(rows_b_below), min_idx=0, symbol="US30", category="indices")
+        self.assertNotIn((50500.0, 50540.0), zones_b_invalid["bullish_breaker"])
+
+    def test_fast_bounce_m5_chase_rescue_2x_limit(self):
+        import smc_indicators as si
+        import smc_strategy_engine as se
+
+        prof = dict(si.get_smc_asset_profile(symbol="GER40", category="indices"))
+        mc = float(prof["max_chase_dist"])
+        max_cap = float(prof["max_sl_cap"])
+        fvg = (24400.0, 24430.0)
+
+        # Sweep extreme places raw SL above max_cap (within 2.2x raw rescue limit) so FVG-refined rescue triggers on GER40
+        sweep_ex = fvg[0] - 0.8 * max_cap
+        rows = [{"open": 24450.0, "high": 24460.0, "low": 24440.0, "close": 24450.0} for _ in range(13)]
+        rows[2] = {"open": 24420.0, "high": 24430.0, "low": sweep_ex + 5.0, "close": 24425.0}
+        rows[8] = {"open": 24430.0, "high": 24445.0, "low": sweep_ex, "close": 24440.0}
+        rows[10] = {"open": 24440.0, "high": 24480.0, "low": 24435.0, "close": 24475.0}
+        rows[11] = {"open": 24475.0, "high": 24478.0, "low": 24408.0, "close": 24415.0}
+        df_m15 = pd.DataFrame({"open": [24450.0]*15, "high": [25200.0]*15, "low": [24200.0]*15, "close": [24460.0]*15})
+
+        def _make_bar_and_eval(px, use_prof, key):
+            c_open = fvg[1] + 2.0
+            c_low = fvg[1] - 3.0
+            c_high = px + 2.0
+            r_copy = [dict(r) for r in rows]
+            r_copy[12] = {"open": c_open, "high": c_high, "low": c_low, "close": px}
+            ev_df = pd.DataFrame(r_copy)
+            return se._evaluate_m5_directional_entry(
+                is_bull=True, eval_df=ev_df, df_m15=df_m15,
+                sweep_idx=8, sweep_extreme=sweep_ex, choch_lvl=24445.0,
+                candles_since_choch=2, matched_fvg=fvg, poi_kind="FVG", retrace_ratio=0.55,
+                closed_open=c_open, closed_close=px, closed_low=c_low, closed_high=c_high,
+                prev_closed_row=ev_df.iloc[11], candle_range=c_high - c_low, wick_val=c_open - c_low,
+                is_dir_close=True, price=px, profile=use_prof, is_metals=False,
+                bypass_filters=False, sweep_already_used=False, sweep_key=key,
+                used_m5_sweeps=set(), sl_prefix="", sl_suffix="pts",
+                cap_lbl=f"{max_cap:.1f}pts", front_run_lbl="4.00pts", min_target_rrr=1.60,
+            )
+
+        # 1) Fast-bounce price at fvg_high + 1.5*max_chase_dist (< 2.0x) rescues and passes
+        px_15 = fvg[1] + 1.5 * mc
+        sig_ok, step8_ok, _, _, _ = _make_bar_and_eval(px_15, prof, "CHASE_TEST_15")
+        self.assertIsNotNone(sig_ok, f"Expected FVG rescue signal, got step8={step8_ok}")
+        self.assertEqual(sig_ok[0], "BUY")
+
+        # 2) Beyond 2.0x max_chase_dist must NOT rescue oversized SL
+        sig_no, _, _, _, _ = _make_bar_and_eval(fvg[1] + 2.5 * mc, prof, "CHASE_TEST_25")
+        self.assertIsNone(sig_no)
+
+        # 3) Explicit late_chasing_guard_enabled=True still blocks > 1.0x max_chase_dist
+        prof_guard = dict(prof, late_chasing_guard_enabled=True)
+        sig_guard, s8_guard, _, _, _ = _make_bar_and_eval(px_15, prof_guard, "CHASE_TEST_GUARD")
+        self.assertIsNone(sig_guard)
+        self.assertIn("Late Chasing", s8_guard)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
