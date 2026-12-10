@@ -775,6 +775,42 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertTrue(locked_live)
         self.assertIn("SINGLE TRADE LOCK ACTIVE", live_reason)
 
+    def test_tp1_50pct_partial_capped_at_2r_when_target_is_far(self):
+        import smc_strategy_engine as se
+        import smc_indicators as si
+
+        # GER40 SELL scenario matching 25880.20 entry, 78.50pt SL, opposing target at ~3.41R (25612.27)
+        df_m15 = pd.DataFrame({
+            "open": [25850.0] * 12,
+            "high": [25920.0] * 12,
+            "low": [25800.0] * 12,
+            "close": [25860.0] * 12,
+        })
+        prof = si.get_smc_asset_profile(df_m15, symbol="GER40", category="indices")
+        # Case 1: Nearest structural M15 low sits 3.41R away -> TP1 MUST cap at 2.00R while TP2 keeps ~3.41R
+        far_lvl = 25612.27 - float(prof["ob_buf"])
+        with patch.object(se, "get_swing_points", return_value=([], [(far_lvl, 4)])), \
+             patch.object(se, "detect_smc_zones", return_value={"bullish_ob": [], "bullish_breaker": []}):
+            tp1_p, tp1_r, tp2_p, tp2_r = se._compute_m15_opposing_targets(
+                is_buy=False, df_m15=df_m15, entry_p=25880.20, sl_d=78.50,
+                is_metals=False, profile=prof, min_tp1_rrr=1.60,
+            )
+        self.assertAlmostEqual(tp1_r, 2.00, places=2)
+        self.assertAlmostEqual(tp1_p, 25723.20, places=2)
+        self.assertGreaterEqual(tp2_r, 3.00)
+
+        # Case 2: Nearest structural M15 low sits at 1.88R (<= 2.00R) + 2nd at 3.20R -> preserves 1.88R TP1
+        near_lvl = round(25880.20 - 1.88 * 78.50 - float(prof["ob_buf"]), 2)
+        runner_lvl = round(25880.20 - 3.20 * 78.50 - float(prof["ob_buf"]), 2)
+        with patch.object(se, "get_swing_points", return_value=([], [(near_lvl, 3), (runner_lvl, 6)])), \
+             patch.object(se, "detect_smc_zones", return_value={"bullish_ob": [], "bullish_breaker": []}):
+            tp1_n, tp1_nr, tp2_n, tp2_nr = se._compute_m15_opposing_targets(
+                is_buy=False, df_m15=df_m15, entry_p=25880.20, sl_d=78.50,
+                is_metals=False, profile=prof, min_tp1_rrr=1.60,
+            )
+        self.assertAlmostEqual(tp1_nr, 1.88, places=2)
+        self.assertAlmostEqual(tp2_nr, 3.20, places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

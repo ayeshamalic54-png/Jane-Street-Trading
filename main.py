@@ -4494,12 +4494,14 @@ def main():
                             logger.warning(f"🛑 [POST-TICK SL CAP GUARD] {S_A_resolved} ({best_action}) SL dist {sl_dist:.2f} invalid or exceeds cap {float(exec_prof_chk['max_sl_cap']):.2f}. Skipping signal.")
                             continue
 
-                        # Condition 9: Pure SMC/ICT M15 Dual Structural Take Profit Targets (TP1 Partial + TP2 Runner)
+                        # Condition 9: Pure SMC/ICT M15 Dual Structural Take Profit Targets (TP1 Partial <= 2.00R + TP2 Runner)
                         if best_sig.get("smc_tp") and best_sig["smc_tp"] is not None:
                             tp2_val = float(best_sig["smc_tp"])
                             smc_tp1, smc_tp2 = extract_dual_tp_from_reason(best_sig.get("reason", ""), tp2_val)
                             tp2_val = smc_tp2 if smc_tp2 > 0 else tp2_val
-                            tp1_val = smc_tp1 if smc_tp1 > 0 else (entry_a + (abs(tp2_val - entry_a) * 0.60) if is_long else entry_a - (abs(tp2_val - entry_a) * 0.60))
+                            tp1_val = smc_tp1 if smc_tp1 > 0 else (entry_a + min(2.00 * sl_dist, abs(tp2_val - entry_a) * 0.60) if is_long else entry_a - min(2.00 * sl_dist, abs(tp2_val - entry_a) * 0.60))
+                            if sl_dist > 0 and abs(tp1_val - entry_a) > (2.00 * sl_dist):
+                                tp1_val = round(entry_a + (2.00 * sl_dist if is_long else -2.00 * sl_dist), int(exec_prof_chk.get("digits", 2)))
                             tp_dist = abs(tp2_val - entry_a)
                         else:
                             tp_dist = 2.5 * sl_dist

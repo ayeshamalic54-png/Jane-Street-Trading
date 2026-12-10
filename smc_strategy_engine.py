@@ -30,7 +30,7 @@ def _compute_m15_opposing_targets(
 ):
     """
     Computes BOTH institutional opposing M15 liquidity targets:
-    - TP1 (50% Partial Cash Lock): nearest M15 Swing or opposing OB/Breaker (>= 1.85R, capped at 2.45R).
+    - TP1 (50% Partial Cash Lock): nearest M15 Swing or opposing OB/Breaker (>= 1.85R, capped at 2.00R).
     - TP2 (50% Runner): next major M15 Swing/Liquidity Pool beyond TP1 (>= 2.50R, capped at 4.50R).
     Returns (tp1_price, tp1_rrr, tp2_price, tp2_rrr).
     """
@@ -68,6 +68,7 @@ def _compute_m15_opposing_targets(
         candidates = sorted(set(round(x, digits) for x in candidates), reverse=True)
 
     sign = 1.0 if is_buy else -1.0
+    max_tp1_rrr = 2.00
     tp1_price, tp1_rrr = None, None
     tp2_price, tp2_rrr = None, None
 
@@ -77,8 +78,8 @@ def _compute_m15_opposing_targets(
         if cand_rrr < min_tp1_rrr:
             continue
         if tp1_price is None:
-            if cand_rrr > 2.45:
-                tp1_rrr = 2.45
+            if cand_rrr > max_tp1_rrr:
+                tp1_rrr = max_tp1_rrr
                 tp1_price = round(entry_p + sign * tp1_rrr * sl_d, digits)
             else:
                 tp1_rrr = round(cand_rrr, 4)
