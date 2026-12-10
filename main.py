@@ -52,7 +52,7 @@ from execution_bot import execute_three_part_trade, execute_three_part_hedge_tra
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
-from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login
+from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login, execute_with_deadlock_retry
 
 if os.getenv("BOT_MT5_LOGIN"):
     set_active_bot_context(os.getenv("BOT_MT5_LOGIN"), os.getenv("BOT_MT5_LABEL"))
@@ -1650,7 +1650,7 @@ def sync_mt5_open_positions_with_db():
 
             log_trade_exit(ticket, close_price, profit, close_time, login_id=login_val, suppress_discord=True)
             logger.info(f"🏁 [MT5 SYNC CLOSE] Ticket #{ticket} ({symbol}) closed. Exit: {close_price:.5f} | PnL: ${profit:.2f}")
-            send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Trade Closed (MT5 / Manual Exit)")
+            send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Trade Closed (MT5 / Manual Exit)", login_id=login_val)
 
         # Check M5/M1 simulated Signal-Only SL/TP outcomes
         conn.commit()
@@ -1927,6 +1927,7 @@ def monitor_open_signal_only_trades():
                         exit_reason=exit_reason,
                         is_signal_only=True,
                         execution_mode=exec_mode,
+                        login_id=login_val,
                     )
     except Exception as e:
         logger.error(f"Error in monitor_open_signal_only_trades: {e}")
@@ -2124,7 +2125,7 @@ def send_discord_discard_notification(action, symbol_a, symbol_b, reason, sl_pri
             f"📥 **ENTRY PRICE:** {entry_str}\n"
             f"⛔ **ESTIMATED SL:** {sl_str}\n"
             f"🎯 **ESTIMATED TP:** {tp_str}\n"
-            f"ℹ️ **STATUS:** Signal met Pure SMC structure conditions but entry execution was safely blocked by Risk & Capital Protection safeguards."
+            f"ℹ️ **STATUS:** Signal met Pure SMC structure conditions but entry execution was safely blocked by Risk & Capital Protection safeguards (**NOT logged to Dashboard `/signals` page**)."
         )
         
         payload = {"content": message}
@@ -2195,6 +2196,44 @@ def _get_correlated_base_symbols(symbol: str) -> tuple:
         if key in base:
             return cluster
     return (base,)
+
+
+def _is_entry_locked_by_active_trade(
+    auto_execute: bool,
+    active_pairs_cnt: int,
+    active_pairs_set,
+    active_symbols_set,
+    sym_a: str,
+    sym_b: str = None,
+    smc_enabled: bool = True,
+    require_confluence: bool = False,
+    max_concurrent: int = 1,
+):
+    """
+    Checks concurrency lock cleanly:
+    - Live Auto-Execute mode (auto_execute=True): enforces strict global Single-Trade Lock across all assets.
+    - Signals-Only mode (auto_execute=False): enforces per-asset lock so an open signal on one asset
+      (e.g. GER40) never blocks unrelated instruments (e.g. XAUUSD) from logging to /signals and tracking TP/SL.
+    Returns (is_locked: bool, reason: str).
+    """
+    base_a = _normalize_asset_key(sym_a)
+    base_b = _normalize_asset_key(sym_b) if sym_b else ""
+    active_syms = active_symbols_set or set()
+    active_pairs = active_pairs_set or set()
+
+    check_hedge_leg = (not smc_enabled) and (not require_confluence) and bool(base_b)
+    is_same_asset_open = (base_a in active_syms) or (
+        check_hedge_leg and ((base_b in active_syms) or (f"{base_a}/{base_b}" in active_pairs))
+    )
+    if not auto_execute:
+        if is_same_asset_open:
+            return True, f"SAME-ASSET SIGNAL ALREADY OPEN ({base_a} already OPEN on /signals)"
+        return False, ""
+
+    has_global_trade = (int(active_pairs_cnt or 0) >= int(max_concurrent or 1)) or (len(active_syms) > 0)
+    if is_same_asset_open or has_global_trade:
+        return True, f"SINGLE TRADE LOCK ACTIVE (1 active trade open on MT5: {len(active_syms)} active symbols)"
+    return False, ""
 
 
 def is_pair_in_cooldown(symbol_a: str, symbol_b: str):
@@ -4143,36 +4182,42 @@ def main():
                 )
 
                 
-                base_a_check = _normalize_asset_key(s_a_resolved)
-                base_b_check = _normalize_asset_key(s_b_resolved)
-                is_duplicate_open = (base_a_check in active_symbols_set) if REQUIRE_SMC_CONFLUENCE else ((base_a_check in active_symbols_set) or (base_b_check in active_symbols_set) or (f"{base_a_check}/{base_b_check}" in active_pairs_set))
-                has_any_active_trade = (active_pairs_cnt > 0) or (len(active_symbols_set) > 0)
+                is_locked_now, lock_disc_msg = _is_entry_locked_by_active_trade(
+                    auto_execute=AUTO_EXECUTE,
+                    active_pairs_cnt=active_pairs_cnt,
+                    active_pairs_set=active_pairs_set,
+                    active_symbols_set=active_symbols_set,
+                    sym_a=s_a_resolved,
+                    sym_b=s_b_resolved,
+                    smc_enabled=SMC_ENABLED,
+                    require_confluence=REQUIRE_SMC_CONFLUENCE,
+                    max_concurrent=MAX_CONCURRENT_TRADES,
+                )
 
-                if action != "NONE" and (has_any_active_trade or is_duplicate_open):
-                    disc_msg = f"SINGLE TRADE LOCK ACTIVE (1 active trade open on MT5: {len(active_symbols_set)} active symbols)"
-                    logger.info(f"🛡️ [SINGLE TRADE LOCK ACTIVE] Signal generated for {s_a_resolved}/{s_b_resolved} ({action}), but 1 active trade is already open on MT5. Entry BLOCKED.")
+                if action != "NONE" and is_locked_now:
+                    logger.info(f"🛡️ [TRADE LOCK ACTIVE] Signal generated for {s_a_resolved}/{s_b_resolved} ({action}), blocked: {lock_disc_msg}")
                     try:
-                        send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a)
+                        send_discord_discard_notification(action, s_a_resolved, s_b_resolved, lock_disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a, login_id=current_login)
                     except Exception:
                         pass
                 elif action != "NONE":
-                    pair_news_syms = [s_a_resolved] if REQUIRE_SMC_CONFLUENCE else [s_a_resolved, s_b_resolved]
+                    pair_news_syms = [s_a_resolved] if (SMC_ENABLED or REQUIRE_SMC_CONFLUENCE) else [s_a_resolved, s_b_resolved]
                     pair_news_blocked, pair_news_reason, _, _ = check_pair_news_block(pair_news_syms)
-                    in_cd, cd_reason = is_pair_in_cooldown(s_a_resolved, s_a_resolved if REQUIRE_SMC_CONFLUENCE else s_b_resolved)
-                    if cooldown_dir == action and not has_any_active_trade and not in_cd:
+                    in_cd, cd_reason = is_pair_in_cooldown(s_a_resolved, s_a_resolved if (SMC_ENABLED or REQUIRE_SMC_CONFLUENCE) else s_b_resolved)
+                    if cooldown_dir == action and not is_locked_now and not in_cd:
                         cooldown_dir = None
 
                     if pair_news_blocked:
                         logger.info(f"📰 [PAIR NEWS/HOLIDAY BLOCK] Signal {action} on {s_a_resolved}/{s_b_resolved} blocked: {pair_news_reason}")
                         try:
-                            send_discord_discard_notification(action, s_a_resolved, s_b_resolved, pair_news_reason, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a)
+                            send_discord_discard_notification(action, s_a_resolved, s_b_resolved, pair_news_reason, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a, login_id=current_login)
                         except Exception:
                             pass
                     elif cooldown_dir == action or in_cd:
                         disc_msg = f"COOLDOWN ACTIVE ({cd_reason or f'dir={cooldown_dir}'})"
                         logger.info(f"⏳ [COOLDOWN ACTIVE] Signal generated for {s_a_resolved}/{s_b_resolved} ({action}), blocked: {disc_msg}")
                         try:
-                            send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a)
+                            send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a, login_id=current_login)
                         except Exception:
                             pass
                     else:
@@ -4190,7 +4235,7 @@ def main():
                                 disc_msg = f"POST-TICK SL CAP GUARD (Live spread pushed SL to {cand_sl_d:.2f} > {cand_max_cap:.2f} Cap)"
                                 logger.info(f"🛑 [POST-TICK SL CAP] Skipping {s_a_resolved} ({action}): {disc_msg}")
                                 try:
-                                    send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=cand_exec_entry)
+                                    send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=cand_exec_entry, login_id=current_login)
                                 except Exception:
                                     pass
                                 continue
@@ -4241,7 +4286,7 @@ def main():
                             disc_msg = f"SPREAD CHECK FAILED (Spread for {s_a_resolved} exceeded max threshold)"
                             logger.info(f"⚠️ [SPREAD CHECK FAILED] Spread for {s_a_resolved} exceeded threshold. Entry SKIPPED.")
                             try:
-                                send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a)
+                                send_discord_discard_notification(action, s_a_resolved, s_b_resolved, disc_msg, smc_sl or 0.0, smc_tp or 0.0, entry_price=p_a, login_id=current_login)
                             except Exception:
                                 pass
 
@@ -4273,12 +4318,12 @@ def main():
                 end2_hour=getattr(risk_safeguards, "SESSION2_END_HOUR", 22.0),
             )
 
-            if active_pairs_cnt >= MAX_CONCURRENT_TRADES or len(active_symbols_set) > 0:
+            if AUTO_EXECUTE and (active_pairs_cnt >= MAX_CONCURRENT_TRADES or len(active_symbols_set) > 0):
                 if candidate_signals:
                     logger.info(f"🛡️ [SINGLE TRADE LOCK ACTIVE] An active trade is currently open on MT5 ({len(active_symbols_set)} active symbols). New entries BLOCKED until the active trade closes.")
                     for c in candidate_signals:
                         try:
-                            send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"SINGLE TRADE LOCK ACTIVE ({len(active_symbols_set)} active symbols open)", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                            send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"SINGLE TRADE LOCK ACTIVE ({len(active_symbols_set)} active symbols open)", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0), login_id=current_login)
                         except Exception:
                             pass
             elif is_news_blocked and candidate_signals:
@@ -4286,7 +4331,7 @@ def main():
                     pair_str = f"{c['pair'][0]}/{c['pair'][1]}"
                     logger.info(f"📰 [HIGH IMPACT NEWS GUARD ACTIVE 🔴] Signal generated for {pair_str} ({c['action']}), but {news_reason} is ACTIVE. New entries BLOCKED.")
                     try:
-                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"HIGH IMPACT NEWS GUARD ({news_reason})", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"HIGH IMPACT NEWS GUARD ({news_reason})", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0), login_id=current_login)
                     except Exception:
                         pass
             elif risk_safeguards.SESSION_GUARD_ENABLED and not is_session_ok and candidate_signals:
@@ -4294,7 +4339,7 @@ def main():
                     pair_str = f"{c['pair'][0]}/{c['pair'][1]}"
                     logger.info(f"⏰ [SESSION GUARD ACTIVE 🔴] Signal generated for {pair_str} ({c['action']} | Z={c['z_score']:.3f} | Beta={float(c.get('beta', 1.0)):.2f}), but current time ({curr_utc_s}) is OUTSIDE allowed trading window ({window_utc_s}). New entries BLOCKED.")
                     try:
-                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"SESSION GUARD ACTIVE (Time {curr_utc_s} outside window {window_utc_s})", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], f"SESSION GUARD ACTIVE (Time {curr_utc_s} outside window {window_utc_s})", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0), login_id=current_login)
                     except Exception:
                         pass
             elif is_friday_close and cat_a != "crypto" and candidate_signals:
@@ -4302,7 +4347,7 @@ def main():
                     pair_str = f"{c['pair'][0]}/{c['pair'][1]}"
                     logger.info(f"🌅 [FRIDAY CLOSE GUARD ACTIVE 🔴] Signal generated for {pair_str} ({c['action']}), blocked to avoid weekend gap risk.")
                     try:
-                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], "FRIDAY CLOSE GUARD ACTIVE", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                        send_discord_discard_notification(c['action'], c['pair'][0], c['pair'][1], "FRIDAY CLOSE GUARD ACTIVE", c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0), login_id=current_login)
                     except Exception:
                         pass
             elif candidate_signals and is_trade_limit_ok and not is_news_blocked and not (is_friday_close and cat_a != "crypto") and ((not risk_safeguards.SESSION_GUARD_ENABLED) or is_session_ok):
@@ -4315,8 +4360,6 @@ def main():
                 qualifying_candidates = []
                 for c in candidate_signals:
                     c_a, c_b = c["pair"]
-                    ca_base = _normalize_asset_key(c_a)
-                    cb_base = _normalize_asset_key(c_b)
                     if risk_safeguards.SESSION_GUARD_ENABLED and get_symbol_category(c_a) != "crypto":
                         blk_win, blk_rsn = is_market_microstructure_blackout(
                             symbol=c_a,
@@ -4327,17 +4370,28 @@ def main():
                         if blk_win:
                             logger.info(f"⏱️ [MICROSTRUCTURE BLACKOUT 🔴] Blocking {c_a}/{c_b} ({c['action']}): {blk_rsn}")
                             try:
-                                send_discord_discard_notification(c['action'], c_a, c_b, blk_rsn, c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0))
+                                send_discord_discard_notification(c['action'], c_a, c_b, blk_rsn, c.get('smc_sl', 0.0), c.get('smc_tp', 0.0), entry_price=c.get('price_a', 0.0), login_id=current_login)
                             except Exception:
                                 pass
                             continue
 
-                    if (ca_base not in active_symbols_set) and (REQUIRE_SMC_CONFLUENCE or (cb_base not in active_symbols_set)):
+                    cand_locked, _ = _is_entry_locked_by_active_trade(
+                        auto_execute=AUTO_EXECUTE,
+                        active_pairs_cnt=active_pairs_cnt,
+                        active_pairs_set=active_pairs_set,
+                        active_symbols_set=active_symbols_set,
+                        sym_a=c_a,
+                        sym_b=c_b,
+                        smc_enabled=SMC_ENABLED,
+                        require_confluence=REQUIRE_SMC_CONFLUENCE,
+                        max_concurrent=MAX_CONCURRENT_TRADES,
+                    )
+                    if not cand_locked:
                         qualifying_candidates.append(c)
 
+                exec_targets = []
                 if not qualifying_candidates:
                     logger.info("Skipping trade execution: All candidate pairs have active symbols open or failed Beta boundary limits.")
-                    best_sig = None
                 else:
                     qualifying_candidates.sort(
                         key=lambda c: (
@@ -4353,10 +4407,20 @@ def main():
                             f"#{idx+1} {c['pair'][0]} (Score {c.get('composite_score', 0):.1f}, Qual {c.get('smc_quality', 50):.1f}, WR {c.get('win_rate', 50):.1f}%, {c.get('target_rrr', 2.0):.2f}R)"
                             for idx, c in enumerate(qualifying_candidates)
                         )
-                        logger.info(f"🏆 [HIGHEST PROBABILITY RANKING (Single-Trade Lock)] {rank_summary}")
-                    best_sig = qualifying_candidates[0]
-                
-                for _exec_pass in ([1] if best_sig is not None else []):
+                        logger.info(f"🏆 [HIGHEST PROBABILITY RANKING ({'Single-Trade Lock' if AUTO_EXECUTE else 'Signals-Only Multi-Asset'})] {rank_summary}")
+                    if AUTO_EXECUTE:
+                        exec_targets = [qualifying_candidates[0]]
+                    else:
+                        seen_cand_bases = set()
+                        for cand_item in qualifying_candidates:
+                            cand_base_k = _normalize_asset_key(cand_item["pair"][0])
+                            if cand_base_k not in seen_cand_bases:
+                                seen_cand_bases.add(cand_base_k)
+                                exec_targets.append(cand_item)
+
+                for best_sig in exec_targets:
+                    if _normalize_asset_key(best_sig["pair"][0]) in active_symbols_set:
+                        continue
                     best_pair = best_sig["pair"]
                     best_action = best_sig["action"]
                     best_s_a, best_s_b = best_pair
@@ -4379,7 +4443,7 @@ def main():
                             logger.info(f"ML Filter Evaluation for {best_s_a}/{best_s_b} | Win Probability: {proba_success*100:.1f}%")
                             if proba_success < 0.65:
                                 logger.info(f"ML Filter: Skipping trade because probability {proba_success*100:.1f}% is below threshold 65%")
-                                break
+                                continue
                         except Exception as ml_err:
                             logger.error(f"ML inference error: {ml_err}")
                             
@@ -4428,7 +4492,7 @@ def main():
                         exec_prof_chk = get_smc_asset_profile(symbol=S_A_resolved, category=best_cat_a, ref_price=entry_a)
                         if best_cat_a != "crypto" and (sl_dist <= 0 or sl_dist > float(exec_prof_chk["max_sl_cap"]) + 1e-6):
                             logger.warning(f"🛑 [POST-TICK SL CAP GUARD] {S_A_resolved} ({best_action}) SL dist {sl_dist:.2f} invalid or exceeds cap {float(exec_prof_chk['max_sl_cap']):.2f}. Skipping signal.")
-                            break
+                            continue
 
                         # Condition 9: Pure SMC/ICT M15 Dual Structural Take Profit Targets (TP1 Partial + TP2 Runner)
                         if best_sig.get("smc_tp") and best_sig["smc_tp"] is not None:
@@ -4444,7 +4508,7 @@ def main():
 
                         if best_cat_a != "crypto" and (tp_dist <= 0 or (tp_dist / sl_dist) < 1.40):
                             logger.warning(f"🛑 [POST-TICK R:R GUARD] {S_A_resolved} ({best_action}) compressed R:R {(tp_dist / sl_dist) if sl_dist > 0 else 0:.2f} < 1.40. Skipping signal.")
-                            break
+                            continue
 
                         info_pip_a = mt5.symbol_info(S_A_resolved)
                         pt_a = info_pip_a.point if info_pip_a else 0.0001
@@ -4468,7 +4532,7 @@ def main():
                         actual_lots_a = lots_a
                         if (best_cat_a in ("metals", "indices") or "XAU" in S_A.upper() or "XAG" in S_A.upper()) and (sl_dist <= 0 or actual_lots_a <= 0):
                             logger.warning(f"🛑 [MAX ${dyn_max_risk_usd:.0f} RISK GUARD] {acct_exec_prof['banner']} Skipping {S_A_resolved} ({best_action}) — SL dist={sl_dist:.2f} invalid or broker min_vol exceeds ${dyn_max_risk_usd:.2f} cap.")
-                            break
+                            continue
 
                         lots_b = get_hedge_quantity(S_A, S_B, actual_lots_a, best_sig["beta"], best_cat_a, best_cat_b)
                         
@@ -4482,26 +4546,32 @@ def main():
                         sig_exec_mode = best_sig.get("execution_mode") or ("M1_LTF" if (best_cat_a == "indices" and M1_LTF_ENABLED) else "M5_SMC")
                         if LAST_LOGGED_SIGNAL_BAR.get(pair_sig_key) == sig_bar_time:
                             logger.info(f"⏳ [SIGNAL DEDUP] Signal {pair_sig_key} for bar {sig_bar_time} already recorded. Skipping duplicate execution.")
-                            break
+                            continue
 
                         init_sig_status = "OPEN" if not AUTO_EXECUTE else "PENDING"
-                        signal_id = log_signal(
-                            S_A, S_B, 
-                            best_sig["price_a"], best_sig["price_b"], 
-                            best_sig["beta"], 0.0, 
-                            best_sig["z_score"], best_sig["net_obi"], 
-                            best_action,
-                            entry_price=entry_a,
-                            sl=sl_a,
-                            tp1=tp1_val,
-                            tp=tp2_val,
-                            signal_lots=actual_lots_a,
-                            execution_mode=sig_exec_mode,
-                            signal_status=init_sig_status,
-                            mt5_login=current_login,
-                            account_label=acct_exec_prof["label"],
+                        signal_id = execute_with_deadlock_retry(
+                            lambda: log_signal(
+                                S_A, S_B,
+                                best_sig["price_a"], best_sig["price_b"],
+                                best_sig["beta"], 0.0,
+                                best_sig["z_score"], best_sig["net_obi"],
+                                best_action,
+                                entry_price=entry_a,
+                                sl=sl_a,
+                                tp1=tp1_val,
+                                tp=tp2_val,
+                                signal_lots=actual_lots_a,
+                                execution_mode=sig_exec_mode,
+                                signal_status=init_sig_status,
+                                mt5_login=current_login,
+                                account_label=acct_exec_prof["label"],
+                            )
                         )
+                        if not signal_id:
+                            logger.error(f"❌ [SIGNAL DB WRITE FAILED] {acct_exec_prof['banner']} Aborting {S_A} ({best_action}) — log_signal returned None (keeping /signals page and Discord 100% synced).")
+                            continue
                         if not AUTO_EXECUTE:
+                            active_symbols_set.add(_normalize_asset_key(S_A))
                             LAST_LOGGED_SIGNAL_BAR[pair_sig_key] = sig_bar_time
                             COOLDOWN_DIRECTIONS[current_pair_context] = best_action
                             sw_sym = best_sig.get("sweep_symbol")
@@ -4534,11 +4604,11 @@ def main():
                             except Exception as e_notify:
                                 logger.error(f"Error preparing Discord notification: {e_notify}")
                             logger.info(f"📢 [SIGNALS ONLY MODE 🟢] {acct_exec_prof['banner']} {sig_exec_mode} SMC conditions verified. Signal #{signal_id} logged to Dashboard & Discord (tracking TP/SL exit automatically). MT5 order placement SKIPPED per user configuration.")
-                            break
+                            continue
 
                     except Exception as e_sig_prep:
                         logger.error(f"Error in signal preparation / logging: {e_sig_prep}")
-                        break
+                        continue
 
                     exec_filled = False
                     if is_long:

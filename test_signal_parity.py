@@ -713,6 +713,68 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertIsNone(sig_guard)
         self.assertIn("Late Chasing", s8_guard)
 
+    def test_signals_only_cross_asset_allowed_and_live_global_lock(self):
+        import main
+
+        # When GER40 is OPEN in Signals-Only Mode (auto_execute=False):
+        # 1) Unrelated asset XAUUSD MUST NOT be locked out
+        locked_xau_sig, _ = main._is_entry_locked_by_active_trade(
+            auto_execute=False,
+            active_pairs_cnt=1,
+            active_pairs_set=set(),
+            active_symbols_set={"GER40"},
+            sym_a="XAUUSD",
+            sym_b="XAUUSD",
+            smc_enabled=True,
+            require_confluence=False,
+            max_concurrent=1,
+        )
+        self.assertFalse(locked_xau_sig)
+
+        # 2) Pure SMC single-asset mode must NOT falsely lock GER40/US30 when only US30 is open
+        locked_ger_sig, _ = main._is_entry_locked_by_active_trade(
+            auto_execute=False,
+            active_pairs_cnt=1,
+            active_pairs_set=set(),
+            active_symbols_set={"US30"},
+            sym_a="GER40",
+            sym_b="US30",
+            smc_enabled=True,
+            require_confluence=False,
+            max_concurrent=1,
+        )
+        self.assertFalse(locked_ger_sig)
+
+        # 3) Same-asset duplicate GER40 in Signals-Only Mode MUST still be blocked
+        locked_dup_sig, dup_reason = main._is_entry_locked_by_active_trade(
+            auto_execute=False,
+            active_pairs_cnt=1,
+            active_pairs_set=set(),
+            active_symbols_set={"GER40"},
+            sym_a="GER40",
+            sym_b="US30",
+            smc_enabled=True,
+            require_confluence=False,
+            max_concurrent=1,
+        )
+        self.assertTrue(locked_dup_sig)
+        self.assertIn("SAME-ASSET", dup_reason)
+
+        # 4) Live Auto-Execute Mode (auto_execute=True) MUST strictly enforce global Single-Trade Lock across all assets
+        locked_live, live_reason = main._is_entry_locked_by_active_trade(
+            auto_execute=True,
+            active_pairs_cnt=1,
+            active_pairs_set=set(),
+            active_symbols_set={"GER40"},
+            sym_a="XAUUSD",
+            sym_b="XAUUSD",
+            smc_enabled=True,
+            require_confluence=False,
+            max_concurrent=1,
+        )
+        self.assertTrue(locked_live)
+        self.assertIn("SINGLE TRADE LOCK ACTIVE", live_reason)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
