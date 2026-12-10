@@ -52,7 +52,7 @@ from execution_bot import execute_three_part_trade, execute_three_part_hedge_tra
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
-from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login, execute_with_deadlock_retry
+from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login, execute_with_deadlock_retry, normalize_asset_symbol_key, parse_enabled_symbols_filter
 
 if os.getenv("BOT_MT5_LOGIN"):
     set_active_bot_context(os.getenv("BOT_MT5_LOGIN"), os.getenv("BOT_MT5_LABEL"))
@@ -222,6 +222,7 @@ def load_config():
             ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_start_hour DOUBLE PRECISION DEFAULT 18.0;
             ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_end_hour DOUBLE PRECISION DEFAULT 22.0;
             ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT FALSE;
+            ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS enabled_symbols TEXT DEFAULT NULL;
         """)
         conn_mig.commit()
         cur_mig.close()
@@ -275,7 +276,7 @@ def fetch_db_config(login_id=None):
                stocks_enabled, halt_drawdown_limit, max_drawdown_limit,
                session_guard_enabled, session_start_hour, session_end_hour,
                session2_enabled, session2_start_hour, session2_end_hour,
-               m1_ltf_enabled
+               m1_ltf_enabled, enabled_symbols
         FROM bot_state
     """
     conn = None
@@ -299,30 +300,38 @@ def fetch_db_config(login_id=None):
             f_on = bool(row[7]) if row[7] is not None else True
             i_on = bool(row[8]) if row[8] is not None else True
             s_on = bool(row[16]) if len(row) > 16 and row[16] is not None else True
+            enabled_filter = parse_enabled_symbols_filter(row[26]) if len(row) > 26 else None
 
-            # If current active_pair belongs to a disabled category or retired XAGUSD/Silver, pick first valid pair
-            cat_a = get_symbol_category(raw_active.split('/')[0]) if '/' in raw_active else "forex"
-            has_retired_silver = ("XAG" in raw_active.upper()) or ("SILVER" in raw_active.upper())
+            # If current active_pair belongs to a disabled category/symbol or retired XAGUSD/Silver, pick first valid pair
             active_pair = raw_active
-            if has_retired_silver or (cat_a == "forex" and not f_on) or (cat_a == "metals" and not m_on) or (cat_a == "indices" and not i_on) or (cat_a == "stocks" and not s_on) or (cat_a == "crypto" and not c_on):
-                if f_on:
-                    active_pair = "EURUSD/GBPUSD"
-                elif m_on:
-                    active_pair = "XAUUSD/XAUUSD"
-                elif i_on:
-                    active_pair = "US30/NAS100"
-                elif s_on:
-                    active_pair = "AAPL/MSFT"
-                if login_val > 0:
-                    cur.execute("UPDATE bot_state SET active_pair = %s WHERE mt5_login = %s", (active_pair, login_val))
-                else:
-                    cur.execute("UPDATE bot_state SET active_pair = %s WHERE id = (SELECT MIN(id) FROM bot_state)", (active_pair,))
-                conn.commit()
-                save_config(active_pair)
-                logger.info(f"Aligned active_pair with enabled category: {active_pair}")
-                
+            if not _is_pair_allowed_by_filters(
+                raw_active,
+                enabled_filter=enabled_filter,
+                forex_on=f_on,
+                metals_on=m_on,
+                indices_on=i_on,
+                stocks_on=s_on,
+                crypto_on=c_on,
+            ):
+                active_pair = _pick_first_allowed_pair(f_on, m_on, i_on, s_on, c_on, enabled_filter)
+                if active_pair != raw_active:
+                    if login_val > 0:
+                        cur.execute("UPDATE bot_state SET active_pair = %s WHERE mt5_login = %s", (active_pair, login_val))
+                    else:
+                        cur.execute("UPDATE bot_state SET active_pair = %s WHERE id = (SELECT MIN(id) FROM bot_state)", (active_pair,))
+                    conn.commit()
+                    save_config(active_pair)
+                    logger.info(f"Aligned active_pair with enabled asset filters: {active_pair}")
+
             try:
-                purge_disabled_category_zones(forex_enabled=f_on, metals_enabled=m_on, indices_enabled=i_on, stocks_enabled=s_on, login_id=login_val)
+                purge_disabled_category_zones(
+                    forex_enabled=f_on,
+                    metals_enabled=m_on,
+                    indices_enabled=i_on,
+                    stocks_enabled=s_on,
+                    login_id=login_val,
+                    enabled_symbols=enabled_filter,
+                )
             except Exception as pe:
                 logger.warning(f"Error purging disabled category zones: {pe}")
 
@@ -355,6 +364,7 @@ def fetch_db_config(login_id=None):
                 float(row[23]) if len(row) > 23 and row[23] is not None else 18.0,
                 float(row[24]) if len(row) > 24 and row[24] is not None else 22.0,
                 bool(row[25]) if len(row) > 25 and row[25] is not None else False,
+                enabled_filter,
             )
         else:
             cur.close()
@@ -370,6 +380,7 @@ def fetch_db_config(login_id=None):
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_start_hour DOUBLE PRECISION DEFAULT 18.0;
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_end_hour DOUBLE PRECISION DEFAULT 22.0;
                 ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS m1_ltf_enabled BOOLEAN DEFAULT FALSE;
+                ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS enabled_symbols TEXT DEFAULT NULL;
             """)
             conn_fix.commit()
             cur_fix.close()
@@ -388,6 +399,59 @@ def fetch_db_config(login_id=None):
 
 PREV_TOGGLE_STATE = {}
 M1_LTF_ENABLED = False
+ENABLED_SYMBOLS_FILTER = None  # None = all symbols in enabled categories allowed; set[str] = explicit allowlist
+_UNSET = object()
+
+
+def _is_pair_allowed_by_filters(
+    symbol_or_pair: str,
+    enabled_filter=_UNSET,
+    forex_on=None,
+    metals_on=None,
+    indices_on=None,
+    stocks_on=None,
+    crypto_on=None,
+) -> bool:
+    """Checks both category toggles and optional per-instrument allowlist using the canonical Leg-A symbol."""
+    sym_a = str(symbol_or_pair or "").split("/", 1)[0].strip()
+    norm = normalize_asset_symbol_key(sym_a)
+    if not norm or norm in ("XAGUSD", "US500"):
+        return False
+    cat = get_symbol_category(norm)
+    cat_map = {
+        "forex": FOREX_ENABLED if forex_on is None else bool(forex_on),
+        "metals": METALS_ENABLED if metals_on is None else bool(metals_on),
+        "indices": INDICES_ENABLED if indices_on is None else bool(indices_on),
+        "stocks": STOCKS_ENABLED if stocks_on is None else bool(stocks_on),
+        "crypto": CRYPTO_ENABLED if crypto_on is None else bool(crypto_on),
+    }
+    if not cat_map.get(cat, True):
+        return False
+    flt = ENABLED_SYMBOLS_FILTER if enabled_filter is _UNSET else enabled_filter
+    if flt is not None:
+        return norm in flt
+    return True
+
+
+def _pick_first_allowed_pair(forex_on: bool, metals_on: bool, indices_on: bool, stocks_on: bool, crypto_on: bool, enabled_filter) -> str:
+    """Picks the first valid active_pair from CANDIDATE_PAIRS matching enabled categories + per-instrument filter."""
+    for cat, on_flag in (("forex", forex_on), ("metals", metals_on), ("indices", indices_on), ("stocks", stocks_on), ("crypto", crypto_on)):
+        if not on_flag:
+            continue
+        for s_a, s_b in CANDIDATE_PAIRS.get(cat, []):
+            pair_str = f"{s_a}/{s_b}"
+            if _is_pair_allowed_by_filters(
+                pair_str,
+                enabled_filter=enabled_filter,
+                forex_on=forex_on,
+                metals_on=metals_on,
+                indices_on=indices_on,
+                stocks_on=stocks_on,
+                crypto_on=crypto_on,
+            ):
+                return pair_str
+    return "XAUUSD/XAUUSD" if metals_on else "EURUSD/GBPUSD"
+
 
 def update_live_toggles_from_db():
     """
@@ -396,7 +460,7 @@ def update_live_toggles_from_db():
     Logs instant VPS console alerts whenever any toggle is switched.
     """
     global FOREX_ENABLED, METALS_ENABLED, INDICES_ENABLED, STOCKS_ENABLED, CRYPTO_ENABLED, AUTO_EXECUTE, RISK_LIMITS_ENABLED, Z_ENTRY_THRESHOLD, SL_PIPS, TP_PIPS
-    global KNIFE_PROTECTION_ENABLED, OBI_ENABLED, VOLATILITY_FILTER_ENABLED, PREV_TOGGLE_STATE, SMC_ENABLED, M1_LTF_ENABLED
+    global KNIFE_PROTECTION_ENABLED, OBI_ENABLED, VOLATILITY_FILTER_ENABLED, PREV_TOGGLE_STATE, SMC_ENABLED, M1_LTF_ENABLED, ENABLED_SYMBOLS_FILTER
     try:
         import risk_safeguards
         cfg = fetch_db_config()
@@ -425,6 +489,8 @@ def update_live_toggles_from_db():
                 risk_safeguards.SESSION2_END_HOUR = float(cfg[24])
             if len(cfg) > 25:
                 M1_LTF_ENABLED = bool(cfg[25])
+            if len(cfg) > 26:
+                ENABLED_SYMBOLS_FILTER = cfg[26]
 
             _, curr_pkt_s, active_win_s = risk_safeguards.is_session_time_allowed(
                 risk_safeguards.SESSION_START_HOUR,
@@ -442,6 +508,8 @@ def update_live_toggles_from_db():
                 "forex": FOREX_ENABLED,
                 "metals": METALS_ENABLED,
                 "indices": INDICES_ENABLED,
+                "stocks": STOCKS_ENABLED,
+                "enabled_symbols": sorted(ENABLED_SYMBOLS_FILTER) if ENABLED_SYMBOLS_FILTER is not None else "ALL",
                 "m1_ltf": M1_LTF_ENABLED,
                 "auto_exec": AUTO_EXECUTE,
                 "risk_limits": RISK_LIMITS_ENABLED,
@@ -451,16 +519,25 @@ def update_live_toggles_from_db():
 
             if PREV_TOGGLE_STATE and curr_state != PREV_TOGGLE_STATE:
                 changes = []
+                asset_filter_changed = False
                 for k, v in curr_state.items():
                     if PREV_TOGGLE_STATE.get(k) != v:
+                        if k in ("forex", "metals", "indices", "stocks", "enabled_symbols"):
+                            asset_filter_changed = True
                         if k == "session_guard":
                             status_str = f"ENABLED 🟢 ({active_win_s} | Now: {curr_pkt_s})" if v else "DISABLED 🔴 (Trading 24/7)"
                         elif k == "session_window":
                             status_str = f"UPDATED ⏰ ({active_win_s})"
+                        elif k == "enabled_symbols":
+                            status_str = f"[{', '.join(v)}]" if isinstance(v, list) and v else ("NONE 🔴 (All Filtered Out)" if isinstance(v, list) else "ALL CATEGORY ASSETS 🟢")
                         else:
                             status_str = "ENABLED 🟢" if v else "DISABLED 🔴"
                         changes.append(f"{k.upper()}: {status_str}")
                 logger.info(f"🔄 [DASHBOARD TOGGLE CHANGE DETECTED ⚡] " + " | ".join(changes))
+                if asset_filter_changed:
+                    cleanup_disabled_scanned_assets(
+                        CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED, enabled_symbols=ENABLED_SYMBOLS_FILTER
+                    )
 
             PREV_TOGGLE_STATE = curr_state.copy()
     except Exception as e:
@@ -1362,30 +1439,31 @@ def simulate_win_rate_for_pair(symbol_a: str, symbol_b: str, z_entry=2.0, z_exit
         logger.warning(f"Error simulating win rate for {symbol_a}/{symbol_b}: {e}")
         return 50.0
 
-def cleanup_disabled_scanned_assets(crypto_on, metals_on, forex_on, indices_on, stocks_on=True, login_id=None):
+def cleanup_disabled_scanned_assets(crypto_on, metals_on, forex_on, indices_on, stocks_on=True, login_id=None, enabled_symbols=_UNSET):
     try:
         login_val = resolve_active_login(login_id)
         conn = get_connection()
         cur = conn.cursor()
-        scope_sql = " AND mt5_login = %s" if login_val > 0 else ""
+        scope_sql = " WHERE mt5_login = %s" if login_val > 0 else ""
         scope_arg = (login_val,) if login_val > 0 else ()
-        if not crypto_on:
-            cur.execute(
-                "DELETE FROM scanned_assets WHERE symbol_pair LIKE '%%USDT%%'" + scope_sql if scope_arg else "DELETE FROM scanned_assets WHERE symbol_pair LIKE '%USDT%'",
-                scope_arg,
+        cur.execute("SELECT DISTINCT symbol_pair FROM scanned_assets" + scope_sql, scope_arg)
+        existing_pairs = [r[0] for r in cur.fetchall() if r and r[0]]
+        disallowed = [
+            sp for sp in existing_pairs
+            if not _is_pair_allowed_by_filters(
+                sp,
+                enabled_filter=enabled_symbols,
+                forex_on=forex_on,
+                metals_on=metals_on,
+                indices_on=indices_on,
+                stocks_on=stocks_on,
+                crypto_on=crypto_on,
             )
-        if not metals_on:
-            for s_a, s_b in CANDIDATE_PAIRS["metals"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
-        if not forex_on:
-            for s_a, s_b in CANDIDATE_PAIRS["forex"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
-        if not stocks_on:
-            for s_a, s_b in CANDIDATE_PAIRS["stocks"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
-        if not indices_on:
-            for s_a, s_b in CANDIDATE_PAIRS["indices"]:
-                cur.execute("DELETE FROM scanned_assets WHERE symbol_pair = %s" + scope_sql, (f"{s_a}/{s_b}",) + scope_arg)
+        ]
+        if disallowed:
+            del_sql = "DELETE FROM scanned_assets WHERE symbol_pair = ANY(%s)" + (" AND mt5_login = %s" if login_val > 0 else "")
+            del_args = (disallowed, login_val) if login_val > 0 else (disallowed,)
+            cur.execute(del_sql, del_args)
         conn.commit()
         cur.close()
         conn.close()
@@ -2173,21 +2251,7 @@ _CORRELATED_CLUSTER_MAP = {
 
 def _normalize_asset_key(symbol: str) -> str:
     """Normalizes broker symbols across dotted (.m) and non-dotted (EURUSDm) suffixes."""
-    s = str(symbol or "").upper().split(".")[0]
-    for canon, aliases in (
-        ("US30", ("US30", "DJ30", "WS30", "DOW", "USIND30", "USA30", "WALLST30", "DJI")),
-        ("NAS100", ("NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100")),
-        ("US500", ("US500", "SPX", "SP500")),
-        ("GER40", ("GER40", "GER30", "DAX", "DE40", "DE30")),
-        ("XAUUSD", ("XAUUSD", "GOLD")),
-        ("XAGUSD", ("XAGUSD", "SILVER")),
-    ):
-        if any(a in s for a in aliases):
-            return canon
-    for fx_len in (6,):
-        if len(s) > fx_len and s[:6].isalpha() and s[6:].isalpha():
-            return s[:6]
-    return s
+    return normalize_asset_symbol_key(symbol)
 
 
 def _get_correlated_base_symbols(symbol: str) -> tuple:
@@ -3073,7 +3137,7 @@ def main():
     print("=========================================\n")
 
     global REQUIRE_SMC_CONFLUENCE, SL_PIPS, TP_PIPS, AUTO_EXECUTE, Z_ENTRY_THRESHOLD, DEFAULT_LOTS, RISK_LIMITS_ENABLED, ML_MODEL
-    global CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED
+    global CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED, M1_LTF_ENABLED, ENABLED_SYMBOLS_FILTER
     global SL_PIPS, TP_PIPS, REQUIRE_SMC_CONFLUENCE, AUTO_EXECUTE, RISK_LIMITS_ENABLED, Z_ENTRY_THRESHOLD, DEFAULT_LOTS, MAX_TRADES
     global KNIFE_PROTECTION_ENABLED, OBI_ENABLED, VOLATILITY_FILTER_ENABLED
 
@@ -3156,9 +3220,16 @@ def main():
             risk_safeguards.SESSION2_ENABLED = bool(db_cfg[22])
             risk_safeguards.SESSION2_START_HOUR = float(db_cfg[23])
             risk_safeguards.SESSION2_END_HOUR = float(db_cfg[24])
+        if len(db_cfg) > 25:
+            M1_LTF_ENABLED = bool(db_cfg[25])
+        if len(db_cfg) > 26:
+            ENABLED_SYMBOLS_FILTER = db_cfg[26]
 
-    # Clean up ONLY genuinely disabled categories for this account after syncing live DB toggles
-    cleanup_disabled_scanned_assets(CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED, login_id=boot_login)
+    # Clean up ONLY genuinely disabled categories/instruments for this account after syncing live DB toggles
+    cleanup_disabled_scanned_assets(
+        CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED,
+        login_id=boot_login, enabled_symbols=ENABLED_SYMBOLS_FILTER,
+    )
 
     q_cov, r_cov = get_kf_parameters(GLOBAL_CONFIG["SYMBOL_A"])
     init_beta_val = EXPECTED_BETA_SIGN.get(f"{GLOBAL_CONFIG['SYMBOL_A']}/{GLOBAL_CONFIG['SYMBOL_B']}", 1)
@@ -3395,7 +3466,7 @@ def main():
                 if db_cfg:
                     new_pair, new_sl, new_tp, new_smc, new_auto_exec, new_crypto, new_metals, new_forex, new_indices, new_risk_limits, new_z_entry, new_def_lots, new_max_trades, new_knife, new_obi, new_vol, new_stocks, new_halt, new_max_dd = db_cfg[:19]
                     parts = new_pair.split("/")
-                    if len(parts) == 2 and parts[0] != parts[1]:
+                    if len(parts) == 2 and (parts[0] != parts[1] or parts[0] == "XAUUSD"):
                         if GLOBAL_CONFIG["SYMBOL_A"] != parts[0] or GLOBAL_CONFIG["SYMBOL_B"] != parts[1]:
                             logger.info(f"DB config update — switching to {new_pair}")
                             GLOBAL_CONFIG["SYMBOL_A"] = parts[0]
@@ -3459,9 +3530,16 @@ def main():
                     if risk_safeguards.MAX_DAILY_DRAWDOWN_PCT != new_m_val:
                         logger.info(f"[CONFIG UPDATE] Max Drawdown Limit updated: {risk_safeguards.MAX_DAILY_DRAWDOWN_PCT}% -> {new_m_val}%")
                         risk_safeguards.MAX_DAILY_DRAWDOWN_PCT = new_m_val
-                    
-                    # Clean up disabled categories in the database immediately
-                    cleanup_disabled_scanned_assets(CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED)
+                    if len(db_cfg) > 25:
+                        M1_LTF_ENABLED = bool(db_cfg[25])
+                    if len(db_cfg) > 26:
+                        ENABLED_SYMBOLS_FILTER = db_cfg[26]
+
+                    # Clean up disabled categories and filtered symbols in the database immediately
+                    cleanup_disabled_scanned_assets(
+                        CRYPTO_ENABLED, METALS_ENABLED, FOREX_ENABLED, INDICES_ENABLED, STOCKS_ENABLED,
+                        enabled_symbols=ENABLED_SYMBOLS_FILTER,
+                    )
             db_config_counter += 1
 
             S_A = GLOBAL_CONFIG["SYMBOL_A"]
@@ -3600,22 +3678,24 @@ def main():
                 except Exception:
                     pass
 
-            pairs_to_scan = []
+            raw_candidates = []
             if FOREX_ENABLED:
-                pairs_to_scan.extend(CANDIDATE_PAIRS["forex"])
+                raw_candidates.extend(CANDIDATE_PAIRS["forex"])
             if METALS_ENABLED:
-                pairs_to_scan.extend(CANDIDATE_PAIRS["metals"])
+                raw_candidates.extend(CANDIDATE_PAIRS["metals"])
             if CRYPTO_ENABLED:
-                pairs_to_scan.extend(CANDIDATE_PAIRS["crypto"])
+                raw_candidates.extend(CANDIDATE_PAIRS["crypto"])
             if STOCKS_ENABLED:
-                pairs_to_scan.extend(CANDIDATE_PAIRS["stocks"])
+                raw_candidates.extend(CANDIDATE_PAIRS["stocks"])
             if INDICES_ENABLED:
-                pairs_to_scan.extend(CANDIDATE_PAIRS["indices"])
+                raw_candidates.extend(CANDIDATE_PAIRS["indices"])
 
-            # Include custom pair if set and not already in pool (never re-add retired XAG/Silver)
+            pairs_to_scan = [p for p in raw_candidates if _is_pair_allowed_by_filters(p[0])]
+
+            # Include custom pair only when allowed by category + per-instrument filters (never re-add retired XAG/Silver)
             if current_pair_context not in [f"{p[0]}/{p[1]}" for p in pairs_to_scan] and not any(k in current_pair_context.upper() for k in ("XAG", "SILVER")):
                 parts = current_pair_context.split('/')
-                if len(parts) == 2 and parts[0] != parts[1]:
+                if len(parts) == 2 and parts[0] != parts[1] and _is_pair_allowed_by_filters(parts[0]):
                     pairs_to_scan.append((parts[0], parts[1]))
 
             candidate_signals = []
@@ -4823,8 +4903,9 @@ def main():
             forex_log_str = "ENABLED 🟢" if FOREX_ENABLED else "DISABLED 🔴"
             indices_log_str = "ENABLED 🟢" if INDICES_ENABLED else "DISABLED 🔴"
             scanned_pool_str = ", ".join(f"{a}/{b}" for a, b in pairs_to_scan)
+            filter_log_str = f"[{', '.join(sorted(ENABLED_SYMBOLS_FILTER))}]" if ENABLED_SYMBOLS_FILTER is not None else "ALL CATEGORY ASSETS"
             logger.info(
-                f"📊 [LIVE SCAN DETAIL] Focus: {S_A}/{S_B} | Pool: [{scanned_pool_str}] | Engine: Pure SMC/ICT Active 🟢 "
+                f"📊 [LIVE SCAN DETAIL] Focus: {S_A}/{S_B} | Pool: [{scanned_pool_str}] | Filter: {filter_log_str} | Engine: Pure SMC/ICT Active 🟢 "
                 f"| Forex: {forex_log_str} | Metals: {metals_log_str} | Indices: {indices_log_str} | Auto-Exec: {auto_exec_str} | Session Guard: {sess_log_str} | M15 Structural Target: 1:1.85+ Target "
             )
 

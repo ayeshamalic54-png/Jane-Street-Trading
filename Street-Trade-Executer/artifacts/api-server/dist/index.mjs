@@ -45334,6 +45334,7 @@ var botStateTable = pgTable("bot_state", {
   indicesEnabled: boolean("indices_enabled").default(true),
   stocksEnabled: boolean("stocks_enabled").default(false),
   m1LtfEnabled: boolean("m1_ltf_enabled").default(false),
+  enabledSymbols: text("enabled_symbols"),
   riskLimitsEnabled: boolean("risk_limits_enabled").default(true),
   knifeProtectionEnabled: boolean("knife_protection_enabled").default(false),
   obiEnabled: boolean("obi_enabled").default(false),
@@ -45654,6 +45655,163 @@ function buildEnrichedScannedAssets(scannedRows, telemetryRows, isSymbolEnabled)
 
 // src/lib/accountScope.ts
 init_drizzle_orm();
+
+// src/lib/assetFilters.ts
+init_drizzle_orm();
+var DEFAULT_FALLBACK_PAIRS = {
+  metals: [{ key: "XAUUSD", pair: "XAUUSD/XAUUSD" }],
+  indices: [
+    { key: "US30", pair: "US30/NAS100" },
+    { key: "NAS100", pair: "NAS100/US30" },
+    { key: "GER40", pair: "GER40/US30" }
+  ],
+  stocks: [
+    { key: "AAPL", pair: "AAPL/MSFT" },
+    { key: "MSFT", pair: "MSFT/GOOGL" },
+    { key: "NVDA", pair: "NVDA/AMD" },
+    { key: "AMZN", pair: "AMZN/GOOGL" },
+    { key: "META", pair: "META/GOOGL" }
+  ],
+  forex: [
+    { key: "EURUSD", pair: "EURUSD/GBPUSD" },
+    { key: "GBPUSD", pair: "GBPUSD/USDJPY" },
+    { key: "AUDUSD", pair: "AUDUSD/NZDUSD" }
+  ]
+};
+var filterColumnEnsured = false;
+async function ensureAssetFilterColumn() {
+  if (filterColumnEnsured) return;
+  await db.execute(sql`
+    ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS enabled_symbols TEXT DEFAULT NULL;
+  `);
+  filterColumnEnsured = true;
+}
+function normalizeFilterSymbol(sym) {
+  const raw = String(sym || "").trim().toUpperCase();
+  const legA = (raw.split(/[\/\s]/)[0] || "").trim();
+  const clean = legA.split(".")[0].replace(/\+$/, "");
+  const aliases = [
+    ["US30", ["US30", "DJ30", "WS30", "DOW", "USIND30", "USA30", "WALLST30", "DJI"]],
+    ["NAS100", ["NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100"]],
+    ["US500", ["US500", "SPX", "SP500"]],
+    ["GER40", ["GER40", "GER30", "DAX", "DAX40", "DE40", "DE30"]],
+    ["XAUUSD", ["XAUUSD", "GOLD"]],
+    ["XAGUSD", ["XAGUSD", "SILVER"]]
+  ];
+  for (const [canon, keys] of aliases) {
+    if (keys.some((k) => clean.includes(k))) return canon;
+  }
+  if (clean.length > 6 && /^[A-Z]+$/.test(clean)) {
+    return clean.slice(0, 6);
+  }
+  return clean;
+}
+function getCanonicalSymbolCategory(sym) {
+  const norm = normalizeFilterSymbol(sym);
+  if (!norm || norm.includes("USDT") || norm === "US500" || norm === "XAGUSD") {
+    return "retired";
+  }
+  if (norm.includes("XAU") || norm.includes("XPT") || norm.includes("XPD")) return "metals";
+  if (["AAPL", "MSFT", "GOOGL", "TSLA", "NVDA", "AMD", "META", "AMZN"].some((k) => norm.includes(k))) {
+    return "stocks";
+  }
+  if (["US30", "NAS100", "GER40", "UK100"].some((k) => norm.includes(k))) {
+    return "indices";
+  }
+  return "forex";
+}
+function parseEnabledSymbols(raw) {
+  if (raw === void 0 || raw === null) return null;
+  let list = null;
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else {
+    const txt = String(raw).trim();
+    if (!txt) return null;
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed === null) return null;
+      list = Array.isArray(parsed) ? parsed : [parsed];
+    } catch {
+      list = txt.split(",").map((s) => s.trim()).filter(Boolean);
+    }
+  }
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of list) {
+    const norm = normalizeFilterSymbol(String(item || ""));
+    if (norm && norm !== "XAGUSD" && norm !== "US500") {
+      seen.add(norm);
+    }
+  }
+  return Array.from(seen);
+}
+function serializeEnabledSymbols(raw) {
+  const parsed = parseEnabledSymbols(raw);
+  return parsed === null ? null : JSON.stringify(parsed);
+}
+function extractAssetFilterState(botState) {
+  return {
+    forexEnabled: Boolean(botState?.forexEnabled ?? botState?.forex_enabled ?? true),
+    metalsEnabled: Boolean(botState?.metalsEnabled ?? botState?.metals_enabled ?? true),
+    indicesEnabled: Boolean(botState?.indicesEnabled ?? botState?.indices_enabled ?? true),
+    stocksEnabled: Boolean(botState?.stocksEnabled ?? botState?.stocks_enabled ?? false),
+    enabledSymbols: parseEnabledSymbols(botState?.enabledSymbols ?? botState?.enabled_symbols ?? null)
+  };
+}
+function isSymbolEnabledByFilters(sym, filters) {
+  const norm = normalizeFilterSymbol(sym);
+  const cat = getCanonicalSymbolCategory(norm);
+  if (cat === "retired") return false;
+  if (cat === "metals" && !filters.metalsEnabled) return false;
+  if (cat === "indices" && !filters.indicesEnabled) return false;
+  if (cat === "stocks" && !filters.stocksEnabled) return false;
+  if (cat === "forex" && !filters.forexEnabled) return false;
+  if (filters.enabledSymbols !== null) {
+    return filters.enabledSymbols.includes(norm);
+  }
+  return true;
+}
+function pickFirstEnabledPair(filters) {
+  const order = ["metals", "indices", "stocks", "forex"];
+  for (const cat of order) {
+    if (cat === "metals" && !filters.metalsEnabled) continue;
+    if (cat === "indices" && !filters.indicesEnabled) continue;
+    if (cat === "stocks" && !filters.stocksEnabled) continue;
+    if (cat === "forex" && !filters.forexEnabled) continue;
+    for (const candidate of DEFAULT_FALLBACK_PAIRS[cat]) {
+      if (isSymbolEnabledByFilters(candidate.key, filters)) {
+        return candidate.pair;
+      }
+    }
+  }
+  return "XAUUSD/XAUUSD";
+}
+async function purgeDisabledSymbolTelemetryInDb(loginId, filters) {
+  if (!loginId || loginId <= 0) return;
+  const [zones, scanned, telemetry] = await Promise.all([
+    db.select({ symbol: fvgZonesTable.symbol }).from(fvgZonesTable).where(eq(fvgZonesTable.mt5Login, loginId)),
+    db.select({ symbolPair: scannedAssetsTable.symbolPair }).from(scannedAssetsTable).where(eq(scannedAssetsTable.mt5Login, loginId)),
+    db.select({ symbolPair: smcTelemetryTable.symbolPair }).from(smcTelemetryTable).where(eq(smcTelemetryTable.mt5Login, loginId))
+  ]);
+  const badZoneSyms = Array.from(new Set(zones.map((z) => z.symbol).filter((s) => s && !isSymbolEnabledByFilters(s, filters))));
+  const badScannedPairs = Array.from(new Set(scanned.map((r) => r.symbolPair).filter((s) => s && !isSymbolEnabledByFilters(s, filters))));
+  const badTelPairs = Array.from(new Set(telemetry.map((r) => r.symbolPair).filter((s) => s && !isSymbolEnabledByFilters(s, filters))));
+  const tasks = [];
+  if (badZoneSyms.length > 0) {
+    tasks.push(db.delete(fvgZonesTable).where(and(eq(fvgZonesTable.mt5Login, loginId), inArray(fvgZonesTable.symbol, badZoneSyms))));
+  }
+  if (badScannedPairs.length > 0) {
+    tasks.push(db.delete(scannedAssetsTable).where(and(eq(scannedAssetsTable.mt5Login, loginId), inArray(scannedAssetsTable.symbolPair, badScannedPairs))));
+  }
+  if (badTelPairs.length > 0) {
+    tasks.push(db.delete(smcTelemetryTable).where(and(eq(smcTelemetryTable.mt5Login, loginId), inArray(smcTelemetryTable.symbolPair, badTelPairs))));
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+}
+
+// src/lib/accountScope.ts
 function parseLoginParam(raw) {
   if (raw === void 0 || raw === null || raw === "") return null;
   const n = Number(Array.isArray(raw) ? raw[0] : raw);
@@ -45664,6 +45822,7 @@ function extractRequestLogin(req) {
 }
 async function resolveScopedBotState(requestedLogin) {
   await ensureSessionGuardColumns();
+  await ensureAssetFilterColumn();
   if (requestedLogin && requestedLogin > 0) {
     const exactRows = await db.select().from(botStateTable).where(eq(botStateTable.mt5Login, requestedLogin)).limit(1);
     if (exactRows[0]) {
@@ -45778,6 +45937,244 @@ async function listManagedAccountsSummary() {
   }));
 }
 
+// ../../node_modules/.pnpm/ws@8.21.0/node_modules/ws/wrapper.mjs
+var import_stream = __toESM(require_stream2(), 1);
+var import_extension = __toESM(require_extension(), 1);
+var import_permessage_deflate = __toESM(require_permessage_deflate(), 1);
+var import_receiver = __toESM(require_receiver(), 1);
+var import_sender = __toESM(require_sender(), 1);
+var import_subprotocol = __toESM(require_subprotocol(), 1);
+var import_websocket = __toESM(require_websocket(), 1);
+var import_websocket_server = __toESM(require_websocket_server(), 1);
+
+// src/lib/ws.ts
+init_drizzle_orm();
+
+// src/lib/logger.ts
+var import_pino = __toESM(require_pino(), 1);
+var isProduction = process.env.NODE_ENV === "production";
+var logger = (0, import_pino.default)({
+  level: process.env.LOG_LEVEL ?? "info",
+  redact: [
+    "req.headers.authorization",
+    "req.headers.cookie",
+    "res.headers['set-cookie']"
+  ],
+  ...isProduction ? {} : {
+    transport: {
+      target: "pino-pretty",
+      options: { colorize: true }
+    }
+  }
+});
+
+// src/lib/ws.ts
+var wss = null;
+var isBroadcasting = false;
+var ZONE_META = {
+  bullish_ob: { label: "OB", bullish: true },
+  bearish_ob: { label: "OB", bullish: false },
+  bullish_fvg: { label: "FVG", bullish: true },
+  bearish_fvg: { label: "FVG", bullish: false },
+  bullish_breaker: { label: "BREAKER", bullish: true },
+  bearish_breaker: { label: "BREAKER", bullish: false },
+  bullish_ifvg: { label: "iFVG", bullish: true },
+  bearish_ifvg: { label: "iFVG", bullish: false }
+};
+function initWsServer(server2) {
+  wss = new import_websocket_server.default({ server: server2, path: "/api/ws" });
+  wss.on("connection", (ws, req) => {
+    try {
+      const urlObj = new URL(req.url || "/api/ws", "http://localhost");
+      ws.selectedLogin = parseLoginParam(urlObj.searchParams.get("login"));
+    } catch {
+      ws.selectedLogin = null;
+    }
+    logger.info({ login: ws.selectedLogin }, "WS client connected");
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(String(raw));
+        if (msg?.type === "select_account") {
+          ws.selectedLogin = parseLoginParam(msg.login);
+          void sendSnapshot(ws);
+        }
+      } catch {
+      }
+    });
+    ws.on("close", () => logger.info("WS client disconnected"));
+    ws.on("error", (err) => logger.warn({ err }, "WS client error"));
+    void sendSnapshot(ws);
+  });
+  wss.on("error", (err) => logger.warn({ err }, "WebSocket server error"));
+  setInterval(() => {
+    if (!isBroadcasting) {
+      void broadcastAll();
+    }
+  }, 2e3);
+  logger.info("WebSocket server active on /api/ws \u2014 broadcasting per-account snapshots every 2s");
+}
+var cachedRecentTradesByLogin = /* @__PURE__ */ new Map();
+var cachedZoneRowsByLogin = /* @__PURE__ */ new Map();
+function invalidateWsCacheForLogin(loginId) {
+  if (loginId && loginId > 0) {
+    cachedZoneRowsByLogin.delete(loginId);
+  } else {
+    cachedZoneRowsByLogin.clear();
+  }
+}
+async function buildDashboardPayload(requestedLogin) {
+  const { botState, effectiveLogin } = await resolveScopedBotState(requestedLogin);
+  const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
+  const now = Date.now();
+  const cachedT = cachedRecentTradesByLogin.get(effectiveLogin);
+  let recentTradesRows = cachedT?.rows;
+  if (!recentTradesRows || now - (cachedT?.ts ?? 0) > 3e3) {
+    recentTradesRows = await db.select().from(tradesTable).where(eq(tradesTable.mt5Login, effectiveLogin)).orderBy(desc(tradesTable.entryTime)).limit(10);
+    cachedRecentTradesByLogin.set(effectiveLogin, { ts: now, rows: recentTradesRows });
+  }
+  const cachedZ = cachedZoneRowsByLogin.get(effectiveLogin);
+  let cachedZoneRows = cachedZ?.rows;
+  if (!cachedZoneRows || now - (cachedZ?.ts ?? 0) > 1e4) {
+    cachedZoneRows = await db.select().from(fvgZonesTable).where(eq(fvgZonesTable.mt5Login, effectiveLogin)).orderBy(desc(fvgZonesTable.updatedAt)).limit(30);
+    cachedZoneRowsByLogin.set(effectiveLogin, { ts: now, rows: cachedZoneRows });
+  }
+  const [scannedAssetsRows, smcTelRows] = await Promise.all([
+    db.select().from(scannedAssetsTable).where(eq(scannedAssetsTable.mt5Login, effectiveLogin)).orderBy(desc(scannedAssetsTable.winRate)),
+    db.select().from(smcTelemetryTable).where(eq(smcTelemetryTable.mt5Login, effectiveLogin)).orderBy(desc(smcTelemetryTable.updatedAt))
+  ]);
+  const filters = extractAssetFilterState(botState);
+  const isSymbolEnabled = (sym) => isSymbolEnabledByFilters(sym, filters);
+  const enabledTelRows = (smcTelRows || []).filter((r) => isSymbolEnabled(r.symbolPair));
+  const smcTelemetryAll = {};
+  for (const r of enabledTelRows) {
+    const formatted = formatSmcTelemetryPayload(r);
+    if (formatted) smcTelemetryAll[r.symbolPair] = formatted;
+  }
+  const isOnline = botState?.lastHeartbeat != null && Date.now() - new Date(botState.lastHeartbeat).getTime() < 3e4;
+  const openPositions = recentTradesRows.filter((t) => t.status === "OPEN").map((t) => ({
+    ticket: Number(t.ticket),
+    symbol: t.symbol,
+    type: t.orderType,
+    lots: Number(t.lots),
+    entry: Number(t.entryPrice),
+    entryPrice: Number(t.entryPrice),
+    current: Number(t.closePrice ?? t.entryPrice),
+    profit: Number(t.profit ?? 0),
+    comment: t.comment ?? "",
+    sl: t.sl != null ? Number(t.sl) : 0,
+    tp: t.tp != null ? Number(t.tp) : 0
+  }));
+  const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
+  const effectiveCurrentPair = isSymbolEnabled(rawPair) ? rawPair : pickFirstEnabledPair(filters);
+  const activeKey = normalizeFilterSymbol(effectiveCurrentPair);
+  const telRow = enabledTelRows.find((r) => normalizeFilterSymbol(r.symbolPair) === activeKey) ?? enabledTelRows[0] ?? null;
+  const smcTelemetryPayload = telRow ? formatSmcTelemetryPayload(telRow) : null;
+  const activeZones = (cachedZoneRows || []).filter((z) => isSymbolEnabled(z.symbol)).map((z) => {
+    const meta = ZONE_META[z.zoneType] ?? { label: z.zoneType.toUpperCase(), bullish: true };
+    const dir = meta.bullish ? "BULLISH" : "BEARISH";
+    return {
+      type: `${dir}_${meta.label}`,
+      label: `${meta.bullish ? "\u{1F7E2}" : "\u{1F534}"} ${meta.label} \xB7 ${z.symbol}`,
+      range: `${Number(z.lowPrice).toFixed(5)}\u2013${Number(z.highPrice).toFixed(5)}`
+    };
+  });
+  return {
+    systemStatus: botState?.systemStatus ?? "BOT OFFLINE",
+    currentPair: effectiveCurrentPair,
+    lastUpdate: botState?.updatedAt?.toISOString() ?? null,
+    equity: Number(botState?.equity ?? brandMeta.capitalUsd ?? 0),
+    drawdownPercent: Number(botState?.drawdownPercent ?? 0),
+    floatingProfit: Number(botState?.floatingProfit ?? 0),
+    zScore: Number(botState?.zScore ?? 0),
+    hedgeRatio: Number(botState?.hedgeRatio ?? 0),
+    obiA: Number(botState?.obiA ?? 0),
+    obiB: Number(botState?.obiB ?? 0),
+    tradesToday: botState?.tradesToday ?? 0,
+    maxTrades: Number(botState?.maxTrades ?? 30),
+    initialBalance: Number(botState?.initialBalance ?? brandMeta.capitalUsd ?? 1e4),
+    overallDrawdown: Number(botState?.overallDrawdown ?? 0),
+    maxEquityPeak: Number(botState?.maxEquityPeak ?? brandMeta.capitalUsd ?? 0),
+    mt5Login: effectiveLogin,
+    accountLabel: brandMeta.accountLabel,
+    capitalUsd: brandMeta.capitalUsd,
+    maxRiskUsd: brandMeta.maxRiskUsd,
+    beTriggerUsd: brandMeta.beTriggerUsd,
+    floatingCapUsd: brandMeta.floatingCapUsd,
+    activePositions: openPositions,
+    recentTrades: recentTradesRows.slice(0, 5).map((t) => ({
+      ticket: Number(t.ticket),
+      symbol: t.symbol,
+      orderType: t.orderType,
+      lots: Number(t.lots),
+      entryPrice: Number(t.entryPrice),
+      closePrice: t.closePrice != null ? Number(t.closePrice) : null,
+      profit: t.profit != null ? Number(t.profit) : null,
+      entryTime: t.entryTime.toISOString(),
+      closeTime: t.closeTime?.toISOString() ?? null,
+      status: t.status,
+      comment: t.comment ?? null
+    })),
+    activeZones,
+    scannedAssets: buildEnrichedScannedAssets(scannedAssetsRows || [], smcTelRows || [], isSymbolEnabled),
+    botOnline: isOnline,
+    isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean(botState?.is_bot_running ?? botState?.isBotRunning ?? true),
+    autoExecute: botState?.autoExecute ?? false,
+    cryptoEnabled: botState?.cryptoEnabled ?? false,
+    metalsEnabled: filters.metalsEnabled,
+    forexEnabled: filters.forexEnabled,
+    indicesEnabled: filters.indicesEnabled,
+    stocksEnabled: filters.stocksEnabled,
+    enabledSymbols: filters.enabledSymbols,
+    m1LtfEnabled: Boolean(botState?.m1LtfEnabled ?? botState?.m1_ltf_enabled ?? false),
+    halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? botState?.halt_drawdown_limit ?? 1),
+    max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? botState?.max_drawdown_limit ?? 2.5),
+    ...extractSessionGuardFields(botState),
+    smcTelemetry: smcTelemetryPayload,
+    smcTelemetryAll
+  };
+}
+async function sendSnapshot(ws) {
+  if (ws.readyState !== import_websocket.default.OPEN) return;
+  try {
+    const data = await buildDashboardPayload(ws.selectedLogin);
+    ws.send(JSON.stringify({ type: "dashboard", data }));
+  } catch (err) {
+    logger.warn({ err }, "WS snapshot error");
+  }
+}
+function broadcastDashboardNow(loginId) {
+  return broadcastAll(loginId);
+}
+async function broadcastAll(onlyLogin) {
+  if (!wss) return;
+  if (onlyLogin == null && isBroadcasting) return;
+  const clients = [...wss.clients].filter((c) => c.readyState === import_websocket.default.OPEN);
+  if (!clients.length) return;
+  isBroadcasting = true;
+  try {
+    const payloadCache = /* @__PURE__ */ new Map();
+    for (const c of clients) {
+      const key = String(c.selectedLogin ?? "default");
+      if (onlyLogin != null && c.selectedLogin != null && Number(c.selectedLogin) !== Number(onlyLogin)) {
+        continue;
+      }
+      let encoded = payloadCache.get(key);
+      if (!encoded) {
+        const data = await buildDashboardPayload(c.selectedLogin);
+        encoded = JSON.stringify({ type: "dashboard", data });
+        payloadCache.set(key, encoded);
+      }
+      if (c.readyState === import_websocket.default.OPEN) {
+        c.send(encoded);
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "WS broadcast error");
+  } finally {
+    isBroadcasting = false;
+  }
+}
+
 // src/routes/dashboard.ts
 var router = (0, import_express.Router)();
 router.get("/smc_telemetry", async (req, res) => {
@@ -45859,7 +46256,7 @@ router.get("/smc_telemetry", async (req, res) => {
     return res.status(500).json({ error: "Failed to get SMC telemetry data" });
   }
 });
-var ZONE_META = {
+var ZONE_META2 = {
   bullish_ob: { label: "OB", bullish: true },
   bearish_ob: { label: "OB", bullish: false },
   bullish_fvg: { label: "FVG", bullish: true },
@@ -45907,41 +46304,32 @@ router.get("/dashboard", async (req, res) => {
       status: t.status,
       comment: t.comment ?? null
     }));
-    const forexOn = botState?.forexEnabled ?? true;
-    const metalsOn = botState?.metalsEnabled ?? true;
-    const indicesOn = botState?.indicesEnabled ?? true;
-    const stocksOn = botState?.stocksEnabled ?? true;
-    const isSymbolEnabled = (sym) => {
-      const s = (sym || "").toUpperCase();
-      if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
-      if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
-      if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
-      return forexOn;
-    };
+    const filters = extractAssetFilterState(botState);
+    const isSymbolEnabled = (sym) => isSymbolEnabledByFilters(sym, filters);
     const enabledTelRows = (smcTelRows || []).filter((r) => isSymbolEnabled(r.symbolPair));
     const smcTelemetryAll = {};
     for (const r of enabledTelRows) {
       const formatted = formatSmcTelemetryPayload(r);
       if (formatted) smcTelemetryAll[r.symbolPair] = formatted;
     }
-    const smcTelemetryPayload = formatSmcTelemetryPayload(enabledTelRows[0] ?? smcTelRows[0]);
     const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
-    const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-    const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
+    const isRawPairEnabled = isSymbolEnabled(rawPair);
     let effectiveCurrentPair = rawPair;
     if (!isRawPairEnabled) {
-      if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
-      else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
-      else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
-      else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
-      try {
-        await db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin));
-      } catch (e) {
+      effectiveCurrentPair = pickFirstEnabledPair(filters);
+      if (effectiveCurrentPair !== rawPair) {
+        try {
+          await db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin));
+          invalidateWsCacheForLogin(effectiveLogin);
+        } catch (e) {
+        }
       }
     }
+    const activeKey = normalizeFilterSymbol(effectiveCurrentPair);
+    const matchedTelRow = enabledTelRows.find((r) => normalizeFilterSymbol(r.symbolPair) === activeKey) ?? enabledTelRows[0] ?? null;
+    const smcTelemetryPayload = matchedTelRow ? formatSmcTelemetryPayload(matchedTelRow) : null;
     const activeZones = zoneRows.filter((z) => isSymbolEnabled(z.symbol)).map((z) => {
-      const meta = ZONE_META[z.zoneType] ?? { label: z.zoneType.toUpperCase(), bullish: true };
+      const meta = ZONE_META2[z.zoneType] ?? { label: z.zoneType.toUpperCase(), bullish: true };
       const dir = meta.bullish ? "BULLISH" : "BEARISH";
       return {
         type: `${dir}_${meta.label}`,
@@ -45979,10 +46367,11 @@ router.get("/dashboard", async (req, res) => {
       isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean(botState?.is_bot_running ?? botState?.isBotRunning ?? true),
       autoExecute: botState?.autoExecute ?? false,
       cryptoEnabled: botState?.cryptoEnabled ?? false,
-      metalsEnabled: botState?.metalsEnabled ?? true,
-      forexEnabled: botState?.forexEnabled ?? true,
-      indicesEnabled: botState?.indicesEnabled ?? true,
-      stocksEnabled: botState?.stocksEnabled ?? false,
+      metalsEnabled: filters.metalsEnabled,
+      forexEnabled: filters.forexEnabled,
+      indicesEnabled: filters.indicesEnabled,
+      stocksEnabled: filters.stocksEnabled,
+      enabledSymbols: filters.enabledSymbols,
       m1LtfEnabled: Boolean(botState?.m1LtfEnabled ?? botState?.m1_ltf_enabled ?? false),
       halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? botState?.halt_drawdown_limit ?? 1),
       max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? botState?.max_drawdown_limit ?? 2.5),
@@ -50041,6 +50430,9 @@ var GetConfigResponse = objectType({
   "metalsEnabled": booleanType(),
   "forexEnabled": booleanType(),
   "indicesEnabled": booleanType(),
+  "stocksEnabled": booleanType().optional(),
+  "m1LtfEnabled": booleanType().optional(),
+  "enabledSymbols": arrayType(stringType()).nullable().optional(),
   "riskLimitsEnabled": booleanType(),
   "knifeProtectionEnabled": booleanType().optional(),
   "obiEnabled": booleanType().optional(),
@@ -50059,6 +50451,9 @@ var UpdateConfigBody = objectType({
   "metalsEnabled": booleanType().optional(),
   "forexEnabled": booleanType().optional(),
   "indicesEnabled": booleanType().optional(),
+  "stocksEnabled": booleanType().optional(),
+  "m1LtfEnabled": booleanType().optional(),
+  "enabledSymbols": arrayType(stringType()).nullable().optional(),
   "riskLimitsEnabled": booleanType().optional(),
   "defaultLots": numberType().optional(),
   "maxDailyTrades": numberType().optional(),
@@ -50091,6 +50486,9 @@ var UpdateConfigResponse = objectType({
   "metalsEnabled": booleanType(),
   "forexEnabled": booleanType(),
   "indicesEnabled": booleanType(),
+  "stocksEnabled": booleanType().optional(),
+  "m1LtfEnabled": booleanType().optional(),
+  "enabledSymbols": arrayType(stringType()).nullable().optional(),
   "riskLimitsEnabled": booleanType(),
   "defaultLots": numberType().optional(),
   "initialBalance": numberType().optional()
@@ -50140,255 +50538,6 @@ var GetPricesResponse = arrayType(GetPricesResponseItem);
 
 // src/routes/config.ts
 init_drizzle_orm();
-
-// ../../node_modules/.pnpm/ws@8.21.0/node_modules/ws/wrapper.mjs
-var import_stream = __toESM(require_stream2(), 1);
-var import_extension = __toESM(require_extension(), 1);
-var import_permessage_deflate = __toESM(require_permessage_deflate(), 1);
-var import_receiver = __toESM(require_receiver(), 1);
-var import_sender = __toESM(require_sender(), 1);
-var import_subprotocol = __toESM(require_subprotocol(), 1);
-var import_websocket = __toESM(require_websocket(), 1);
-var import_websocket_server = __toESM(require_websocket_server(), 1);
-
-// src/lib/ws.ts
-init_drizzle_orm();
-
-// src/lib/logger.ts
-var import_pino = __toESM(require_pino(), 1);
-var isProduction = process.env.NODE_ENV === "production";
-var logger = (0, import_pino.default)({
-  level: process.env.LOG_LEVEL ?? "info",
-  redact: [
-    "req.headers.authorization",
-    "req.headers.cookie",
-    "res.headers['set-cookie']"
-  ],
-  ...isProduction ? {} : {
-    transport: {
-      target: "pino-pretty",
-      options: { colorize: true }
-    }
-  }
-});
-
-// src/lib/ws.ts
-var wss = null;
-var isBroadcasting = false;
-var ZONE_META2 = {
-  bullish_ob: { label: "OB", bullish: true },
-  bearish_ob: { label: "OB", bullish: false },
-  bullish_fvg: { label: "FVG", bullish: true },
-  bearish_fvg: { label: "FVG", bullish: false },
-  bullish_breaker: { label: "BREAKER", bullish: true },
-  bearish_breaker: { label: "BREAKER", bullish: false },
-  bullish_ifvg: { label: "iFVG", bullish: true },
-  bearish_ifvg: { label: "iFVG", bullish: false }
-};
-function initWsServer(server2) {
-  wss = new import_websocket_server.default({ server: server2, path: "/api/ws" });
-  wss.on("connection", (ws, req) => {
-    try {
-      const urlObj = new URL(req.url || "/api/ws", "http://localhost");
-      ws.selectedLogin = parseLoginParam(urlObj.searchParams.get("login"));
-    } catch {
-      ws.selectedLogin = null;
-    }
-    logger.info({ login: ws.selectedLogin }, "WS client connected");
-    ws.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(String(raw));
-        if (msg?.type === "select_account") {
-          ws.selectedLogin = parseLoginParam(msg.login);
-          void sendSnapshot(ws);
-        }
-      } catch {
-      }
-    });
-    ws.on("close", () => logger.info("WS client disconnected"));
-    ws.on("error", (err) => logger.warn({ err }, "WS client error"));
-    void sendSnapshot(ws);
-  });
-  wss.on("error", (err) => logger.warn({ err }, "WebSocket server error"));
-  setInterval(() => {
-    if (!isBroadcasting) {
-      void broadcastAll();
-    }
-  }, 2e3);
-  logger.info("WebSocket server active on /api/ws \u2014 broadcasting per-account snapshots every 2s");
-}
-var cachedRecentTradesByLogin = /* @__PURE__ */ new Map();
-var cachedZoneRowsByLogin = /* @__PURE__ */ new Map();
-async function buildDashboardPayload(requestedLogin) {
-  const { botState, effectiveLogin } = await resolveScopedBotState(requestedLogin);
-  const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
-  const now = Date.now();
-  const cachedT = cachedRecentTradesByLogin.get(effectiveLogin);
-  let recentTradesRows = cachedT?.rows;
-  if (!recentTradesRows || now - (cachedT?.ts ?? 0) > 3e3) {
-    recentTradesRows = await db.select().from(tradesTable).where(eq(tradesTable.mt5Login, effectiveLogin)).orderBy(desc(tradesTable.entryTime)).limit(10);
-    cachedRecentTradesByLogin.set(effectiveLogin, { ts: now, rows: recentTradesRows });
-  }
-  const cachedZ = cachedZoneRowsByLogin.get(effectiveLogin);
-  let cachedZoneRows = cachedZ?.rows;
-  if (!cachedZoneRows || now - (cachedZ?.ts ?? 0) > 1e4) {
-    cachedZoneRows = await db.select().from(fvgZonesTable).where(eq(fvgZonesTable.mt5Login, effectiveLogin)).orderBy(desc(fvgZonesTable.updatedAt)).limit(30);
-    cachedZoneRowsByLogin.set(effectiveLogin, { ts: now, rows: cachedZoneRows });
-  }
-  const [scannedAssetsRows, smcTelRows] = await Promise.all([
-    db.select().from(scannedAssetsTable).where(eq(scannedAssetsTable.mt5Login, effectiveLogin)).orderBy(desc(scannedAssetsTable.winRate)),
-    db.select().from(smcTelemetryTable).where(eq(smcTelemetryTable.mt5Login, effectiveLogin)).orderBy(desc(smcTelemetryTable.updatedAt))
-  ]);
-  const forexOn = botState?.forexEnabled ?? true;
-  const metalsOn = botState?.metalsEnabled ?? true;
-  const indicesOn = botState?.indicesEnabled ?? true;
-  const stocksOn = botState?.stocksEnabled ?? true;
-  const isSymbolEnabled = (sym) => {
-    const s = (sym || "").toUpperCase();
-    if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
-    if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
-    if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-    if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
-    return forexOn;
-  };
-  const enabledTelRows = (smcTelRows || []).filter((r) => isSymbolEnabled(r.symbolPair));
-  const smcTelemetryAll = {};
-  for (const r of enabledTelRows) {
-    const formatted = formatSmcTelemetryPayload(r);
-    if (formatted) smcTelemetryAll[r.symbolPair] = formatted;
-  }
-  const telRow = enabledTelRows[0] ?? smcTelRows[0];
-  const smcTelemetryPayload = formatSmcTelemetryPayload(telRow);
-  const isOnline = botState?.lastHeartbeat != null && Date.now() - new Date(botState.lastHeartbeat).getTime() < 3e4;
-  const openPositions = recentTradesRows.filter((t) => t.status === "OPEN").map((t) => ({
-    ticket: Number(t.ticket),
-    symbol: t.symbol,
-    type: t.orderType,
-    lots: Number(t.lots),
-    entry: Number(t.entryPrice),
-    entryPrice: Number(t.entryPrice),
-    current: Number(t.closePrice ?? t.entryPrice),
-    profit: Number(t.profit ?? 0),
-    comment: t.comment ?? "",
-    sl: t.sl != null ? Number(t.sl) : 0,
-    tp: t.tp != null ? Number(t.tp) : 0
-  }));
-  const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
-  const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-  const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
-  let effectiveCurrentPair = rawPair;
-  if (!isRawPairEnabled) {
-    if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
-    else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
-    else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
-    else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
-  }
-  const activeZones = (cachedZoneRows || []).filter((z) => isSymbolEnabled(z.symbol)).map((z) => {
-    const meta = ZONE_META2[z.zoneType] ?? { label: z.zoneType.toUpperCase(), bullish: true };
-    const dir = meta.bullish ? "BULLISH" : "BEARISH";
-    return {
-      type: `${dir}_${meta.label}`,
-      label: `${meta.bullish ? "\u{1F7E2}" : "\u{1F534}"} ${meta.label} \xB7 ${z.symbol}`,
-      range: `${Number(z.lowPrice).toFixed(5)}\u2013${Number(z.highPrice).toFixed(5)}`
-    };
-  });
-  return {
-    systemStatus: botState?.systemStatus ?? "BOT OFFLINE",
-    currentPair: effectiveCurrentPair,
-    lastUpdate: botState?.updatedAt?.toISOString() ?? null,
-    equity: Number(botState?.equity ?? brandMeta.capitalUsd ?? 0),
-    drawdownPercent: Number(botState?.drawdownPercent ?? 0),
-    floatingProfit: Number(botState?.floatingProfit ?? 0),
-    zScore: Number(botState?.zScore ?? 0),
-    hedgeRatio: Number(botState?.hedgeRatio ?? 0),
-    obiA: Number(botState?.obiA ?? 0),
-    obiB: Number(botState?.obiB ?? 0),
-    tradesToday: botState?.tradesToday ?? 0,
-    maxTrades: Number(botState?.maxTrades ?? 30),
-    initialBalance: Number(botState?.initialBalance ?? brandMeta.capitalUsd ?? 1e4),
-    overallDrawdown: Number(botState?.overallDrawdown ?? 0),
-    maxEquityPeak: Number(botState?.maxEquityPeak ?? brandMeta.capitalUsd ?? 0),
-    mt5Login: effectiveLogin,
-    accountLabel: brandMeta.accountLabel,
-    capitalUsd: brandMeta.capitalUsd,
-    maxRiskUsd: brandMeta.maxRiskUsd,
-    beTriggerUsd: brandMeta.beTriggerUsd,
-    floatingCapUsd: brandMeta.floatingCapUsd,
-    activePositions: openPositions,
-    recentTrades: recentTradesRows.slice(0, 5).map((t) => ({
-      ticket: Number(t.ticket),
-      symbol: t.symbol,
-      orderType: t.orderType,
-      lots: Number(t.lots),
-      entryPrice: Number(t.entryPrice),
-      closePrice: t.closePrice != null ? Number(t.closePrice) : null,
-      profit: t.profit != null ? Number(t.profit) : null,
-      entryTime: t.entryTime.toISOString(),
-      closeTime: t.closeTime?.toISOString() ?? null,
-      status: t.status,
-      comment: t.comment ?? null
-    })),
-    activeZones,
-    scannedAssets: buildEnrichedScannedAssets(scannedAssetsRows || [], smcTelRows || [], isSymbolEnabled),
-    botOnline: isOnline,
-    isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean(botState?.is_bot_running ?? botState?.isBotRunning ?? true),
-    autoExecute: botState?.autoExecute ?? false,
-    cryptoEnabled: botState?.cryptoEnabled ?? false,
-    metalsEnabled: botState?.metalsEnabled ?? true,
-    forexEnabled: botState?.forexEnabled ?? true,
-    indicesEnabled: botState?.indicesEnabled ?? true,
-    stocksEnabled: botState?.stocksEnabled ?? false,
-    m1LtfEnabled: Boolean(botState?.m1LtfEnabled ?? botState?.m1_ltf_enabled ?? false),
-    halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? botState?.halt_drawdown_limit ?? 1),
-    max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? botState?.max_drawdown_limit ?? 2.5),
-    ...extractSessionGuardFields(botState),
-    smcTelemetry: smcTelemetryPayload,
-    smcTelemetryAll
-  };
-}
-async function sendSnapshot(ws) {
-  if (ws.readyState !== import_websocket.default.OPEN) return;
-  try {
-    const data = await buildDashboardPayload(ws.selectedLogin);
-    ws.send(JSON.stringify({ type: "dashboard", data }));
-  } catch (err) {
-    logger.warn({ err }, "WS snapshot error");
-  }
-}
-function broadcastDashboardNow(loginId) {
-  return broadcastAll(loginId);
-}
-async function broadcastAll(onlyLogin) {
-  if (!wss) return;
-  if (onlyLogin == null && isBroadcasting) return;
-  const clients = [...wss.clients].filter((c) => c.readyState === import_websocket.default.OPEN);
-  if (!clients.length) return;
-  isBroadcasting = true;
-  try {
-    const payloadCache = /* @__PURE__ */ new Map();
-    for (const c of clients) {
-      const key = String(c.selectedLogin ?? "default");
-      if (onlyLogin != null && c.selectedLogin != null && Number(c.selectedLogin) !== Number(onlyLogin)) {
-        continue;
-      }
-      let encoded = payloadCache.get(key);
-      if (!encoded) {
-        const data = await buildDashboardPayload(c.selectedLogin);
-        encoded = JSON.stringify({ type: "dashboard", data });
-        payloadCache.set(key, encoded);
-      }
-      if (c.readyState === import_websocket.default.OPEN) {
-        c.send(encoded);
-      }
-    }
-  } catch (err) {
-    logger.warn({ err }, "WS broadcast error");
-  } finally {
-    isBroadcasting = false;
-  }
-}
-
-// src/routes/config.ts
 var router2 = (0, import_express2.Router)();
 function parseSessionHour(fallback, ...vals) {
   for (const v of vals) {
@@ -50427,6 +50576,7 @@ router2.get("/config", async (req, res) => {
       forexEnabled: state?.forexEnabled ?? false,
       indicesEnabled: state?.indicesEnabled ?? true,
       stocksEnabled: state?.stocksEnabled ?? false,
+      enabledSymbols: extractAssetFilterState(state).enabledSymbols,
       m1LtfEnabled: Boolean(state?.m1LtfEnabled ?? state?.m1_ltf_enabled ?? false),
       riskLimitsEnabled: state?.riskLimitsEnabled ?? true,
       knifeProtectionEnabled: state?.knifeProtectionEnabled ?? false,
@@ -50450,11 +50600,14 @@ router2.post("/config", async (req, res) => {
     const { botState: state, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, state);
     const curSess = extractSessionGuardFields(state);
+    const curFilters = extractAssetFilterState(state);
     const { activePair, slPips, tpPips, zEntryThreshold, smcEnabled, autoExecute, cryptoEnabled, metalsEnabled, forexEnabled, riskLimitsEnabled, defaultLots, maxDailyTrades, initialBalance, knifeProtectionEnabled, obiEnabled, volatilityFilterEnabled } = parsed.success ? parsed.data : bodyObj;
-    const indicesEnabled = bodyObj.indicesEnabled !== void 0 ? Boolean(bodyObj.indicesEnabled) : state?.indicesEnabled ?? true;
-    const stocksEnabled = bodyObj.stocksEnabled !== void 0 ? Boolean(bodyObj.stocksEnabled) : state?.stocks_enabled ?? false;
+    const indicesEnabled = bodyObj.indicesEnabled !== void 0 ? Boolean(bodyObj.indicesEnabled) : curFilters.indicesEnabled;
+    const stocksEnabled = bodyObj.stocksEnabled !== void 0 ? Boolean(bodyObj.stocksEnabled) : curFilters.stocksEnabled;
     const m1LtfRaw = bodyObj.m1LtfEnabled !== void 0 ? bodyObj.m1LtfEnabled : bodyObj.m1_ltf_enabled;
     const m1LtfExec = m1LtfRaw !== void 0 ? Boolean(m1LtfRaw) : Boolean(state?.m1LtfEnabled ?? state?.m1_ltf_enabled ?? false);
+    const enabledSymbolsRaw = bodyObj.enabledSymbols !== void 0 ? bodyObj.enabledSymbols : bodyObj.enabled_symbols;
+    const nextEnabledSymbols = enabledSymbolsRaw !== void 0 ? parseEnabledSymbols(enabledSymbolsRaw) : curFilters.enabledSymbols;
     const haltLimit = bodyObj.haltDrawdownLimit !== void 0 ? Number(bodyObj.haltDrawdownLimit) : bodyObj.halt_drawdown_limit !== void 0 ? Number(bodyObj.halt_drawdown_limit) : Number(state?.haltDrawdownLimit ?? state?.halt_drawdown_limit ?? 1);
     const maxLimit = bodyObj.maxDrawdownLimit !== void 0 ? Number(bodyObj.maxDrawdownLimit) : bodyObj.max_drawdown_limit !== void 0 ? Number(bodyObj.max_drawdown_limit) : Number(state?.maxDrawdownLimit ?? state?.max_drawdown_limit ?? 2.5);
     const sessEnabled = bodyObj.sessionGuardEnabled !== void 0 ? Boolean(bodyObj.sessionGuardEnabled) : bodyObj.session_guard_enabled !== void 0 ? Boolean(bodyObj.session_guard_enabled) : curSess.sessionGuardEnabled;
@@ -50464,7 +50617,7 @@ router2.post("/config", async (req, res) => {
     const sess2Start = parseSessionHour(curSess.session2StartHour, bodyObj.session2StartHour, bodyObj.session2_start_hour);
     const sess2End = parseSessionHour(curSess.session2EndHour, bodyObj.session2EndHour, bodyObj.session2_end_hour);
     const rawPairToSave = activePair || state?.activePair || "XAUUSD/XAUUSD";
-    const pairToSave = /xag|silver/i.test(rawPairToSave) ? "XAUUSD/XAUUSD" : rawPairToSave;
+    let pairToSave = /xag|silver/i.test(rawPairToSave) ? "XAUUSD/XAUUSD" : rawPairToSave;
     let parts = ["XAUUSD", "XAUUSD"];
     if (pairToSave !== "ALL") {
       parts = pairToSave.split("/");
@@ -50474,10 +50627,22 @@ router2.post("/config", async (req, res) => {
     }
     const autoExec = autoExecute !== void 0 ? Boolean(autoExecute) : state?.autoExecute ?? false;
     const cryptoExec = cryptoEnabled !== void 0 ? Boolean(cryptoEnabled) : state?.cryptoEnabled ?? false;
-    const metalsExec = metalsEnabled !== void 0 ? Boolean(metalsEnabled) : state?.metalsEnabled ?? true;
-    const forexExec = forexEnabled !== void 0 ? Boolean(forexEnabled) : state?.forexEnabled ?? false;
-    const indicesExec = indicesEnabled !== void 0 ? Boolean(indicesEnabled) : state?.indicesEnabled ?? true;
-    const stocksExec = stocksEnabled !== void 0 ? Boolean(stocksEnabled) : state?.stocks_enabled ?? false;
+    const metalsExec = metalsEnabled !== void 0 ? Boolean(metalsEnabled) : curFilters.metalsEnabled;
+    const forexExec = forexEnabled !== void 0 ? Boolean(forexEnabled) : curFilters.forexEnabled;
+    const indicesExec = Boolean(indicesEnabled);
+    const stocksExec = Boolean(stocksEnabled);
+    const nextFilters = {
+      forexEnabled: forexExec,
+      metalsEnabled: metalsExec,
+      indicesEnabled: indicesExec,
+      stocksEnabled: stocksExec,
+      enabledSymbols: nextEnabledSymbols
+    };
+    if (pairToSave !== "ALL" && !isSymbolEnabledByFilters(pairToSave, nextFilters)) {
+      pairToSave = pickFirstEnabledPair(nextFilters);
+      parts = pairToSave.split("/");
+    }
+    const serializedSymbols = serializeEnabledSymbols(nextEnabledSymbols);
     const riskLimits = riskLimitsEnabled !== void 0 ? Boolean(riskLimitsEnabled) : state?.riskLimitsEnabled ?? true;
     const knifeExec = knifeProtectionEnabled !== void 0 ? Boolean(knifeProtectionEnabled) : state?.knifeProtectionEnabled ?? false;
     const obiExec = obiEnabled !== void 0 ? Boolean(obiEnabled) : state?.obiEnabled ?? false;
@@ -50501,6 +50666,7 @@ router2.post("/config", async (req, res) => {
               forex_enabled = ${forexExec},
               indices_enabled = ${indicesExec},
               stocks_enabled  = ${stocksExec},
+              enabled_symbols = ${serializedSymbols},
               m1_ltf_enabled  = ${m1LtfExec},
               risk_limits_enabled = ${riskLimits},
               knife_protection_enabled = ${knifeExec},
@@ -50519,6 +50685,8 @@ router2.post("/config", async (req, res) => {
               updated_at   = NOW()
           WHERE mt5_login = ${effectiveLogin}`
     );
+    await purgeDisabledSymbolTelemetryInDb(effectiveLogin, nextFilters);
+    invalidateWsCacheForLogin(effectiveLogin);
     void broadcastDashboardNow(effectiveLogin);
     const { botState: updated } = await resolveScopedBotState(effectiveLogin);
     const updatedPair = updated?.activePair ?? pairToSave;
@@ -50546,6 +50714,7 @@ router2.post("/config", async (req, res) => {
       forexEnabled: updated?.forexEnabled ?? forexExec,
       indicesEnabled: updated?.indicesEnabled ?? indicesExec,
       stocksEnabled: updated?.stocksEnabled ?? stocksExec,
+      enabledSymbols: extractAssetFilterState(updated).enabledSymbols,
       m1LtfEnabled: resolvedM1Ltf,
       riskLimitsEnabled: updated?.riskLimitsEnabled ?? riskLimits,
       knifeProtectionEnabled: updated?.knifeProtectionEnabled ?? knifeExec,
@@ -50653,6 +50822,55 @@ router2.post("/toggle-m1-ltf", async (req, res) => {
   } catch (err) {
     console.error("Failed to toggle M1 LTF execution", err);
     return res.status(500).json({ error: "Failed to toggle M1 LTF execution" });
+  }
+});
+router2.post("/toggle-asset-filters", async (req, res) => {
+  try {
+    const { botState, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
+    const cur = extractAssetFilterState(botState);
+    const body = req.body || {};
+    const nextMetals = body.metalsEnabled !== void 0 ? Boolean(body.metalsEnabled) : cur.metalsEnabled;
+    const nextForex = body.forexEnabled !== void 0 ? Boolean(body.forexEnabled) : cur.forexEnabled;
+    const nextIndices = body.indicesEnabled !== void 0 ? Boolean(body.indicesEnabled) : cur.indicesEnabled;
+    const nextStocks = body.stocksEnabled !== void 0 ? Boolean(body.stocksEnabled) : cur.stocksEnabled;
+    const nextEnabledSymbols = body.enabledSymbols !== void 0 ? parseEnabledSymbols(body.enabledSymbols) : body.enabled_symbols !== void 0 ? parseEnabledSymbols(body.enabled_symbols) : cur.enabledSymbols;
+    const nextFilters = {
+      forexEnabled: nextForex,
+      metalsEnabled: nextMetals,
+      indicesEnabled: nextIndices,
+      stocksEnabled: nextStocks,
+      enabledSymbols: nextEnabledSymbols
+    };
+    const rawActive = botState?.activePair ?? "XAUUSD/XAUUSD";
+    const nextActivePair = isSymbolEnabledByFilters(rawActive, nextFilters) ? rawActive : pickFirstEnabledPair(nextFilters);
+    const serializedSymbols = serializeEnabledSymbols(nextEnabledSymbols);
+    await db.execute(
+      sql`UPDATE bot_state
+          SET metals_enabled  = ${nextMetals},
+              forex_enabled   = ${nextForex},
+              indices_enabled = ${nextIndices},
+              stocks_enabled  = ${nextStocks},
+              enabled_symbols = ${serializedSymbols},
+              active_pair     = ${nextActivePair},
+              updated_at      = NOW()
+          WHERE mt5_login = ${effectiveLogin}`
+    );
+    await purgeDisabledSymbolTelemetryInDb(effectiveLogin, nextFilters);
+    invalidateWsCacheForLogin(effectiveLogin);
+    void broadcastDashboardNow(effectiveLogin);
+    return res.json({
+      status: "success",
+      mt5Login: effectiveLogin,
+      metalsEnabled: nextMetals,
+      forexEnabled: nextForex,
+      indicesEnabled: nextIndices,
+      stocksEnabled: nextStocks,
+      enabledSymbols: nextEnabledSymbols,
+      activePair: nextActivePair
+    });
+  } catch (err) {
+    console.error("Failed to toggle asset filters", err);
+    return res.status(500).json({ error: "Failed to toggle asset filters" });
   }
 });
 router2.post("/bot/control", async (req, res) => {
@@ -53280,7 +53498,8 @@ async function initDb() {
     `ALTER TABLE manual_commands ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL`,
     `ALTER TABLE daily_metrics ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`,
     `ALTER TABLE scanned_assets ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`,
-    `ALTER TABLE smc_telemetry ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`
+    `ALTER TABLE smc_telemetry ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`,
+    `ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS enabled_symbols TEXT DEFAULT NULL`
   ];
   const client = await pool.connect();
   client.on("error", (err) => {
@@ -53293,11 +53512,12 @@ async function initDb() {
          WHERE table_schema = 'public'
            AND table_name IN ('bot_state','trades','signals','fvg_zones','daily_metrics','trade_commands','manual_commands','scanned_assets','mt5_accounts','smc_telemetry')) AS tbl_cnt,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='halt_drawdown_limit') AS has_bs_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='enabled_symbols') AS has_filter_col,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='signals' AND column_name='closed_at') AS has_sig_col,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='smc_telemetry' AND column_name='mt5_login') AS has_tel_col
     `);
     const row = checkRes.rows?.[0];
-    if (row && Number(row.tbl_cnt) >= 10 && row.has_bs_col && row.has_sig_col && row.has_tel_col) {
+    if (row && Number(row.tbl_cnt) >= 10 && row.has_bs_col && row.has_filter_col && row.has_sig_col && row.has_tel_col) {
       logger.info("Database schema verified (lock-free fast path)");
       return;
     }

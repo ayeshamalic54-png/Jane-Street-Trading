@@ -165,6 +165,7 @@ export async function initDb(): Promise<void> {
     `ALTER TABLE daily_metrics ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`,
     `ALTER TABLE scanned_assets ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`,
     `ALTER TABLE smc_telemetry ADD COLUMN IF NOT EXISTS mt5_login BIGINT NOT NULL DEFAULT 0`,
+    `ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS enabled_symbols TEXT DEFAULT NULL`,
   ];
 
   const client = await pool.connect();
@@ -179,11 +180,12 @@ export async function initDb(): Promise<void> {
          WHERE table_schema = 'public'
            AND table_name IN ('bot_state','trades','signals','fvg_zones','daily_metrics','trade_commands','manual_commands','scanned_assets','mt5_accounts','smc_telemetry')) AS tbl_cnt,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='halt_drawdown_limit') AS has_bs_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='enabled_symbols') AS has_filter_col,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='signals' AND column_name='closed_at') AS has_sig_col,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='smc_telemetry' AND column_name='mt5_login') AS has_tel_col
     `);
     const row = checkRes.rows?.[0];
-    if (row && Number(row.tbl_cnt) >= 10 && row.has_bs_col && row.has_sig_col && row.has_tel_col) {
+    if (row && Number(row.tbl_cnt) >= 10 && row.has_bs_col && row.has_filter_col && row.has_sig_col && row.has_tel_col) {
       logger.info("Database schema verified (lock-free fast path)");
       return;
     }

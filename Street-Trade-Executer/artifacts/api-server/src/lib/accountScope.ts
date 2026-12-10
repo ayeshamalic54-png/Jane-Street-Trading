@@ -3,6 +3,7 @@ import { db } from "@workspace/db";
 import { botStateTable, mt5AccountsTable } from "@workspace/db";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import { ensureSessionGuardColumns } from "./sessionGuard";
+import { ensureAssetFilterColumn } from "./assetFilters";
 
 export function parseLoginParam(raw: unknown): number | null {
   if (raw === undefined || raw === null || raw === "") return null;
@@ -20,6 +21,7 @@ export function extractRequestLogin(req: Request): number | null {
 
 export async function resolveScopedBotState(requestedLogin?: number | null) {
   await ensureSessionGuardColumns();
+  await ensureAssetFilterColumn();
 
   if (requestedLogin && requestedLogin > 0) {
     const exactRows = await db

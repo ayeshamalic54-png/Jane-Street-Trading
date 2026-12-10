@@ -7,6 +7,12 @@ import { logger } from "./logger";
 import { extractSessionGuardFields } from "./sessionGuard";
 import { buildEnrichedScannedAssets, formatSmcTelemetryPayload } from "./smcTelemetrySummary";
 import { getAccountBrandingMeta, parseLoginParam, resolveScopedBotState } from "./accountScope";
+import {
+  extractAssetFilterState,
+  isSymbolEnabledByFilters,
+  normalizeFilterSymbol,
+  pickFirstEnabledPair,
+} from "./assetFilters";
 
 let wss: WebSocketServer | null = null;
 let isBroadcasting = false;
@@ -64,6 +70,14 @@ export function initWsServer(server: http.Server) {
 const cachedRecentTradesByLogin = new Map<number, { ts: number; rows: any[] }>();
 const cachedZoneRowsByLogin = new Map<number, { ts: number; rows: any[] }>();
 
+export function invalidateWsCacheForLogin(loginId?: number | null) {
+  if (loginId && loginId > 0) {
+    cachedZoneRowsByLogin.delete(loginId);
+  } else {
+    cachedZoneRowsByLogin.clear();
+  }
+}
+
 async function buildDashboardPayload(requestedLogin?: number | null) {
   const { botState, effectiveLogin } = await resolveScopedBotState(requestedLogin);
   const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
@@ -98,19 +112,8 @@ async function buildDashboardPayload(requestedLogin?: number | null) {
     db.select().from(smcTelemetryTable).where(eq(smcTelemetryTable.mt5Login, effectiveLogin)).orderBy(desc(smcTelemetryTable.updatedAt)),
   ]);
 
-  const forexOn = botState?.forexEnabled ?? true;
-  const metalsOn = botState?.metalsEnabled ?? true;
-  const indicesOn = botState?.indicesEnabled ?? true;
-  const stocksOn = botState?.stocksEnabled ?? true;
-
-  const isSymbolEnabled = (sym: string) => {
-    const s = (sym || "").toUpperCase();
-    if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
-    if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
-    if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-    if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
-    return forexOn;
-  };
+  const filters = extractAssetFilterState(botState);
+  const isSymbolEnabled = (sym: string) => isSymbolEnabledByFilters(sym, filters);
 
   const enabledTelRows = (smcTelRows || []).filter((r: any) => isSymbolEnabled(r.symbolPair));
   const smcTelemetryAll: Record<string, any> = {};
@@ -118,8 +121,6 @@ async function buildDashboardPayload(requestedLogin?: number | null) {
     const formatted = formatSmcTelemetryPayload(r);
     if (formatted) smcTelemetryAll[r.symbolPair] = formatted;
   }
-  const telRow = enabledTelRows[0] ?? smcTelRows[0];
-  const smcTelemetryPayload = formatSmcTelemetryPayload(telRow);
 
   const isOnline =
     botState?.lastHeartbeat != null &&
@@ -142,16 +143,13 @@ async function buildDashboardPayload(requestedLogin?: number | null) {
     }));
 
   const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
-  const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-  const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
-
-  let effectiveCurrentPair = rawPair;
-  if (!isRawPairEnabled) {
-    if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
-    else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
-    else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
-    else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
-  }
+  const effectiveCurrentPair = isSymbolEnabled(rawPair) ? rawPair : pickFirstEnabledPair(filters);
+  const activeKey = normalizeFilterSymbol(effectiveCurrentPair);
+  const telRow =
+    enabledTelRows.find((r: any) => normalizeFilterSymbol(r.symbolPair) === activeKey) ??
+    enabledTelRows[0] ??
+    null;
+  const smcTelemetryPayload = telRow ? formatSmcTelemetryPayload(telRow) : null;
 
   const activeZones = (cachedZoneRows || [])
     .filter((z: any) => isSymbolEnabled(z.symbol))
@@ -207,10 +205,11 @@ async function buildDashboardPayload(requestedLogin?: number | null) {
     isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean((botState as any)?.is_bot_running ?? (botState as any)?.isBotRunning ?? true),
     autoExecute: botState?.autoExecute ?? false,
     cryptoEnabled: botState?.cryptoEnabled ?? false,
-    metalsEnabled: botState?.metalsEnabled ?? true,
-    forexEnabled: botState?.forexEnabled ?? true,
-    indicesEnabled: botState?.indicesEnabled ?? true,
-    stocksEnabled: botState?.stocksEnabled ?? false,
+    metalsEnabled: filters.metalsEnabled,
+    forexEnabled: filters.forexEnabled,
+    indicesEnabled: filters.indicesEnabled,
+    stocksEnabled: filters.stocksEnabled,
+    enabledSymbols: filters.enabledSymbols,
     m1LtfEnabled: Boolean((botState as any)?.m1LtfEnabled ?? (botState as any)?.m1_ltf_enabled ?? false),
     halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? (botState as any)?.halt_drawdown_limit ?? 1.00),
     max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? (botState as any)?.max_drawdown_limit ?? 2.50),

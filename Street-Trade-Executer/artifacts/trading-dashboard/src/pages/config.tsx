@@ -15,8 +15,17 @@ import { z } from "zod";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
-import { Zap, ZapOff } from "lucide-react";
+import { Zap, ZapOff, Target, RotateCcw } from "lucide-react";
 import { useAccount, withAccountLogin } from "@/contexts/account-context";
+import {
+  ASSET_CATALOG,
+  computeToggledEnabledSymbols,
+  extractClientAssetFilters,
+  getActiveAllowedSymbols,
+  isClientSymbolEnabled,
+  type AssetCategoryKey,
+  type ClientAssetFilterState,
+} from "@/lib/asset-filters";
 
 const configSchema = z.object({
   activePair: z.string().min(1, "Pair is required"),
@@ -29,7 +38,8 @@ const configSchema = z.object({
   metalsEnabled: z.boolean().optional().default(true),
   forexEnabled: z.boolean().optional().default(true),
   indicesEnabled: z.boolean().optional().default(true),
-  stocksEnabled: z.boolean().optional().default(true),
+  stocksEnabled: z.boolean().optional().default(false),
+  enabledSymbols: z.array(z.string()).nullable().optional().default(null),
   m1LtfEnabled: z.boolean().optional().default(false),
   riskLimitsEnabled: z.boolean().optional().default(true),
   knifeProtectionEnabled: z.boolean().optional().default(true),
@@ -205,7 +215,8 @@ export default function Config() {
       metalsEnabled: true,
       forexEnabled: true,
       indicesEnabled: true,
-      stocksEnabled: true,
+      stocksEnabled: false,
+      enabledSymbols: null,
       m1LtfEnabled: false,
       riskLimitsEnabled: true,
       knifeProtectionEnabled: true,
@@ -228,7 +239,8 @@ export default function Config() {
           metalsEnabled: config.metalsEnabled,
           forexEnabled: config.forexEnabled,
           indicesEnabled: config.indicesEnabled,
-          stocksEnabled: (config as any).stocksEnabled ?? true,
+          stocksEnabled: Boolean((config as any).stocksEnabled ?? false),
+          enabledSymbols: (config as any).enabledSymbols ?? null,
           m1LtfEnabled: Boolean((config as any).m1LtfEnabled ?? (config as any).m1_ltf_enabled ?? false),
           riskLimitsEnabled: config.riskLimitsEnabled,
           knifeProtectionEnabled: (config as any).knifeProtectionEnabled ?? true,
@@ -244,6 +256,13 @@ export default function Config() {
 
   const activePairVal = form.watch("activePair");
   const autoExecuteVal = form.watch("autoExecute");
+  const watchedFilters: ClientAssetFilterState = {
+    forexEnabled: Boolean(form.watch("forexEnabled")),
+    metalsEnabled: Boolean(form.watch("metalsEnabled")),
+    indicesEnabled: Boolean(form.watch("indicesEnabled")),
+    stocksEnabled: Boolean(form.watch("stocksEnabled")),
+    enabledSymbols: form.watch("enabledSymbols") ?? null,
+  };
 
   const selectPair = (pair: string) => {
     form.setValue("activePair", pair, { shouldDirty: true, shouldTouch: true });
@@ -258,6 +277,65 @@ export default function Config() {
   };
 
   const [m1Saving, setM1Saving] = useState(false);
+  const [filterSaving, setFilterSaving] = useState(false);
+
+  const applyAssetFiltersImmediate = async (
+    patch: Partial<ClientAssetFilterState>,
+    toastTitle?: string,
+    toastDesc?: string
+  ) => {
+    if (isReadOnly || filterSaving) return;
+    const nextState: ClientAssetFilterState = {
+      ...watchedFilters,
+      ...patch,
+    };
+    setFilterSaving(true);
+    try {
+      const res = await fetch(withAccountLogin("/api/toggle-asset-filters", selectedLogin), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...nextState, login: selectedLogin }),
+      });
+      if (!res.ok) throw new Error("Failed to update asset filters");
+      const json = await res.json();
+      const confirmed: ClientAssetFilterState = {
+        forexEnabled: Boolean(json?.forexEnabled ?? nextState.forexEnabled),
+        metalsEnabled: Boolean(json?.metalsEnabled ?? nextState.metalsEnabled),
+        indicesEnabled: Boolean(json?.indicesEnabled ?? nextState.indicesEnabled),
+        stocksEnabled: Boolean(json?.stocksEnabled ?? nextState.stocksEnabled),
+        enabledSymbols: json?.enabledSymbols !== undefined ? json.enabledSymbols : nextState.enabledSymbols,
+      };
+      form.setValue("forexEnabled", confirmed.forexEnabled);
+      form.setValue("metalsEnabled", confirmed.metalsEnabled);
+      form.setValue("indicesEnabled", confirmed.indicesEnabled);
+      form.setValue("stocksEnabled", confirmed.stocksEnabled);
+      form.setValue("enabledSymbols", confirmed.enabledSymbols);
+      if (json?.activePair) form.setValue("activePair", json.activePair);
+
+      queryClient.setQueryData([...getGetConfigQueryKey(), selectedLogin], (old: any) =>
+        old ? { ...old, ...confirmed, ...(json?.activePair ? { activePair: json.activePair } : {}) } : old
+      );
+      queryClient.invalidateQueries({ queryKey: [...getGetConfigQueryKey(), selectedLogin] });
+      queryClient.invalidateQueries({ queryKey: [...getGetDashboardQueryKey(), selectedLogin] });
+      const activeSyms = getActiveAllowedSymbols(confirmed);
+      toast({
+        title: toastTitle || "Asset Filters Updated",
+        description:
+          toastDesc ||
+          (activeSyms.length > 0
+            ? `Scanning & trading (#${selectedLogin}): ${activeSyms.join(", ")}`
+            : `All instruments filtered out for #${selectedLogin}.`),
+      });
+    } catch {
+      toast({
+        title: "Failed to update asset filters",
+        description: "Please verify API server connection and retry.",
+        variant: "destructive",
+      });
+    } finally {
+      setFilterSaving(false);
+    }
+  };
 
   const handleM1ToggleImmediate = async (checked: boolean) => {
     if (isReadOnly || m1Saving) return;
@@ -810,95 +888,178 @@ export default function Config() {
                   </div>
 
                   <div className="border-t border-border pt-4 space-y-4">
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Allowed Asset Classes</h4>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          Allowed Asset Classes &amp; Instrument Filters
+                        </h4>
+                        <p className="text-[11px] text-muted-foreground mt-0.5">
+                          Toggle an entire asset class or click individual instrument pills (e.g. keep only XAUUSD + GER40 while skipping US30 &amp; NAS100).
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(() => {
+                          const activeSyms = getActiveAllowedSymbols(watchedFilters);
+                          const isXauGerOnly =
+                            activeSyms.length === 2 &&
+                            activeSyms.includes("XAUUSD") &&
+                            activeSyms.includes("GER40");
+                          return (
+                            <>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={isReadOnly || filterSaving}
+                                onClick={() =>
+                                  applyAssetFiltersImmediate(
+                                    {
+                                      metalsEnabled: true,
+                                      indicesEnabled: true,
+                                      forexEnabled: false,
+                                      stocksEnabled: false,
+                                      enabledSymbols: ["XAUUSD", "GER40"],
+                                    },
+                                    "Filter Set: XAUUSD + GER40 Only",
+                                    `Disabled US30, NAS100, Forex & Stocks for #${selectedLogin}.`
+                                  )
+                                }
+                                className={cn(
+                                  "h-7 px-2.5 text-[11px] font-mono font-bold gap-1",
+                                  isXauGerOnly
+                                    ? "bg-amber-500/20 text-amber-300 border-amber-500/50 hover:bg-amber-500/25"
+                                    : "bg-zinc-900/70 border-zinc-700 text-zinc-200 hover:border-amber-500/40 hover:text-amber-300"
+                                )}
+                              >
+                                <Target className="h-3 w-3" />
+                                XAUUSD + GER40 Only
+                              </Button>
+                              {watchedFilters.enabledSymbols !== null && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={isReadOnly || filterSaving}
+                                  onClick={() =>
+                                    applyAssetFiltersImmediate(
+                                      { enabledSymbols: null },
+                                      "Per-Symbol Filter Cleared",
+                                      "All symbols inside enabled asset classes are active again."
+                                    )
+                                  }
+                                  className="h-7 px-2 text-[11px] font-mono text-muted-foreground hover:text-foreground gap-1"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  All Category Assets
+                                </Button>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </div>
 
-                    {/* Forex Trading Toggle */}
-                    <FormField
-                      control={form.control}
-                      name="forexEnabled"
-                      render={({ field }) => (
-                        <FormItem>
-                          <div className="flex items-center justify-between gap-4">
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Forex Pairs</FormLabel>
-                              <FormDescription className="text-xs leading-relaxed">
-                                Enable trading standard Forex pairs.
-                              </FormDescription>
-                            </div>
-                            <FormControl>
-                              <Switch className="shrink-0" checked={field.value} onCheckedChange={field.onChange} />
-                            </FormControl>
-                          </div>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    {/* Metals Trading Toggle */}
-                    <FormField
-                      control={form.control}
-                      name="metalsEnabled"
-                      render={({ field }) => (
-                        <FormItem>
-                          <div className="flex items-center justify-between gap-4">
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Metals (Spot Gold)</FormLabel>
-                              <FormDescription className="text-xs leading-relaxed">
-                                Enable trading Spot Gold (XAUUSD).
-                              </FormDescription>
-                            </div>
-                            <FormControl>
-                              <Switch className="shrink-0" checked={field.value} onCheckedChange={field.onChange} />
-                            </FormControl>
-                          </div>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    {/* Indices Trading Toggle */}
-                    <FormField
-                      control={form.control}
-                      name="indicesEnabled"
-                      render={({ field }) => (
-                        <FormItem>
-                          <div className="flex items-center justify-between gap-4">
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Indices (US30 / NAS100 / GER40)</FormLabel>
-                              <FormDescription className="text-xs leading-relaxed">
-                                Enable trading top index CFDs (US30, NAS100 &amp; GER40/DAX).
-                              </FormDescription>
-                            </div>
-                            <FormControl>
-                              <Switch className="shrink-0" checked={field.value} onCheckedChange={field.onChange} />
-                            </FormControl>
-                          </div>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
-
-                    {/* Stock CFDs Trading Toggle */}
-                    <FormField
-                      control={form.control}
-                      name="stocksEnabled"
-                      render={({ field }) => (
-                        <FormItem>
-                          <div className="flex items-center justify-between gap-4">
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">Stock CFDs / Equities (AAPL / NVDA / MSFT)</FormLabel>
-                              <FormDescription className="text-xs leading-relaxed">
-                                Enable trading individual stock equities (e.g. AAPL, NVDA, MSFT).
-                              </FormDescription>
-                            </div>
-                            <FormControl>
-                              <Switch className="shrink-0" checked={field.value} onCheckedChange={field.onChange} />
-                            </FormControl>
-                          </div>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
+                    {(
+                      [
+                        {
+                          key: "forex" as AssetCategoryKey,
+                          name: "forexEnabled" as const,
+                          title: "Forex Pairs",
+                          desc: "Enable standard Forex pairs or filter specific pairs below.",
+                        },
+                        {
+                          key: "metals" as AssetCategoryKey,
+                          name: "metalsEnabled" as const,
+                          title: "Metals (Spot Gold)",
+                          desc: "Enable trading Spot Gold (XAUUSD).",
+                        },
+                        {
+                          key: "indices" as AssetCategoryKey,
+                          name: "indicesEnabled" as const,
+                          title: "Indices (US30 / NAS100 / GER40)",
+                          desc: "Enable index CFDs or deselect noisy indices like US30 / NAS100 individually.",
+                        },
+                        {
+                          key: "stocks" as AssetCategoryKey,
+                          name: "stocksEnabled" as const,
+                          title: "Stock CFDs / Equities (AAPL / NVDA / MSFT)",
+                          desc: "Enable individual US stock CFDs or filter specific tickers below.",
+                        },
+                      ] as const
+                    ).map((catMeta) => (
+                      <div key={catMeta.key} className="rounded-md border border-border/60 bg-muted/10 p-3 space-y-2.5">
+                        <FormField
+                          control={form.control}
+                          name={catMeta.name}
+                          render={({ field }) => (
+                            <FormItem>
+                              <div className="flex items-center justify-between gap-4">
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <FormLabel className="text-xs uppercase tracking-wider text-muted-foreground">
+                                    {catMeta.title}
+                                  </FormLabel>
+                                  <FormDescription className="text-xs leading-relaxed">
+                                    {catMeta.desc}
+                                  </FormDescription>
+                                </div>
+                                <FormControl>
+                                  <Switch
+                                    className="shrink-0"
+                                    disabled={isReadOnly || filterSaving}
+                                    checked={Boolean(field.value)}
+                                    onCheckedChange={(checked) => {
+                                      field.onChange(checked);
+                                      void applyAssetFiltersImmediate({ [catMeta.name]: checked });
+                                    }}
+                                  />
+                                </FormControl>
+                              </div>
+                              <FormMessage />
+                            </FormItem>
+                          )}
+                        />
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-border/40">
+                          <span className="text-[10px] font-mono uppercase text-muted-foreground mr-1">
+                            Instruments:
+                          </span>
+                          {ASSET_CATALOG[catMeta.key].map((item) => {
+                            const active = isClientSymbolEnabled(item.symbol, watchedFilters);
+                            return (
+                              <button
+                                key={item.symbol}
+                                type="button"
+                                disabled={isReadOnly || filterSaving}
+                                onClick={() => {
+                                  const { enabledSymbols, nextCategories } = computeToggledEnabledSymbols(
+                                    item.symbol,
+                                    watchedFilters
+                                  );
+                                  void applyAssetFiltersImmediate({
+                                    ...nextCategories,
+                                    enabledSymbols,
+                                  });
+                                }}
+                                className={cn(
+                                  "px-2.5 py-1 rounded text-[11px] font-mono font-semibold border transition-all flex items-center gap-1.5",
+                                  active
+                                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25"
+                                    : "bg-zinc-900/60 text-zinc-500 border-zinc-800 hover:border-zinc-700 hover:text-zinc-300",
+                                  (isReadOnly || filterSaving) && "opacity-50 cursor-not-allowed"
+                                )}
+                              >
+                                <span
+                                  className={cn(
+                                    "h-1.5 w-1.5 rounded-full",
+                                    active ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]" : "bg-zinc-600"
+                                  )}
+                                />
+                                {item.symbol}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
                   </div>
 
                   <div className="pt-3 border-t border-border grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-muted-foreground">

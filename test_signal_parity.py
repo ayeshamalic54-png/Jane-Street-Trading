@@ -811,6 +811,106 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertAlmostEqual(tp1_nr, 1.88, places=2)
         self.assertAlmostEqual(tp2_nr, 3.20, places=2)
 
+    def test_per_instrument_asset_filters_and_leg_a_normalization(self):
+        import database
+        import main
+
+        # 1) Canonical Leg-A normalization must not let Leg-B ("US30" in "GER40/US30") hijack Leg-A
+        self.assertEqual(database.normalize_asset_symbol_key("GER40/US30"), "GER40")
+        self.assertEqual(database.normalize_asset_symbol_key("DAX40.m"), "GER40")
+        self.assertEqual(database.normalize_asset_symbol_key("US30/NAS100"), "US30")
+        self.assertEqual(database.normalize_asset_symbol_key("USTEC.cash"), "NAS100")
+        self.assertEqual(database.normalize_asset_symbol_key("GOLD+"), "XAUUSD")
+
+        # 2) Parsing enabled_symbols preserves empty list vs None semantics and drops retired symbols
+        self.assertIsNone(database.parse_enabled_symbols_filter(None))
+        self.assertIsNone(database.parse_enabled_symbols_filter(""))
+        self.assertEqual(database.parse_enabled_symbols_filter("[]"), set())
+        self.assertEqual(
+            database.parse_enabled_symbols_filter('["GOLD", "DAX40", "XAGUSD", "US500"]'),
+            {"XAUUSD", "GER40"},
+        )
+
+        # 3) Category + per-instrument allowlist gating in main.py
+        flt = {"XAUUSD", "GER40"}
+        self.assertTrue(
+            main._is_pair_allowed_by_filters("XAUUSD/XAUUSD", enabled_filter=flt, forex_on=False, metals_on=True, indices_on=True, stocks_on=False, crypto_on=False)
+        )
+        self.assertTrue(
+            main._is_pair_allowed_by_filters("GER40/US30", enabled_filter=flt, forex_on=False, metals_on=True, indices_on=True, stocks_on=False, crypto_on=False)
+        )
+        self.assertFalse(
+            main._is_pair_allowed_by_filters("US30/NAS100", enabled_filter=flt, forex_on=False, metals_on=True, indices_on=True, stocks_on=False, crypto_on=False)
+        )
+        self.assertFalse(
+            main._is_pair_allowed_by_filters("NAS100/US30", enabled_filter=flt, forex_on=False, metals_on=True, indices_on=True, stocks_on=False, crypto_on=False)
+        )
+        self.assertFalse(
+            main._is_pair_allowed_by_filters("EURUSD/USDCHF", enabled_filter=flt, forex_on=True, metals_on=True, indices_on=True, stocks_on=False, crypto_on=False)
+        )
+
+        # Fallback pair respects per-instrument allowlist (picks GER40/US30 instead of US30/NAS100)
+        picked = main._pick_first_allowed_pair(False, False, True, False, False, {"GER40"})
+        self.assertEqual(picked, "GER40/US30")
+
+    def test_purge_disabled_category_zones_respects_enabled_symbols(self):
+        import database
+
+        executed = []
+
+        class FakeCursor:
+            def __init__(self):
+                self._rows = []
+
+            def execute(self, sql_str, params=()):
+                executed.append((sql_str, params))
+                low = sql_str.lower()
+                if "select distinct symbol from fvg_zones" in low:
+                    self._rows = [("XAUUSD",), ("US30",), ("NAS100",), ("GER40",)]
+                elif "select distinct symbol_pair from scanned_assets" in low:
+                    self._rows = [("XAUUSD/XAUUSD",), ("GER40/US30",), ("US30/NAS100",), ("NAS100/US30",)]
+                elif "select distinct symbol_pair from smc_telemetry" in low:
+                    self._rows = [("XAUUSD/XAUUSD",), ("GER40/US30",), ("US30/NAS100",), ("NAS100/US30",)]
+                else:
+                    self._rows = []
+
+            def fetchall(self):
+                return self._rows
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.object(database, "get_connection", return_value=FakeConn()), \
+             patch.object(database, "resolve_active_login", return_value=649570):
+            database.purge_disabled_category_zones(
+                forex_enabled=False,
+                metals_enabled=True,
+                indices_enabled=True,
+                stocks_enabled=False,
+                login_id=649570,
+                enabled_symbols={"XAUUSD", "GER40"},
+            )
+
+        fvg_del = {p[1] for q, p in executed if q.strip().upper().startswith("DELETE FROM FVG_ZONES WHERE MT5_LOGIN = %S AND SYMBOL = %S")}
+        scan_del = {p[1] for q, p in executed if q.strip().upper().startswith("DELETE FROM SCANNED_ASSETS WHERE MT5_LOGIN = %S AND SYMBOL_PAIR = %S")}
+        tel_del = {p[1] for q, p in executed if q.strip().upper().startswith("DELETE FROM SMC_TELEMETRY WHERE MT5_LOGIN = %S AND SYMBOL_PAIR = %S")}
+
+        self.assertEqual(fvg_del, {"US30", "NAS100"})
+        self.assertEqual(scan_del, {"US30/NAS100", "NAS100/US30"})
+        self.assertEqual(tel_del, {"US30/NAS100", "NAS100/US30"})
+        self.assertNotIn("GER40/US30", scan_del)
+        self.assertNotIn("XAUUSD/XAUUSD", scan_del)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

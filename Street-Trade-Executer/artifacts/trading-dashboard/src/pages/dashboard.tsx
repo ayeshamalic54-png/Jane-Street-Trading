@@ -1,4 +1,4 @@
-import { useGetDashboard, useExecuteTrade, getGetDashboardQueryKey, useGetSignals, useGetConfig } from "@workspace/api-client-react";
+import { useGetDashboard, useExecuteTrade, getGetDashboardQueryKey, getGetConfigQueryKey, useGetSignals, useGetConfig } from "@workspace/api-client-react";
 import { useLiveDashboard } from "@/hooks/use-ws";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -8,7 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn, formatPktTime } from "@/lib/utils";
-import { Activity, Wifi, WifiOff, Send, Zap, ZapOff, Power, PowerOff, ShieldCheck, ChevronDown, Plus, RefreshCw, UserCheck, AlertTriangle } from "lucide-react";
+import { Activity, Wifi, WifiOff, Send, Zap, ZapOff, Power, PowerOff, ShieldCheck, ChevronDown, Plus, RefreshCw, UserCheck, AlertTriangle, Target, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { useState, useEffect, useRef, useMemo } from "react";
 import { AreaChart, Area, ResponsiveContainer } from "recharts";
@@ -17,6 +17,15 @@ import { useQueryClient } from "@tanstack/react-query";
 import { SmcChartOverlay } from "@/components/SmcChartOverlay";
 import { SessionGuardCard } from "@/components/SessionGuardCard";
 import { useAccount, withAccountLogin } from "@/contexts/account-context";
+import {
+  ASSET_CATALOG,
+  computeToggledEnabledSymbols,
+  extractClientAssetFilters,
+  getActiveAllowedSymbols,
+  getQuickChartSymbols,
+  isClientSymbolEnabled,
+  normalizeClientSymbolKey,
+} from "@/lib/asset-filters";
 
 let tvScriptLoadingPromise: Promise<void> | null = null;
 
@@ -457,34 +466,68 @@ export default function Dashboard() {
   useEffect(() => {
     const dbData = wsData ?? httpData;
     if (!dbData) return;
-    const forexOn = dbData.forexEnabled ?? true;
-    const metalsOn = dbData.metalsEnabled ?? true;
-    const indicesOn = dbData.indicesEnabled ?? true;
-    const stocksOn = (dbData as any).stocksEnabled ?? true;
-
-    const isSymEnabled = (sym: string) => {
-      const s = (sym || "").toUpperCase();
-      if (s.includes("XAU") || s.includes("XAG") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
-      if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "US500", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
-      return forexOn;
-    };
+    const filters = extractClientAssetFilters(dbData);
+    const isSymEnabled = (sym: string) => isClientSymbolEnabled(sym, filters);
 
     const curPairSym = (dbData.currentPair || "").split(/[\/\s]/)[0];
-    if (curPairSym && isSymEnabled(curPairSym) && ((selectedChartSymbol === "EURUSD" && !forexOn) || !isSymEnabled(selectedChartSymbol))) {
-      setSelectedChartSymbol(curPairSym);
+    if (
+      curPairSym &&
+      isSymEnabled(curPairSym) &&
+      ((selectedChartSymbol === "EURUSD" && !filters.forexEnabled) || !isSymEnabled(selectedChartSymbol))
+    ) {
+      setSelectedChartSymbol(normalizeClientSymbolKey(curPairSym));
     } else if (!isSymEnabled(selectedChartSymbol)) {
-      if (metalsOn) setSelectedChartSymbol("XAUUSD");
-      else if (indicesOn) setSelectedChartSymbol("US30");
-      else if (stocksOn) setSelectedChartSymbol("AAPL");
-      else if (forexOn) setSelectedChartSymbol("EURUSD");
+      const firstEnabled = getActiveAllowedSymbols(filters)[0];
+      if (firstEnabled) setSelectedChartSymbol(firstEnabled);
     }
   }, [wsData, httpData, selectedChartSymbol]);
 
   const executeTrade = useExecuteTrade();
   const { data: signalsData } = useGetSignals({ limit: 50 });
+  const [filterSaving, setFilterSaving] = useState(false);
 
   const dashboard = wsData ?? httpData;
+
+  const applyDashboardAssetFilters = async (
+    nextState: ReturnType<typeof extractClientAssetFilters>,
+    toastTitle?: string
+  ) => {
+    if (isReadOnly || filterSaving) return;
+    setFilterSaving(true);
+    try {
+      const res = await fetch(withAccountLogin("/api/toggle-asset-filters", selectedLogin), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...nextState, login: selectedLogin }),
+      });
+      if (!res.ok) throw new Error("Failed to toggle asset filters");
+      const json = await res.json();
+      const confirmed = {
+        forexEnabled: Boolean(json?.forexEnabled ?? nextState.forexEnabled),
+        metalsEnabled: Boolean(json?.metalsEnabled ?? nextState.metalsEnabled),
+        indicesEnabled: Boolean(json?.indicesEnabled ?? nextState.indicesEnabled),
+        stocksEnabled: Boolean(json?.stocksEnabled ?? nextState.stocksEnabled),
+        enabledSymbols: json?.enabledSymbols !== undefined ? json.enabledSymbols : nextState.enabledSymbols,
+      };
+      queryClient.setQueryData([...getGetDashboardQueryKey(), selectedLogin], (old: any) =>
+        old ? { ...old, ...confirmed, ...(json?.activePair ? { currentPair: json.activePair } : {}) } : old
+      );
+      queryClient.setQueryData([...getGetConfigQueryKey(), selectedLogin], (old: any) =>
+        old ? { ...old, ...confirmed, ...(json?.activePair ? { activePair: json.activePair } : {}) } : old
+      );
+      queryClient.invalidateQueries({ queryKey: [...getGetDashboardQueryKey(), selectedLogin] });
+      queryClient.invalidateQueries({ queryKey: [...getGetConfigQueryKey(), selectedLogin] });
+      const activeList = getActiveAllowedSymbols(confirmed);
+      toast({
+        title: toastTitle || "Asset Filters Updated",
+        description: activeList.length > 0 ? `Active (#${selectedLogin}): ${activeList.join(", ")}` : `All assets paused for #${selectedLogin}.`,
+      });
+    } catch {
+      toast({ title: "Failed to update asset filters", variant: "destructive" });
+    } finally {
+      setFilterSaving(false);
+    }
+  };
 
   if (isLoading && !dashboard) {
     return (
@@ -498,6 +541,9 @@ export default function Dashboard() {
   }
 
   if (!dashboard) return null;
+
+  const dashboardFilters = extractClientAssetFilters(dashboard);
+  const activeFilterSymbols = getActiveAllowedSymbols(dashboardFilters);
 
   const recentSymbolSignals = signalsData?.filter(
     (s: any) => ((s?.symbolA || "").toUpperCase().includes((selectedChartSymbol || "").toUpperCase())) ||
@@ -796,10 +842,39 @@ export default function Dashboard() {
           </div>
           <div className="text-zinc-500 font-mono text-[10px] uppercase flex flex-wrap items-center gap-1.5">
             <span>Scan Feed:</span>
-            <span className={cn("px-1.5 py-0.5 rounded-sm text-[10px] font-bold border transition-all duration-300", dashboard.metalsEnabled ? "bg-amber-500/10 text-amber-400 border-amber-500/30 shadow-[0_0_10px_rgba(245,158,11,0.15)]" : "text-zinc-600 border-zinc-800 bg-zinc-900/20 opacity-50")}>Metals</span>
-            <span className={cn("px-1.5 py-0.5 rounded-sm text-[10px] font-bold border transition-all duration-300", dashboard.forexEnabled ? "bg-cyan-500/10 text-cyan-400 border-cyan-500/30 shadow-[0_0_10px_rgba(6,182,212,0.15)]" : "text-zinc-600 border-zinc-800 bg-zinc-900/20 opacity-50")}>Forex</span>
-            <span className={cn("px-1.5 py-0.5 rounded-sm text-[10px] font-bold border transition-all duration-300", dashboard.indicesEnabled ? "bg-blue-500/10 text-blue-400 border-blue-500/30 shadow-[0_0_10px_rgba(59,130,246,0.15)]" : "text-zinc-600 border-zinc-800 bg-zinc-900/20 opacity-50")}>Indices</span>
-            <span className={cn("px-1.5 py-0.5 rounded-sm text-[10px] font-bold border transition-all duration-300", (dashboard as any)?.stocksEnabled ? "bg-purple-500/10 text-purple-400 border-purple-500/30 shadow-[0_0_10px_rgba(168,85,247,0.15)]" : "text-zinc-600 border-zinc-800 bg-zinc-900/20 opacity-50")}>Stocks</span>
+            {(
+              [
+                { key: "metalsEnabled" as const, label: "Metals", active: dashboardFilters.metalsEnabled, activeCls: "bg-amber-500/10 text-amber-400 border-amber-500/30 shadow-[0_0_10px_rgba(245,158,11,0.15)]" },
+                { key: "forexEnabled" as const, label: "Forex", active: dashboardFilters.forexEnabled, activeCls: "bg-cyan-500/10 text-cyan-400 border-cyan-500/30 shadow-[0_0_10px_rgba(6,182,212,0.15)]" },
+                { key: "indicesEnabled" as const, label: "Indices", active: dashboardFilters.indicesEnabled, activeCls: "bg-blue-500/10 text-blue-400 border-blue-500/30 shadow-[0_0_10px_rgba(59,130,246,0.15)]" },
+                { key: "stocksEnabled" as const, label: "Stocks", active: dashboardFilters.stocksEnabled, activeCls: "bg-purple-500/10 text-purple-400 border-purple-500/30 shadow-[0_0_10px_rgba(168,85,247,0.15)]" },
+              ] as const
+            ).map((cat) => (
+              <button
+                key={cat.key}
+                type="button"
+                disabled={isReadOnly || filterSaving}
+                title={isReadOnly ? undefined : `Click to toggle ${cat.label}`}
+                onClick={() =>
+                  void applyDashboardAssetFilters(
+                    { ...dashboardFilters, [cat.key]: !cat.active },
+                    `${cat.label} ${!cat.active ? "Enabled" : "Disabled"}`
+                  )
+                }
+                className={cn(
+                  "px-1.5 py-0.5 rounded-sm text-[10px] font-bold border transition-all duration-200",
+                  cat.active ? cat.activeCls : "text-zinc-600 border-zinc-800 bg-zinc-900/20 opacity-50",
+                  !isReadOnly && "cursor-pointer hover:opacity-100"
+                )}
+              >
+                {cat.label}
+              </button>
+            ))}
+            {dashboardFilters.enabledSymbols !== null && (
+              <span className="px-1.5 py-0.5 rounded-sm text-[10px] font-bold border bg-emerald-500/10 text-emerald-300 border-emerald-500/30">
+                🎯 {activeFilterSymbols.length > 0 ? activeFilterSymbols.join(" · ") : "NONE"}
+              </span>
+            )}
           </div>
           <div className="font-mono bg-zinc-900/70 border border-zinc-800 px-2 py-0.5 rounded text-[11px] text-zinc-400 shadow-[0_0_8px_rgba(255,255,255,0.02)] whitespace-nowrap">
             TARGET LEG: <span className="font-bold text-zinc-100">{currentPair}</span>
@@ -1716,22 +1791,7 @@ export default function Dashboard() {
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {Array.from(
-                  new Set([
-                    ...(dashboard?.metalsEnabled ?? true ? ["XAUUSD"] : []),
-                    ...(dashboard?.indicesEnabled ?? true ? ["US30", "NAS100", "GER40"] : []),
-                    ...(dashboard?.forexEnabled
-                      ? [
-                          "EURUSD",
-                          "GBPUSD",
-                          "AUDUSD",
-                          ...((dashboard?.scannedAssets || [])
-                            .map((a: any) => String(a?.symbol || a?.symbolPair?.split("/")[0] || "").trim().toUpperCase())
-                            .filter((sym: string) => sym && !["XAU", "XAG", "US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "USTEC", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "BTC", "ETH", "SOL", "AAPL", "MSFT"].some((k) => sym.includes(k)))),
-                        ]
-                      : []),
-                  ])
-                ).map((quickSym) => (
+                {getQuickChartSymbols(dashboardFilters, dashboard?.scannedAssets).map((quickSym) => (
                   <Button
                     key={quickSym}
                     type="button"
@@ -1878,18 +1938,122 @@ export default function Dashboard() {
 
         {/* Pure SMC Multi-Asset Live Scanner (Crypto-App Parity Layout) */}
         <Card className="bg-card border-border border-t-2 border-t-blue-500/70 hover:border-blue-500/40 transition-all rounded-md">
-          <CardHeader className="pb-3 flex flex-row items-center justify-between">
-            <div>
-              <CardTitle className="text-xs text-muted-foreground uppercase tracking-wider font-mono">Multi-Asset Pure SMC Live Scanner</CardTitle>
-              <p className="text-xs text-muted-foreground mt-1">
-                {((dashboard as any)?.m1LtfEnabled ?? false)
-                  ? "Click any asset row to load its M1/M5 candles, FVG, Sweep, CHoCH, SL, TP & C1–C6/C7 Pipeline"
-                  : "Click any asset row to load its M5 candles, FVG, Sweep, CHoCH, SL, TP & C1–C7 Pipeline"}
-              </p>
+          <CardHeader className="pb-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-xs text-muted-foreground uppercase tracking-wider font-mono">Multi-Asset Pure SMC Live Scanner</CardTitle>
+                <p className="text-xs text-muted-foreground mt-1">
+                  {((dashboard as any)?.m1LtfEnabled ?? false)
+                    ? "Click any asset row to load its M1/M5 candles, FVG, Sweep, CHoCH, SL, TP & C1–C6/C7 Pipeline"
+                    : "Click any asset row to load its M5 candles, FVG, Sweep, CHoCH, SL, TP & C1–C7 Pipeline"}
+                </p>
+              </div>
+              <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/20 font-mono text-[10px] rounded-sm">
+                {dashboard.scannedAssets?.length ?? 0} ASSETS SCANNED
+              </Badge>
             </div>
-            <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/20 font-mono text-[10px] rounded-sm">
-              {dashboard.scannedAssets?.length ?? 0} ASSETS SCANNED
-            </Badge>
+
+            {/* Interactive Per-Instrument Filter Strip */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-mono uppercase text-muted-foreground flex items-center gap-1 mr-1">
+                  <SlidersHorizontal className="h-3 w-3 text-blue-400" /> Filters:
+                </span>
+                {[
+                  ...ASSET_CATALOG.metals,
+                  ...ASSET_CATALOG.indices,
+                  ...ASSET_CATALOG.forex,
+                  ...(dashboardFilters.stocksEnabled ? ASSET_CATALOG.stocks : []),
+                ].map((item) => {
+                  const active = isClientSymbolEnabled(item.symbol, dashboardFilters);
+                  return (
+                    <button
+                      key={item.symbol}
+                      type="button"
+                      disabled={isReadOnly || filterSaving}
+                      onClick={() => {
+                        const { enabledSymbols, nextCategories } = computeToggledEnabledSymbols(
+                          item.symbol,
+                          dashboardFilters
+                        );
+                        void applyDashboardAssetFilters(
+                          { ...nextCategories, enabledSymbols },
+                          `${item.symbol} ${active ? "Filtered Out" : "Enabled"}`
+                        );
+                      }}
+                      className={cn(
+                        "px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-all flex items-center gap-1",
+                        active
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25"
+                          : "bg-zinc-900/60 text-zinc-500 border-zinc-800 hover:border-zinc-700 hover:text-zinc-300",
+                        (isReadOnly || filterSaving) && "opacity-50 cursor-not-allowed"
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 rounded-full",
+                          active ? "bg-emerald-400" : "bg-zinc-600"
+                        )}
+                      />
+                      {item.symbol}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {(() => {
+                  const isXauGerOnly =
+                    activeFilterSymbols.length === 2 &&
+                    activeFilterSymbols.includes("XAUUSD") &&
+                    activeFilterSymbols.includes("GER40");
+                  return (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isReadOnly || filterSaving}
+                      onClick={() =>
+                        void applyDashboardAssetFilters(
+                          {
+                            metalsEnabled: true,
+                            indicesEnabled: true,
+                            forexEnabled: false,
+                            stocksEnabled: false,
+                            enabledSymbols: ["XAUUSD", "GER40"],
+                          },
+                          "Filter Preset: XAUUSD + GER40 Only"
+                        )
+                      }
+                      className={cn(
+                        "h-6 px-2 text-[10px] font-mono font-bold gap-1",
+                        isXauGerOnly
+                          ? "bg-amber-500/20 text-amber-300 border-amber-500/50"
+                          : "bg-zinc-900/70 border-zinc-700 text-zinc-300 hover:border-amber-500/40 hover:text-amber-300"
+                      )}
+                    >
+                      <Target className="h-3 w-3" /> XAUUSD + GER40
+                    </Button>
+                  );
+                })()}
+                {dashboardFilters.enabledSymbols !== null && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={isReadOnly || filterSaving}
+                    onClick={() =>
+                      void applyDashboardAssetFilters(
+                        { ...dashboardFilters, enabledSymbols: null },
+                        "Filter Reset: All Category Assets"
+                      )
+                    }
+                    className="h-6 px-2 text-[10px] font-mono text-muted-foreground hover:text-foreground gap-1"
+                  >
+                    <RotateCcw className="h-3 w-3" /> All
+                  </Button>
+                )}
+              </div>
+            </div>
           </CardHeader>
           <CardContent>
             {!dashboard.scannedAssets || dashboard.scannedAssets.length === 0 ? (

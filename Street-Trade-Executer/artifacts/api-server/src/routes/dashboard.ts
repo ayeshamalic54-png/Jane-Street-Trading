@@ -5,6 +5,13 @@ import { and, desc, eq, or, ilike } from "drizzle-orm";
 import { extractSessionGuardFields } from "../lib/sessionGuard";
 import { buildEnrichedScannedAssets, formatSmcTelemetryPayload } from "../lib/smcTelemetrySummary";
 import { extractRequestLogin, getAccountBrandingMeta, resolveScopedBotState } from "../lib/accountScope";
+import {
+  extractAssetFilterState,
+  isSymbolEnabledByFilters,
+  normalizeFilterSymbol,
+  pickFirstEnabledPair,
+} from "../lib/assetFilters";
+import { invalidateWsCacheForLogin } from "../lib/ws";
 
 const router = Router();
 
@@ -165,19 +172,8 @@ router.get("/dashboard", async (req, res) => {
       comment: t.comment ?? null,
     }));
 
-    const forexOn = botState?.forexEnabled ?? true;
-    const metalsOn = botState?.metalsEnabled ?? true;
-    const indicesOn = botState?.indicesEnabled ?? true;
-    const stocksOn = botState?.stocksEnabled ?? true;
-
-    const isSymbolEnabled = (sym: string) => {
-      const s = (sym || "").toUpperCase();
-      if (s.includes("USDT") || s.includes("US500") || s.includes("SPX") || s.includes("XAG") || s.includes("SILVER")) return false;
-      if (s.includes("XAU") || s.includes("XPT") || s.includes("XPD")) return metalsOn;
-      if (s.includes("AAPL") || s.includes("MSFT") || s.includes("GOOGL") || s.includes("TSLA") || s.includes("NVDA") || s.includes("AMD") || s.includes("META") || s.includes("AMZN")) return stocksOn;
-      if (["US30", "DJ30", "WS30", "DOW", "DJI", "NAS100", "US100", "NDX", "GER40", "GER30", "DAX", "DE40", "DE30", "UK100", "USTEC"].some((k) => s.includes(k))) return indicesOn;
-      return forexOn;
-    };
+    const filters = extractAssetFilterState(botState);
+    const isSymbolEnabled = (sym: string) => isSymbolEnabledByFilters(sym, filters);
 
     const enabledTelRows = (smcTelRows || []).filter((r: any) => isSymbolEnabled(r.symbolPair));
     const smcTelemetryAll: Record<string, any> = {};
@@ -185,23 +181,27 @@ router.get("/dashboard", async (req, res) => {
       const formatted = formatSmcTelemetryPayload(r);
       if (formatted) smcTelemetryAll[r.symbolPair] = formatted;
     }
-    const smcTelemetryPayload = formatSmcTelemetryPayload(enabledTelRows[0] ?? smcTelRows[0]);
 
     const rawPair = botState?.activePair ?? "XAUUSD/XAUUSD";
-    const pairSymA = (rawPair.split(/[\/\s]/)[0] || "").toUpperCase();
-    const isRawPairEnabled = isSymbolEnabled(pairSymA) && !rawPair.toUpperCase().includes("XAG") && !rawPair.toUpperCase().includes("SILVER");
+    const isRawPairEnabled = isSymbolEnabled(rawPair);
 
     let effectiveCurrentPair = rawPair;
     if (!isRawPairEnabled) {
-      if (metalsOn) effectiveCurrentPair = "XAUUSD/XAUUSD";
-      else if (indicesOn) effectiveCurrentPair = "US30/NAS100";
-      else if (stocksOn) effectiveCurrentPair = "AAPL/MSFT";
-      else if (forexOn) effectiveCurrentPair = "EURUSD/GBPUSD";
-      
-      try {
-        await db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin));
-      } catch (e) {}
+      effectiveCurrentPair = pickFirstEnabledPair(filters);
+      if (effectiveCurrentPair !== rawPair) {
+        try {
+          await db.update(botStateTable).set({ activePair: effectiveCurrentPair }).where(eq(botStateTable.mt5Login, effectiveLogin));
+          invalidateWsCacheForLogin(effectiveLogin);
+        } catch (e) {}
+      }
     }
+
+    const activeKey = normalizeFilterSymbol(effectiveCurrentPair);
+    const matchedTelRow =
+      enabledTelRows.find((r: any) => normalizeFilterSymbol(r.symbolPair) === activeKey) ??
+      enabledTelRows[0] ??
+      null;
+    const smcTelemetryPayload = matchedTelRow ? formatSmcTelemetryPayload(matchedTelRow) : null;
 
     const activeZones = zoneRows
       .filter((z) => isSymbolEnabled(z.symbol))
@@ -245,10 +245,11 @@ router.get("/dashboard", async (req, res) => {
       isBotRunning: !String(botState?.systemStatus ?? "").toUpperCase().includes("STOPPED") && Boolean((botState as any)?.is_bot_running ?? (botState as any)?.isBotRunning ?? true),
       autoExecute: botState?.autoExecute ?? false,
       cryptoEnabled: botState?.cryptoEnabled ?? false,
-      metalsEnabled: botState?.metalsEnabled ?? true,
-      forexEnabled: botState?.forexEnabled ?? true,
-      indicesEnabled: botState?.indicesEnabled ?? true,
-      stocksEnabled: botState?.stocksEnabled ?? false,
+      metalsEnabled: filters.metalsEnabled,
+      forexEnabled: filters.forexEnabled,
+      indicesEnabled: filters.indicesEnabled,
+      stocksEnabled: filters.stocksEnabled,
+      enabledSymbols: filters.enabledSymbols,
       m1LtfEnabled: Boolean((botState as any)?.m1LtfEnabled ?? (botState as any)?.m1_ltf_enabled ?? false),
       halt_drawdown_limit: Number(botState?.haltDrawdownLimit ?? (botState as any)?.halt_drawdown_limit ?? 1.00),
       max_drawdown_limit: Number(botState?.maxDrawdownLimit ?? (botState as any)?.max_drawdown_limit ?? 2.50),

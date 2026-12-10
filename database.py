@@ -1,12 +1,65 @@
 import psycopg2
 from psycopg2 import extras
 import datetime
+import json
 import logging
 import os
 
 logger = logging.getLogger("SMC_Forex_Bot")
 
 PKT_TZ = datetime.timezone(datetime.timedelta(hours=5), name="PKT")
+
+
+def normalize_asset_symbol_key(symbol: str) -> str:
+    """Normalizes broker symbols/pairs across suffixes and aliases to a canonical Leg-A instrument key."""
+    raw = str(symbol or "").strip().upper()
+    if "/" in raw:
+        raw = raw.split("/", 1)[0].strip()
+    s = raw.split(".")[0].rstrip("+")
+    for canon, aliases in (
+        ("US30", ("US30", "DJ30", "WS30", "DOW", "USIND30", "USA30", "WALLST30", "DJI")),
+        ("NAS100", ("NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ", "USA100", "TECH100")),
+        ("US500", ("US500", "SPX", "SP500")),
+        ("GER40", ("GER40", "GER30", "DAX", "DAX40", "DE40", "DE30")),
+        ("XAUUSD", ("XAUUSD", "GOLD")),
+        ("XAGUSD", ("XAGUSD", "SILVER")),
+    ):
+        if any(a in s for a in aliases):
+            return canon
+    if len(s) > 6 and s[:6].isalpha() and s[6:].isalpha():
+        return s[:6]
+    return s
+
+
+def parse_enabled_symbols_filter(raw_val):
+    """
+    Parses bot_state.enabled_symbols (TEXT JSON array or CSV) into a normalized set[str],
+    or returns None when unset/empty-string so all symbols in enabled categories run by default.
+    """
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, (list, tuple, set)):
+        items = list(raw_val)
+    else:
+        txt = str(raw_val).strip()
+        if not txt:
+            return None
+        try:
+            loaded = json.loads(txt)
+            if loaded is None:
+                return None
+            if isinstance(loaded, (list, tuple, set)):
+                items = list(loaded)
+            else:
+                items = [str(loaded)]
+        except Exception:
+            items = [part.strip() for part in txt.split(",") if part.strip()]
+    out = set()
+    for item in items:
+        norm = normalize_asset_symbol_key(item)
+        if norm and norm not in ("XAGUSD", "US500"):
+            out.add(norm)
+    return out
 
 _ACTIVE_BOT_LOGIN = None
 _ACTIVE_ACCOUNT_LABEL = None
@@ -316,6 +369,7 @@ def initialize_database():
         ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_start_hour DOUBLE PRECISION DEFAULT 18.0;
         ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS session2_end_hour DOUBLE PRECISION DEFAULT 22.0;
         ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS metrics_reset_at TIMESTAMP DEFAULT NULL;
+        ALTER TABLE bot_state ADD COLUMN IF NOT EXISTS enabled_symbols TEXT DEFAULT NULL;
         ALTER TABLE trades ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS entry_price NUMERIC(15, 5) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS sl NUMERIC(15, 5) DEFAULT NULL;
@@ -938,11 +992,13 @@ def log_fvg_zones(symbol, zones_dict, login_id=None):
         if conn:
             conn.close()
 
-def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indices_enabled=True, stocks_enabled=True, login_id=None):
+def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indices_enabled=True, stocks_enabled=True, login_id=None, enabled_symbols=None):
     """
-    Deletes fvg_zones, scanned_assets, and smc_telemetry rows for disabled categories scoped to login_id.
+    Deletes fvg_zones, scanned_assets, and smc_telemetry rows for disabled categories or
+    individually filtered-out instruments scoped to login_id.
     """
     login_val = resolve_active_login(login_id) or 530316
+    allowed_set = parse_enabled_symbols_filter(enabled_symbols)
     conn = None
     try:
         conn = get_connection()
@@ -1007,6 +1063,20 @@ def purge_disabled_category_zones(forex_enabled=True, metals_enabled=True, indic
             cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND (symbol LIKE '%%AAPL%%' OR symbol LIKE '%%MSFT%%' OR symbol LIKE '%%GOOGL%%' OR symbol LIKE '%%TSLA%%' OR symbol LIKE '%%NVDA%%' OR symbol LIKE '%%AMD%%' OR symbol LIKE '%%META%%' OR symbol LIKE '%%AMZN%%')", (login_val,))
             cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND (symbol_pair LIKE '%%AAPL%%' OR symbol_pair LIKE '%%MSFT%%' OR symbol_pair LIKE '%%GOOGL%%' OR symbol_pair LIKE '%%TSLA%%' OR symbol_pair LIKE '%%NVDA%%' OR symbol_pair LIKE '%%AMD%%' OR symbol_pair LIKE '%%META%%' OR symbol_pair LIKE '%%AMZN%%')", (login_val,))
             cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND (symbol_pair LIKE '%%AAPL%%' OR symbol_pair LIKE '%%MSFT%%' OR symbol_pair LIKE '%%GOOGL%%' OR symbol_pair LIKE '%%TSLA%%' OR symbol_pair LIKE '%%NVDA%%' OR symbol_pair LIKE '%%AMD%%' OR symbol_pair LIKE '%%META%%' OR symbol_pair LIKE '%%AMZN%%')", (login_val,))
+
+        if allowed_set is not None:
+            cur.execute("SELECT DISTINCT symbol FROM fvg_zones WHERE mt5_login = %s", (login_val,))
+            for (raw_sym,) in cur.fetchall():
+                if raw_sym and normalize_asset_symbol_key(raw_sym) not in allowed_set:
+                    cur.execute("DELETE FROM fvg_zones WHERE mt5_login = %s AND symbol = %s", (login_val, raw_sym))
+            cur.execute("SELECT DISTINCT symbol_pair FROM scanned_assets WHERE mt5_login = %s", (login_val,))
+            for (raw_pair,) in cur.fetchall():
+                if raw_pair and normalize_asset_symbol_key(raw_pair) not in allowed_set:
+                    cur.execute("DELETE FROM scanned_assets WHERE mt5_login = %s AND symbol_pair = %s", (login_val, raw_pair))
+            cur.execute("SELECT DISTINCT symbol_pair FROM smc_telemetry WHERE mt5_login = %s", (login_val,))
+            for (raw_pair,) in cur.fetchall():
+                if raw_pair and normalize_asset_symbol_key(raw_pair) not in allowed_set:
+                    cur.execute("DELETE FROM smc_telemetry WHERE mt5_login = %s AND symbol_pair = %s", (login_val, raw_pair))
 
         conn.commit()
         cur.close()

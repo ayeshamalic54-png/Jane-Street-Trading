@@ -77,6 +77,9 @@ export interface DashboardData {
   metalsEnabled?: boolean;
   forexEnabled?: boolean;
   indicesEnabled?: boolean;
+  stocksEnabled?: boolean;
+  m1LtfEnabled?: boolean;
+  enabledSymbols?: string[] | null;
   initialBalance?: number;
   overallDrawdown?: number;
   maxEquityPeak?: number;
@@ -160,6 +163,9 @@ export interface BotConfig {
   metalsEnabled: boolean;
   forexEnabled: boolean;
   indicesEnabled: boolean;
+  stocksEnabled?: boolean;
+  m1LtfEnabled?: boolean;
+  enabledSymbols?: string[] | null;
   riskLimitsEnabled: boolean;
   defaultLots?: number;
   haltDrawdownLimit?: number;
@@ -183,6 +189,9 @@ export interface BotConfigInput {
   metalsEnabled?: boolean;
   forexEnabled?: boolean;
   indicesEnabled?: boolean;
+  stocksEnabled?: boolean;
+  m1LtfEnabled?: boolean;
+  enabledSymbols?: string[] | null;
   riskLimitsEnabled?: boolean;
   defaultLots?: number;
   haltDrawdownLimit?: number;

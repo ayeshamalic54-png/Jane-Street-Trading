@@ -80,6 +80,7 @@ export const botStateTable = pgTable("bot_state", {
   indicesEnabled: boolean("indices_enabled").default(true),
   stocksEnabled: boolean("stocks_enabled").default(false),
   m1LtfEnabled: boolean("m1_ltf_enabled").default(false),
+  enabledSymbols: text("enabled_symbols"),
   riskLimitsEnabled: boolean("risk_limits_enabled").default(true),
   knifeProtectionEnabled: boolean("knife_protection_enabled").default(false),
   obiEnabled: boolean("obi_enabled").default(false),

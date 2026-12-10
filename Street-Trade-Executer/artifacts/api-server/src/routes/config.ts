@@ -3,8 +3,17 @@ import { db } from "@workspace/db";
 import { UpdateConfigBody } from "@workspace/api-zod";
 import { sql } from "drizzle-orm";
 import { extractSessionGuardFields } from "../lib/sessionGuard";
-import { broadcastDashboardNow } from "../lib/ws";
+import { broadcastDashboardNow, invalidateWsCacheForLogin } from "../lib/ws";
 import { extractRequestLogin, getAccountBrandingMeta, listManagedAccountsSummary, resolveScopedBotState } from "../lib/accountScope";
+import {
+  type AssetFilterState,
+  extractAssetFilterState,
+  isSymbolEnabledByFilters,
+  parseEnabledSymbols,
+  pickFirstEnabledPair,
+  purgeDisabledSymbolTelemetryInDb,
+  serializeEnabledSymbols,
+} from "../lib/assetFilters";
 
 const router = Router();
 
@@ -47,6 +56,7 @@ router.get("/config", async (req, res) => {
       forexEnabled: state?.forexEnabled ?? false,
       indicesEnabled: state?.indicesEnabled ?? true,
       stocksEnabled: state?.stocksEnabled ?? false,
+      enabledSymbols: extractAssetFilterState(state).enabledSymbols,
       m1LtfEnabled: Boolean((state as any)?.m1LtfEnabled ?? (state as any)?.m1_ltf_enabled ?? false),
       riskLimitsEnabled: state?.riskLimitsEnabled ?? true,
       knifeProtectionEnabled: state?.knifeProtectionEnabled ?? false,
@@ -72,12 +82,15 @@ router.post("/config", async (req, res) => {
     const { botState: state, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, state);
     const curSess = extractSessionGuardFields(state);
+    const curFilters = extractAssetFilterState(state);
 
     const { activePair, slPips, tpPips, zEntryThreshold, smcEnabled, autoExecute, cryptoEnabled, metalsEnabled, forexEnabled, riskLimitsEnabled, defaultLots, maxDailyTrades, initialBalance, knifeProtectionEnabled, obiEnabled, volatilityFilterEnabled } = (parsed.success ? parsed.data : bodyObj) as any;
-    const indicesEnabled = bodyObj.indicesEnabled !== undefined ? Boolean(bodyObj.indicesEnabled) : (state?.indicesEnabled ?? true);
-    const stocksEnabled = bodyObj.stocksEnabled !== undefined ? Boolean(bodyObj.stocksEnabled) : ((state as any)?.stocks_enabled ?? false);
+    const indicesEnabled = bodyObj.indicesEnabled !== undefined ? Boolean(bodyObj.indicesEnabled) : curFilters.indicesEnabled;
+    const stocksEnabled = bodyObj.stocksEnabled !== undefined ? Boolean(bodyObj.stocksEnabled) : curFilters.stocksEnabled;
     const m1LtfRaw = bodyObj.m1LtfEnabled !== undefined ? bodyObj.m1LtfEnabled : bodyObj.m1_ltf_enabled;
     const m1LtfExec = m1LtfRaw !== undefined ? Boolean(m1LtfRaw) : Boolean((state as any)?.m1LtfEnabled ?? (state as any)?.m1_ltf_enabled ?? false);
+    const enabledSymbolsRaw = bodyObj.enabledSymbols !== undefined ? bodyObj.enabledSymbols : bodyObj.enabled_symbols;
+    const nextEnabledSymbols = enabledSymbolsRaw !== undefined ? parseEnabledSymbols(enabledSymbolsRaw) : curFilters.enabledSymbols;
 
     const haltLimit = bodyObj.haltDrawdownLimit !== undefined ? Number(bodyObj.haltDrawdownLimit) : (bodyObj.halt_drawdown_limit !== undefined ? Number(bodyObj.halt_drawdown_limit) : Number(state?.haltDrawdownLimit ?? (state as any)?.halt_drawdown_limit ?? 1.00));
     const maxLimit = bodyObj.maxDrawdownLimit !== undefined ? Number(bodyObj.maxDrawdownLimit) : (bodyObj.max_drawdown_limit !== undefined ? Number(bodyObj.max_drawdown_limit) : Number(state?.maxDrawdownLimit ?? (state as any)?.max_drawdown_limit ?? 2.50));
@@ -90,7 +103,7 @@ router.post("/config", async (req, res) => {
     const sess2End = parseSessionHour(curSess.session2EndHour, bodyObj.session2EndHour, bodyObj.session2_end_hour);
 
     const rawPairToSave = activePair || state?.activePair || "XAUUSD/XAUUSD";
-    const pairToSave = /xag|silver/i.test(rawPairToSave) ? "XAUUSD/XAUUSD" : rawPairToSave;
+    let pairToSave = /xag|silver/i.test(rawPairToSave) ? "XAUUSD/XAUUSD" : rawPairToSave;
     let parts: string[] = ["XAUUSD", "XAUUSD"];
     if (pairToSave !== "ALL") {
       parts = pairToSave.split("/");
@@ -101,10 +114,22 @@ router.post("/config", async (req, res) => {
 
     const autoExec = autoExecute !== undefined ? Boolean(autoExecute) : (state?.autoExecute ?? false);
     const cryptoExec = cryptoEnabled !== undefined ? Boolean(cryptoEnabled) : (state?.cryptoEnabled ?? false);
-    const metalsExec = metalsEnabled !== undefined ? Boolean(metalsEnabled) : (state?.metalsEnabled ?? true);
-    const forexExec = forexEnabled !== undefined ? Boolean(forexEnabled) : (state?.forexEnabled ?? false);
-    const indicesExec = indicesEnabled !== undefined ? Boolean(indicesEnabled) : (state?.indicesEnabled ?? true);
-    const stocksExec = stocksEnabled !== undefined ? Boolean(stocksEnabled) : ((state as any)?.stocks_enabled ?? false);
+    const metalsExec = metalsEnabled !== undefined ? Boolean(metalsEnabled) : curFilters.metalsEnabled;
+    const forexExec = forexEnabled !== undefined ? Boolean(forexEnabled) : curFilters.forexEnabled;
+    const indicesExec = Boolean(indicesEnabled);
+    const stocksExec = Boolean(stocksEnabled);
+    const nextFilters: AssetFilterState = {
+      forexEnabled: forexExec,
+      metalsEnabled: metalsExec,
+      indicesEnabled: indicesExec,
+      stocksEnabled: stocksExec,
+      enabledSymbols: nextEnabledSymbols,
+    };
+    if (pairToSave !== "ALL" && !isSymbolEnabledByFilters(pairToSave, nextFilters)) {
+      pairToSave = pickFirstEnabledPair(nextFilters);
+      parts = pairToSave.split("/");
+    }
+    const serializedSymbols = serializeEnabledSymbols(nextEnabledSymbols);
     const riskLimits = riskLimitsEnabled !== undefined ? Boolean(riskLimitsEnabled) : (state?.riskLimitsEnabled ?? true);
     const knifeExec = knifeProtectionEnabled !== undefined ? Boolean(knifeProtectionEnabled) : (state?.knifeProtectionEnabled ?? false);
     const obiExec = obiEnabled !== undefined ? Boolean(obiEnabled) : (state?.obiEnabled ?? false);
@@ -129,6 +154,7 @@ router.post("/config", async (req, res) => {
               forex_enabled = ${forexExec},
               indices_enabled = ${indicesExec},
               stocks_enabled  = ${stocksExec},
+              enabled_symbols = ${serializedSymbols},
               m1_ltf_enabled  = ${m1LtfExec},
               risk_limits_enabled = ${riskLimits},
               knife_protection_enabled = ${knifeExec},
@@ -148,6 +174,8 @@ router.post("/config", async (req, res) => {
           WHERE mt5_login = ${effectiveLogin}`
     );
 
+    await purgeDisabledSymbolTelemetryInDb(effectiveLogin, nextFilters);
+    invalidateWsCacheForLogin(effectiveLogin);
     void broadcastDashboardNow(effectiveLogin);
     const { botState: updated } = await resolveScopedBotState(effectiveLogin);
     const updatedPair = updated?.activePair ?? pairToSave;
@@ -178,6 +206,7 @@ router.post("/config", async (req, res) => {
       forexEnabled: updated?.forexEnabled ?? forexExec,
       indicesEnabled: updated?.indicesEnabled ?? indicesExec,
       stocksEnabled: updated?.stocksEnabled ?? stocksExec,
+      enabledSymbols: extractAssetFilterState(updated).enabledSymbols,
       m1LtfEnabled: resolvedM1Ltf,
       riskLimitsEnabled: updated?.riskLimitsEnabled ?? riskLimits,
       knifeProtectionEnabled: updated?.knifeProtectionEnabled ?? knifeExec,
@@ -296,6 +325,70 @@ router.post("/toggle-m1-ltf", async (req, res) => {
   } catch (err) {
     console.error("Failed to toggle M1 LTF execution", err);
     return res.status(500).json({ error: "Failed to toggle M1 LTF execution" });
+  }
+});
+
+// ── INSTANT ASSET CLASS & PER-INSTRUMENT FILTER TOGGLE (PER ACCOUNT) ──
+router.post("/toggle-asset-filters", async (req, res) => {
+  try {
+    const { botState, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
+    const cur = extractAssetFilterState(botState);
+    const body = req.body || {};
+
+    const nextMetals = body.metalsEnabled !== undefined ? Boolean(body.metalsEnabled) : cur.metalsEnabled;
+    const nextForex = body.forexEnabled !== undefined ? Boolean(body.forexEnabled) : cur.forexEnabled;
+    const nextIndices = body.indicesEnabled !== undefined ? Boolean(body.indicesEnabled) : cur.indicesEnabled;
+    const nextStocks = body.stocksEnabled !== undefined ? Boolean(body.stocksEnabled) : cur.stocksEnabled;
+    const nextEnabledSymbols =
+      body.enabledSymbols !== undefined
+        ? parseEnabledSymbols(body.enabledSymbols)
+        : body.enabled_symbols !== undefined
+        ? parseEnabledSymbols(body.enabled_symbols)
+        : cur.enabledSymbols;
+
+    const nextFilters: AssetFilterState = {
+      forexEnabled: nextForex,
+      metalsEnabled: nextMetals,
+      indicesEnabled: nextIndices,
+      stocksEnabled: nextStocks,
+      enabledSymbols: nextEnabledSymbols,
+    };
+
+    const rawActive = botState?.activePair ?? "XAUUSD/XAUUSD";
+    const nextActivePair = isSymbolEnabledByFilters(rawActive, nextFilters)
+      ? rawActive
+      : pickFirstEnabledPair(nextFilters);
+    const serializedSymbols = serializeEnabledSymbols(nextEnabledSymbols);
+
+    await db.execute(
+      sql`UPDATE bot_state
+          SET metals_enabled  = ${nextMetals},
+              forex_enabled   = ${nextForex},
+              indices_enabled = ${nextIndices},
+              stocks_enabled  = ${nextStocks},
+              enabled_symbols = ${serializedSymbols},
+              active_pair     = ${nextActivePair},
+              updated_at      = NOW()
+          WHERE mt5_login = ${effectiveLogin}`
+    );
+
+    await purgeDisabledSymbolTelemetryInDb(effectiveLogin, nextFilters);
+    invalidateWsCacheForLogin(effectiveLogin);
+    void broadcastDashboardNow(effectiveLogin);
+
+    return res.json({
+      status: "success",
+      mt5Login: effectiveLogin,
+      metalsEnabled: nextMetals,
+      forexEnabled: nextForex,
+      indicesEnabled: nextIndices,
+      stocksEnabled: nextStocks,
+      enabledSymbols: nextEnabledSymbols,
+      activePair: nextActivePair,
+    });
+  } catch (err) {
+    console.error("Failed to toggle asset filters", err);
+    return res.status(500).json({ error: "Failed to toggle asset filters" });
   }
 });
 
