@@ -52,7 +52,7 @@ from execution_bot import execute_three_part_trade, execute_three_part_hedge_tra
 
 
 from smc_indicators import detect_smc_zones, is_price_in_zones, get_smc_asset_profile
-from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login, execute_with_deadlock_retry, normalize_asset_symbol_key, parse_enabled_symbols_filter
+from database import log_signal, get_open_signal_only_trades, close_signal_only_trade, record_signal_tp1_hit, update_signal_execution_status, get_recent_signal_timestamps, get_recent_closed_signal_outcomes, get_connection, save_or_update_mt5_account, get_target_mt5_login, clear_target_mt5_login, get_bot_running_state, update_bot_state, update_daily_metrics, log_fvg_zones, get_auto_execute, initialize_database, log_trade_entry, get_open_trades_count, log_trade_exit, update_scanned_asset, purge_disabled_category_zones, utc_now_naive, to_utc_naive, format_pkt_time, set_active_bot_context, resolve_active_login, get_account_branding, get_discord_webhook_url, ensure_bot_state_for_login, execute_with_deadlock_retry, normalize_asset_symbol_key, parse_enabled_symbols_filter
 
 if os.getenv("BOT_MT5_LOGIN"):
     set_active_bot_context(os.getenv("BOT_MT5_LOGIN"), os.getenv("BOT_MT5_LABEL"))
@@ -1796,6 +1796,7 @@ def _simulate_signal_only_lifecycle(
     can_split: bool,
     lots_tp1: float,
     lots_tp2: float,
+    state_out: dict = None,
 ):
     """
     Replays M1 bars (then live tick) chronologically using Live execution's exact
@@ -1809,22 +1810,34 @@ def _simulate_signal_only_lifecycle(
     be_locked = False
     be_sl_price = round((entry_val + be_buf) if is_long else (entry_val - be_buf), digits)
 
+    def _sync_state_out():
+        if state_out is not None:
+            state_out.update({
+                "tp1_booked": bool(tp1_booked),
+                "tp1_pnl_usd": round(float(tp1_pnl_usd), 2),
+                "be_locked": bool(be_locked),
+                "active_sl": round(float(active_sl), digits),
+                "be_sl_price": float(be_sl_price),
+            })
+
     def _finish_at_sl():
+        _sync_state_out()
         leg2_pnl = _compute_signal_mode_profit(sym_resolved, is_long, rem_lots, entry_val, active_sl)
         total_pnl = round(tp1_pnl_usd + leg2_pnl, 2)
         if tp1_booked:
             st = "TP_HIT" if total_pnl > 0.0 else "BE_HIT"
-            return st, active_sl, total_pnl, "Signals Mode — 50% TP1 Booked + Breakeven Exit"
+            return st, active_sl, total_pnl, f"Signals Mode — 50% TP1 ({tp1_val:.{digits}f}) + BE Exit ({active_sl:.{digits}f})"
         if be_locked:
-            return "BE_HIT", active_sl, total_pnl, "Signals Mode — High-R Breakeven Lock"
+            return "BE_HIT", active_sl, total_pnl, f"Signals Mode — High-R Breakeven Lock ({active_sl:.{digits}f})"
         return "SL_HIT", active_sl, total_pnl, "Signals Mode — Stop Loss (SL) Hit"
 
     def _finish_at_tp2():
+        _sync_state_out()
         leg2_pnl = _compute_signal_mode_profit(sym_resolved, is_long, rem_lots, entry_val, tp_val)
         total_pnl = round(tp1_pnl_usd + leg2_pnl, 2)
         if tp1_booked:
-            return "TP_HIT", tp_val, total_pnl, "Signals Mode — TP1 Partial + Full TP2 Hit"
-        return "TP_HIT", tp_val, total_pnl, "Signals Mode — Take Profit (TP) Hit"
+            return "TP_HIT", tp_val, total_pnl, f"Signals Mode — 50% TP1 ({tp1_val:.{digits}f}) + Full TP2 ({tp_val:.{digits}f})"
+        return "TP_HIT", tp_val, total_pnl, f"Signals Mode — Full TP Hit ({tp_val:.{digits}f})"
 
     def _step_bar_or_tick(low_p: float, high_p: float):
         nonlocal active_sl, tp1_booked, tp1_pnl_usd, rem_lots, be_locked
@@ -1873,11 +1886,13 @@ def _simulate_signal_only_lifecycle(
                 return res
             age_hours = (utc_now_naive() - sig_open_utc).total_seconds() / 3600.0
             if age_hours >= 24.0:
+                _sync_state_out()
                 leg2_pnl = _compute_signal_mode_profit(sym_resolved, is_long, rem_lots, entry_val, mkt_px)
                 total_pnl = round(tp1_pnl_usd + leg2_pnl, 2)
                 st = "TP_HIT" if total_pnl > 0.0 else ("BE_HIT" if be_locked else "SL_HIT")
                 return st, mkt_px, total_pnl, "Signals Mode — 24h Expiry Mark-to-Market"
 
+    _sync_state_out()
     return None, None, None, None
 
 
@@ -1967,6 +1982,7 @@ def monitor_open_signal_only_trades():
             rates = mt5.copy_rates_from_pos(sym_resolved, mt5.TIMEFRAME_M1, 0, 2880)
             tick = mt5.symbol_info_tick(sym_resolved)
 
+            sim_state = {}
             exit_status, exit_px, sim_pnl, exit_reason = _simulate_signal_only_lifecycle(
                 sym_resolved=sym_resolved,
                 is_long=is_long,
@@ -1985,10 +2001,45 @@ def monitor_open_signal_only_trades():
                 can_split=can_split,
                 lots_tp1=lots_tp1,
                 lots_tp2=lots_tp2,
+                state_out=sim_state,
             )
 
-            if exit_status and exit_px is not None:
-                if close_signal_only_trade(sig_id, exit_status, close_price=exit_px, simulated_profit=sim_pnl):
+            if exit_status is None:
+                if sim_state.get("tp1_booked"):
+                    tp1_booked_usd = float(sim_state.get("tp1_pnl_usd") or 0.0)
+                    if record_signal_tp1_hit(sig_id, tp1_booked_usd):
+                        side_lbl = "BUY" if is_long else "SELL"
+                        be_px = float(sim_state.get("active_sl") or entry_val)
+                        logger.info(
+                            f"🎯 [SIGNAL TP1 PARTIAL HIT #{sig_id}] {symbol_a} ({side_lbl}) | "
+                            f"50% Booked @ {tp1_val:.{digits}f} (+${tp1_booked_usd:.2f} USD) | "
+                            f"Remaining 50% BE @ {be_px:.{digits}f} -> TP2 {tp_val:.{digits}f}"
+                        )
+                        send_discord_signal_tp1_notification(
+                            symbol=symbol_a,
+                            order_type=side_lbl,
+                            lots_tp1=lots_tp1,
+                            lots_rem=lots_tp2,
+                            entry_price=entry_val,
+                            tp1_price=tp1_val,
+                            be_sl_price=be_px,
+                            tp2_price=tp_val,
+                            tp1_profit=tp1_booked_usd,
+                            execution_mode=exec_mode,
+                            login_id=login_val,
+                        )
+            elif exit_px is not None:
+                tp1_was_hit = bool(sim_state.get("tp1_booked"))
+                tp1_booked_usd = float(sim_state.get("tp1_pnl_usd") or 0.0) if tp1_was_hit else None
+                if close_signal_only_trade(
+                    sig_id,
+                    exit_status,
+                    close_price=exit_px,
+                    simulated_profit=sim_pnl,
+                    tp1_hit=tp1_was_hit,
+                    tp1_profit=tp1_booked_usd,
+                    exit_reason=exit_reason,
+                ):
                     set_pair_cooldown(symbol_a, symbol_a, cooldown_seconds=(2700 if exit_status == "SL_HIT" else 600))
                     side_lbl = "BUY" if is_long else "SELL"
                     logger.info(
@@ -2006,6 +2057,8 @@ def monitor_open_signal_only_trades():
                         is_signal_only=True,
                         execution_mode=exec_mode,
                         login_id=login_val,
+                        tp1_price=tp1_val if tp1_was_hit else None,
+                        tp1_profit=tp1_booked_usd,
                     )
     except Exception as e:
         logger.error(f"Error in monitor_open_signal_only_trades: {e}")
@@ -2106,7 +2159,58 @@ def send_discord_signal_notification(action, symbol_a, symbol_b, z_score, entry_
     except Exception as e:
         logger.error(f"Error sending Discord open notification: {e}")
 
-def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Target / SL Hit", is_signal_only=False, execution_mode=None, login_id=None):
+def send_discord_signal_tp1_notification(
+    symbol,
+    order_type,
+    lots_tp1,
+    lots_rem,
+    entry_price,
+    tp1_price,
+    be_sl_price,
+    tp2_price,
+    tp1_profit,
+    execution_mode=None,
+    login_id=None,
+):
+    import requests
+
+    login_val, _, _, acct_banner = get_account_branding(login_id)
+    webhook_url = get_discord_webhook_url(login_val)
+    if not webhook_url:
+        return
+
+    try:
+        now_str = format_pkt_time()
+        info = mt5.symbol_info(symbol) if ensure_mt5_connected() else None
+        prof = get_smc_asset_profile(symbol=symbol, category=get_symbol_category(symbol), ref_price=entry_price)
+        digits = info.digits if info else prof["digits"]
+        if execution_mode is None and prof["category"] == "indices" and M1_LTF_ENABLED:
+            execution_mode = "M1_LTF"
+        engine_title, _ = _get_discord_condition_labels(execution_mode)
+
+        message = (
+            f"@everyone\n"
+            f"{acct_banner}\n"
+            f"📢 **PURE SMC / ICT {engine_title}** 📢\n"
+            f"🎯 **[ TP1 HIT — 50% PARTIAL BOOKED ]** 🎯\n"
+            f"*(Signals Only Mode — Remaining 50% Protected at Breakeven)*\n\n"
+            f"📊 **ASSET:** `{symbol}` ({order_type})\n"
+            f"📥 **ENTRY PRICE:** `{entry_price:.{digits}f}`\n"
+            f"🎯 **TP1 BOOKED ({lots_tp1:.2f} Lots):** `{tp1_price:.{digits}f}` -> **+${tp1_profit:.2f} USD** 💰\n"
+            f"🛡️ **NEW RUNNER SL (BE):** `{be_sl_price:.{digits}f}` *(Remaining `{lots_rem:.2f}` Lots)*\n"
+            f"🚀 **TP2 FINAL TARGET:** `{tp2_price:.{digits}f}`\n"
+            f"⏱ **TIME:** `{now_str}`\n"
+        )
+        res = requests.post(webhook_url, json={"content": message}, timeout=5)
+        if res.status_code != 204:
+            logger.error(f"Failed to send Discord TP1 webhook: {res.status_code} - {res.text}")
+        else:
+            logger.info(f"Successfully sent Signal TP1 Partial notification for {symbol} to Discord webhook.")
+    except Exception as e:
+        logger.error(f"Error sending Discord TP1 notification: {e}")
+
+
+def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price, close_price, profit, exit_reason="Target / SL Hit", is_signal_only=False, execution_mode=None, login_id=None, tp1_price=None, tp1_profit=None):
     import requests
     
     login_val, _, _, acct_banner = get_account_branding(login_id)
@@ -2130,7 +2234,12 @@ def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price
             if is_signal_only
             else "🏁 **[ POSITION CLOSED ]** 🏁"
         )
-        
+        tp1_line = ""
+        if tp1_price is not None and float(tp1_price) > 0:
+            tp1_p_str = f" (+${float(tp1_profit):.2f})" if tp1_profit is not None else ""
+            tp1_line = f"🎯 **TP1 (50% Booked):** `{float(tp1_price):.{digits}f}`{tp1_p_str}\n"
+
+        exit_lbl = "FINAL RUNNER EXIT" if tp1_line else "EXIT PRICE"
         message = (
             f"@everyone\n"
             f"{acct_banner}\n"
@@ -2139,7 +2248,8 @@ def send_discord_trade_closed_notification(symbol, order_type, lots, entry_price
             f"📊 **ASSET:** `{symbol}` ({order_type})\n"
             f"📦 **LOT SIZE:** `{lots:.2f} Lots`\n"
             f"📥 **ENTRY PRICE:** `{entry_price:.{digits}f}`\n"
-            f"📤 **EXIT PRICE:** `{close_price:.{digits}f}`\n"
+            f"{tp1_line}"
+            f"📤 **{exit_lbl}:** `{close_price:.{digits}f}`\n"
             f"💵 **REALIZED PNL:** {pnl_icon} **{pnl_sign}${profit:.2f} USD**\n"
             f"📝 **EXIT REASON:** `{exit_reason}` 🎯\n"
             f"⏱ **TIME:** `{now_str}`\n"

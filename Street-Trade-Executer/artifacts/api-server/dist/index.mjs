@@ -45288,10 +45288,15 @@ var signalsTable = pgTable("signals", {
   action: varchar("action", { length: 20 }).notNull(),
   entryPrice: numeric("entry_price", { precision: 15, scale: 5 }),
   sl: numeric("sl", { precision: 15, scale: 5 }),
+  tp1: numeric("tp1", { precision: 15, scale: 5 }),
   tp: numeric("tp", { precision: 15, scale: 5 }),
   signalLots: numeric("signal_lots", { precision: 10, scale: 2 }),
   executionMode: varchar("execution_mode", { length: 20 }),
   signalStatus: varchar("signal_status", { length: 20 }),
+  tp1Hit: boolean("tp1_hit").default(false),
+  tp1Profit: numeric("tp1_profit", { precision: 15, scale: 2 }),
+  tp1HitAt: timestamp("tp1_hit_at"),
+  exitReason: varchar("exit_reason", { length: 160 }),
   closePrice: numeric("close_price", { precision: 15, scale: 5 }),
   simulatedProfit: numeric("simulated_profit", { precision: 15, scale: 2 }),
   closedAt: timestamp("closed_at"),
@@ -50370,10 +50375,15 @@ var GetSignalsResponseItem = objectType({
   "totalLots": numberType().optional(),
   "totalProfit": numberType().nullable().optional(),
   "sl": numberType().nullable().optional(),
+  "tp1": numberType().nullable().optional(),
   "tp": numberType().nullable().optional(),
   "signalLots": numberType().nullable().optional(),
   "executionMode": stringType().nullable().optional(),
   "signalStatus": stringType().nullable().optional(),
+  "tp1Hit": booleanType().optional(),
+  "tp1Profit": numberType().nullable().optional(),
+  "tp1HitAt": stringType().nullable().optional(),
+  "exitReason": stringType().nullable().optional(),
   "closePrice": numberType().nullable().optional(),
   "simulatedProfit": numberType().nullable().optional(),
   "closedAt": stringType().nullable().optional(),
@@ -51626,9 +51636,27 @@ var prices_default = router6;
 // src/routes/signals.ts
 var import_express7 = __toESM(require_express2(), 1);
 init_drizzle_orm();
+
+// src/lib/signalTracking.ts
+init_drizzle_orm();
+var signalTrackingEnsured = false;
+async function ensureSignalTrackingColumns() {
+  if (signalTrackingEnsured) return;
+  await db.execute(sql`
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1 NUMERIC(15, 5) DEFAULT NULL;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit BOOLEAN DEFAULT FALSE;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_profit NUMERIC(15, 2) DEFAULT NULL;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit_at TIMESTAMP DEFAULT NULL;
+    ALTER TABLE signals ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(160) DEFAULT NULL;
+  `);
+  signalTrackingEnsured = true;
+}
+
+// src/routes/signals.ts
 var router7 = (0, import_express7.Router)();
 router7.get("/signals", async (req, res) => {
   try {
+    await ensureSignalTrackingColumns();
     const parsed = GetSignalsQueryParams.safeParse(req.query);
     const limit = parsed.success ? parsed.data.limit ?? 30 : 30;
     const { botState, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
@@ -51665,10 +51693,13 @@ router7.get("/signals", async (req, res) => {
         }
         const executedTrade = tradesForSignal.find((t) => t.sl != null) || tradesForSignal[0];
         const actualSl = (executedTrade?.sl != null ? Number(executedTrade.sl) : null) ?? (s.sl != null ? Number(s.sl) : null);
+        const actualTp1 = s.tp1 != null ? Number(s.tp1) : null;
         const actualTp = (executedTrade?.tp != null ? Number(executedTrade.tp) : null) ?? (s.tp != null ? Number(s.tp) : null);
         const actualEntry = (executedTrade?.entryPrice != null ? Number(executedTrade.entryPrice) : null) ?? (s.entryPrice != null ? Number(s.entryPrice) : Number(s.priceA));
         const recordedSigLots = s.signalLots != null ? Number(s.signalLots) : null;
         const simProfit = s.simulatedProfit != null ? Number(s.simulatedProfit) : null;
+        const tp1Profit = s.tp1Profit != null ? Number(s.tp1Profit) : null;
+        const tp1Hit = Boolean(s.tp1Hit ?? false);
         const effectiveTotalProfit = totalProfit !== null ? totalProfit : simProfit;
         return {
           id: s.id,
@@ -51687,10 +51718,15 @@ router7.get("/signals", async (req, res) => {
           totalLots: totalLots > 0 ? totalLots : recordedSigLots != null && recordedSigLots > 0 ? recordedSigLots : defaultCatLots,
           totalProfit: effectiveTotalProfit,
           sl: actualSl,
+          tp1: actualTp1,
           tp: actualTp,
           signalLots: recordedSigLots,
           executionMode: s.executionMode ?? null,
           signalStatus: s.signalStatus ?? null,
+          tp1Hit,
+          tp1Profit,
+          tp1HitAt: s.tp1HitAt ? new Date(s.tp1HitAt).toISOString() : null,
+          exitReason: s.exitReason ?? null,
           closePrice: s.closePrice != null ? Number(s.closePrice) : null,
           simulatedProfit: simProfit,
           closedAt: s.closedAt ? s.closedAt.toISOString() : null,
@@ -53088,6 +53124,7 @@ var import_express10 = __toESM(require_express2(), 1);
 var router10 = (0, import_express10.Router)();
 router10.get("/backup/export", async (req, res) => {
   try {
+    await ensureSignalTrackingColumns();
     const [botState, trades, signals, fvgZones, scannedAssets, dailyMetrics, tradeCommands] = await Promise.all([
       db.select().from(botStateTable),
       db.select().from(tradesTable),
@@ -53493,6 +53530,11 @@ async function initDb() {
     `ALTER TABLE signals ADD COLUMN IF NOT EXISTS close_price NUMERIC(15, 5) DEFAULT NULL`,
     `ALTER TABLE signals ADD COLUMN IF NOT EXISTS simulated_profit NUMERIC(15, 2) DEFAULT NULL`,
     `ALTER TABLE signals ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP DEFAULT NULL`,
+    `ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1 NUMERIC(15, 5) DEFAULT NULL`,
+    `ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit BOOLEAN DEFAULT FALSE`,
+    `ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_profit NUMERIC(15, 2) DEFAULT NULL`,
+    `ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit_at TIMESTAMP DEFAULT NULL`,
+    `ALTER TABLE signals ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(160) DEFAULT NULL`,
     `ALTER TABLE fvg_zones ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL`,
     `ALTER TABLE trade_commands ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL`,
     `ALTER TABLE manual_commands ADD COLUMN IF NOT EXISTS mt5_login BIGINT DEFAULT NULL`,
@@ -53513,7 +53555,7 @@ async function initDb() {
            AND table_name IN ('bot_state','trades','signals','fvg_zones','daily_metrics','trade_commands','manual_commands','scanned_assets','mt5_accounts','smc_telemetry')) AS tbl_cnt,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='halt_drawdown_limit') AS has_bs_col,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='bot_state' AND column_name='enabled_symbols') AS has_filter_col,
-        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='signals' AND column_name='closed_at') AS has_sig_col,
+        EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='signals' AND column_name='exit_reason') AS has_sig_col,
         EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='smc_telemetry' AND column_name='mt5_login') AS has_tel_col
     `);
     const row = checkRes.rows?.[0];

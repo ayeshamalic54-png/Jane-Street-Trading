@@ -116,10 +116,15 @@ export interface Signal {
   totalLots?: number;
   totalProfit?: number | null;
   sl?: number | null;
+  tp1?: number | null;
   tp?: number | null;
   signalLots?: number | null;
   executionMode?: string | null;
   signalStatus?: string | null;
+  tp1Hit?: boolean;
+  tp1Profit?: number | null;
+  tp1HitAt?: string | null;
+  exitReason?: string | null;
   closePrice?: number | null;
   simulatedProfit?: number | null;
   closedAt?: string | null;

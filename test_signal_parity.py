@@ -911,6 +911,100 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertNotIn("GER40/US30", scan_del)
         self.assertNotIn("XAUUSD/XAUUSD", scan_del)
 
+    def test_signal_only_live_tp1_progress_state_and_us30_tp1_plus_be_reason(self):
+        import database
+        import main
+
+        open_t = datetime.datetime(2026, 12, 11, 7, 25, 4)
+        # Replicate Dec 11 US30 SELL (#1093): entry 48987.00, SL 49052.50, TP1 48865.45, TP2 48800.95, 0.79 lots (0.40 + 0.39)
+        bar_tp1 = [
+            {"time": int(datetime.datetime(2026, 12, 11, 8, 25, 0, tzinfo=datetime.timezone.utc).timestamp()), "low": 48837.0, "high": 48894.0},
+        ]
+        sim_state_open = {}
+        with patch.object(main, "mt5_epoch_to_utc_naive", side_effect=lambda ts, sym: datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).replace(tzinfo=None)), \
+             patch.object(main, "_compute_signal_mode_profit", side_effect=lambda sym, is_long, vol, ep, cp: round(vol * ((cp - ep) if is_long else (ep - cp)), 2)):
+            st1, px1, pnl1, rsn1 = main._simulate_signal_only_lifecycle(
+                sym_resolved="US30",
+                is_long=False,
+                lots_val=0.79,
+                entry_val=48987.00,
+                sl_val=49052.50,
+                tp1_val=48865.45,
+                tp_val=48800.95,
+                rates=bar_tp1,
+                sig_open_utc=open_t,
+                tick=None,
+                be_trigger_usd=72.0,
+                is_be_enabled=True,
+                be_buf=2.00,
+                digits=2,
+                can_split=True,
+                lots_tp1=0.40,
+                lots_tp2=0.39,
+                state_out=sim_state_open,
+            )
+        self.assertIsNone(st1)
+        self.assertTrue(sim_state_open["tp1_booked"])
+        self.assertTrue(sim_state_open["be_locked"])
+        self.assertAlmostEqual(sim_state_open["tp1_pnl_usd"], 48.62, places=2)
+        self.assertAlmostEqual(sim_state_open["active_sl"], 48985.00, places=2)
+
+        # Bar 2 hits BE at 48985.00 -> exits with combined +49.40 and explicit TP1 + BE Exit reason
+        bars_closed = bar_tp1 + [
+            {"time": int(datetime.datetime(2026, 12, 11, 8, 36, 0, tzinfo=datetime.timezone.utc).timestamp()), "low": 48968.0, "high": 48985.0},
+        ]
+        sim_state_closed = {}
+        with patch.object(main, "mt5_epoch_to_utc_naive", side_effect=lambda ts, sym: datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).replace(tzinfo=None)), \
+             patch.object(main, "_compute_signal_mode_profit", side_effect=lambda sym, is_long, vol, ep, cp: round(vol * ((cp - ep) if is_long else (ep - cp)), 2)):
+            st2, px2, pnl2, rsn2 = main._simulate_signal_only_lifecycle(
+                sym_resolved="US30",
+                is_long=False,
+                lots_val=0.79,
+                entry_val=48987.00,
+                sl_val=49052.50,
+                tp1_val=48865.45,
+                tp_val=48800.95,
+                rates=bars_closed,
+                sig_open_utc=open_t,
+                tick=None,
+                be_trigger_usd=72.0,
+                is_be_enabled=True,
+                be_buf=2.00,
+                digits=2,
+                can_split=True,
+                lots_tp1=0.40,
+                lots_tp2=0.39,
+                state_out=sim_state_closed,
+            )
+        self.assertEqual(st2, "TP_HIT")
+        self.assertAlmostEqual(px2, 48985.00, places=2)
+        self.assertAlmostEqual(pnl2, 49.40, places=2)
+        self.assertIn("48865.45", rsn2)
+        self.assertIn("48985.00", rsn2)
+
+        # Verify record_signal_tp1_hit SQL fires atomically once
+        queries = []
+
+        class CurMock:
+            rowcount = 1
+            def execute(self, q, p=()):
+                queries.append((q, p))
+            def close(self):
+                pass
+
+        class ConnMock:
+            def cursor(self):
+                return CurMock()
+            def commit(self):
+                pass
+            def close(self):
+                pass
+
+        with patch.object(database, "get_connection", return_value=ConnMock()):
+            ok = database.record_signal_tp1_hit(1093, 48.62)
+        self.assertTrue(ok)
+        self.assertTrue(any("tp1_hit = TRUE" in q and "COALESCE(tp1_hit, FALSE) = FALSE" in q for q, _ in queries))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

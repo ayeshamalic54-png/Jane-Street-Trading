@@ -381,6 +381,10 @@ def initialize_database():
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS close_price NUMERIC(15, 5) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS simulated_profit NUMERIC(15, 2) DEFAULT NULL;
         ALTER TABLE signals ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP DEFAULT NULL;
+        ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit BOOLEAN DEFAULT FALSE;
+        ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_profit NUMERIC(15, 2) DEFAULT NULL;
+        ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit_at TIMESTAMP DEFAULT NULL;
+        ALTER TABLE signals ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(160) DEFAULT NULL;
 
         CREATE TABLE IF NOT EXISTS mt5_accounts (
             id SERIAL PRIMARY KEY,
@@ -1149,7 +1153,13 @@ def _ensure_signals_tp1_column(conn):
         return
     try:
         cur = conn.cursor()
-        cur.execute("ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1 NUMERIC(15, 5) DEFAULT NULL;")
+        cur.execute("""
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1 NUMERIC(15, 5) DEFAULT NULL;
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit BOOLEAN DEFAULT FALSE;
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_profit NUMERIC(15, 2) DEFAULT NULL;
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS tp1_hit_at TIMESTAMP DEFAULT NULL;
+            ALTER TABLE signals ADD COLUMN IF NOT EXISTS exit_reason VARCHAR(160) DEFAULT NULL;
+        """)
         conn.commit()
         cur.close()
         _SIGNALS_TP1_VERIFIED = True
@@ -1323,13 +1333,49 @@ def get_recent_closed_signal_outcomes(window_minutes=45, login_id=None):
         if conn:
             conn.close()
 
-def close_signal_only_trade(signal_id, status, close_price=None, simulated_profit=None):
+def record_signal_tp1_hit(signal_id, tp1_profit=None):
+    """Atomically marks an OPEN signal as having booked 50% TP1 partial profit (fires at most once)."""
+    query = """
+        UPDATE signals
+        SET tp1_hit = TRUE,
+            tp1_profit = %s,
+            tp1_hit_at = CURRENT_TIMESTAMP
+        WHERE id = %s
+          AND signal_status = 'OPEN'
+          AND COALESCE(tp1_hit, FALSE) = FALSE
+    """
+    conn = None
+    try:
+        conn = get_connection()
+        _ensure_signals_tp1_column(conn)
+        cur = conn.cursor()
+        cur.execute(query, (
+            float(tp1_profit) if tp1_profit is not None else None,
+            int(signal_id),
+        ))
+        changed = cur.rowcount > 0
+        conn.commit()
+        cur.close()
+        return changed
+    except Exception as e:
+        print(f"Error recording TP1 hit for signal #{signal_id}: {e}")
+        return False
+    finally:
+        if conn:
+            conn.close()
+
+
+def close_signal_only_trade(signal_id, status, close_price=None, simulated_profit=None, tp1_hit=None, tp1_profit=None, exit_reason=None):
     """Atomically resolves an OPEN Signal-Only record so close alerts fire at most once."""
     query = """
         UPDATE signals
         SET signal_status = %s,
             close_price = %s,
             simulated_profit = %s,
+            tp1_hit = CASE WHEN %s IS TRUE THEN TRUE ELSE COALESCE(tp1_hit, FALSE) END,
+            tp1_profit = CASE WHEN %s IS NOT NULL THEN COALESCE(tp1_profit, %s) ELSE tp1_profit END,
+            tp1_hit_at = CASE WHEN %s IS TRUE THEN COALESCE(tp1_hit_at, CURRENT_TIMESTAMP) ELSE tp1_hit_at END,
+            exit_reason = COALESCE(%s, exit_reason),
             closed_at = CURRENT_TIMESTAMP
         WHERE id = %s
           AND signal_status = 'OPEN'
@@ -1337,11 +1383,19 @@ def close_signal_only_trade(signal_id, status, close_price=None, simulated_profi
     conn = None
     try:
         conn = get_connection()
+        _ensure_signals_tp1_column(conn)
         cur = conn.cursor()
+        tp1_flag = bool(tp1_hit) if tp1_hit is not None else None
+        tp1_val = float(tp1_profit) if tp1_profit is not None else None
         cur.execute(query, (
             str(status),
             float(close_price) if close_price is not None else None,
             float(simulated_profit) if simulated_profit is not None else None,
+            tp1_flag,
+            tp1_val,
+            tp1_val,
+            tp1_flag,
+            str(exit_reason)[:160] if exit_reason else None,
             int(signal_id),
         ))
         changed = cur.rowcount > 0

@@ -1,10 +1,12 @@
 import { Router } from "express";
 import { db, pool, botStateTable, tradesTable, signalsTable, fvgZonesTable, scannedAssetsTable, dailyMetricsTable, tradeCommandsTable } from "@workspace/db";
+import { ensureSignalTrackingColumns } from "../lib/signalTracking";
 
 const router = Router();
 
 router.get("/backup/export", async (req, res) => {
   try {
+    await ensureSignalTrackingColumns();
     const [botState, trades, signals, fvgZones, scannedAssets, dailyMetrics, tradeCommands] = await Promise.all([
       db.select().from(botStateTable),
       db.select().from(tradesTable),

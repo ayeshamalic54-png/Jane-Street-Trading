@@ -4,11 +4,13 @@ import { signalsTable, tradesTable } from "@workspace/db";
 import { desc, eq } from "drizzle-orm";
 import { GetSignalsQueryParams } from "@workspace/api-zod";
 import { extractRequestLogin, getAccountBrandingMeta, resolveScopedBotState } from "../lib/accountScope";
+import { ensureSignalTrackingColumns } from "../lib/signalTracking";
 
 const router = Router();
 
 router.get("/signals", async (req, res) => {
   try {
+    await ensureSignalTrackingColumns();
     const parsed = GetSignalsQueryParams.safeParse(req.query);
     const limit = parsed.success ? (parsed.data.limit ?? 30) : 30;
     const { botState, effectiveLogin } = await resolveScopedBotState(extractRequestLogin(req));
@@ -60,10 +62,13 @@ router.get("/signals", async (req, res) => {
 
         const executedTrade = tradesForSignal.find(t => t.sl != null) || tradesForSignal[0];
         const actualSl = (executedTrade?.sl != null ? Number(executedTrade.sl) : null) ?? (s.sl != null ? Number(s.sl) : null);
+        const actualTp1 = (s as any).tp1 != null ? Number((s as any).tp1) : null;
         const actualTp = (executedTrade?.tp != null ? Number(executedTrade.tp) : null) ?? (s.tp != null ? Number(s.tp) : null);
         const actualEntry = (executedTrade?.entryPrice != null ? Number(executedTrade.entryPrice) : null) ?? (s.entryPrice != null ? Number(s.entryPrice) : Number(s.priceA));
         const recordedSigLots = s.signalLots != null ? Number(s.signalLots) : null;
         const simProfit = s.simulatedProfit != null ? Number(s.simulatedProfit) : null;
+        const tp1Profit = (s as any).tp1Profit != null ? Number((s as any).tp1Profit) : null;
+        const tp1Hit = Boolean((s as any).tp1Hit ?? false);
         const effectiveTotalProfit = totalProfit !== null ? totalProfit : simProfit;
 
         return {
@@ -83,10 +88,15 @@ router.get("/signals", async (req, res) => {
           totalLots: totalLots > 0 ? totalLots : (recordedSigLots != null && recordedSigLots > 0 ? recordedSigLots : defaultCatLots),
           totalProfit: effectiveTotalProfit,
           sl: actualSl,
+          tp1: actualTp1,
           tp: actualTp,
           signalLots: recordedSigLots,
           executionMode: s.executionMode ?? null,
           signalStatus: s.signalStatus ?? null,
+          tp1Hit,
+          tp1Profit,
+          tp1HitAt: (s as any).tp1HitAt ? new Date((s as any).tp1HitAt).toISOString() : null,
+          exitReason: (s as any).exitReason ?? null,
           closePrice: s.closePrice != null ? Number(s.closePrice) : null,
           simulatedProfit: simProfit,
           closedAt: s.closedAt ? s.closedAt.toISOString() : null,

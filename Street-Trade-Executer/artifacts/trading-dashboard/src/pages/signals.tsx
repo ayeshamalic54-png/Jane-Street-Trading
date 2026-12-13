@@ -15,6 +15,7 @@ export default function Signals() {
   const isReadOnly = localStorage.getItem("wasee_role") === "user";
   const { data: signals, isLoading: isSignalsLoading } = useGetSignals({ limit: 100 }, {
     query: {
+      refetchInterval: 3000,
       queryKey: [...getGetSignalsQueryKey({ limit: 100 }), selectedLogin]
     }
   });
@@ -121,19 +122,23 @@ export default function Signals() {
     const isBuy = sig.action === "BUY_SPREAD" || sig.action === "BUY";
     const slB = isBuy ? (entryB + slDistB) : (entryB - slDistB);
 
-    // Prioritize actual live MT5 / database recorded Entry, SL & TP
+    // Prioritize actual live MT5 / database recorded Entry, SL, TP1 & TP2
     const executedTrade = (sig.trades && sig.trades.length > 0) ? (sig.trades.find((t: any) => t.sl != null) || sig.trades[0]) : null;
     const realSl = (executedTrade?.sl != null ? Number(executedTrade.sl) : null) ?? (sig.sl != null ? Number(sig.sl) : null);
+    const realTp1 = sig.tp1 != null && Number(sig.tp1) > 0 ? Number(sig.tp1) : null;
     const realTp = (executedTrade?.tp != null ? Number(executedTrade.tp) : null) ?? (sig.tp != null ? Number(sig.tp) : null);
     const realEntry = executedTrade?.entryPrice != null ? Number(executedTrade.entryPrice) : (executedTrade?.entry != null ? Number(executedTrade.entry) : ((sig as any).entryPrice != null ? Number((sig as any).entryPrice) : entry));
 
     if (realSl != null && realTp != null && realSl > 0 && realTp > 0) {
+      const hasDualTp = realTp1 != null && Math.abs(realTp - realTp1) > 1e-6;
       return {
         entry: realEntry.toFixed(pricePrecision),
         sl: realSl.toFixed(pricePrecision),
-        tp1: realTp.toFixed(pricePrecision),
+        tp1: hasDualTp ? realTp1.toFixed(pricePrecision) : null,
         tp2: realTp.toFixed(pricePrecision),
         tp3: realTp.toFixed(pricePrecision),
+        hasDualTp,
+        pricePrecision,
         entryB: entryB.toFixed(pricePrecisionB),
         slB: slB.toFixed(pricePrecisionB),
       };
@@ -143,9 +148,11 @@ export default function Signals() {
       return {
         entry: realEntry.toFixed(pricePrecision),
         sl: (realEntry - slDist).toFixed(pricePrecision),
-        tp1: (realEntry + tpDist).toFixed(pricePrecision),
+        tp1: null as string | null,
         tp2: (realEntry + tpDist).toFixed(pricePrecision),
         tp3: (realEntry + tpDist).toFixed(pricePrecision),
+        hasDualTp: false,
+        pricePrecision,
         entryB: entryB.toFixed(pricePrecisionB),
         slB: slB.toFixed(pricePrecisionB),
       };
@@ -153,43 +160,113 @@ export default function Signals() {
       return {
         entry: realEntry.toFixed(pricePrecision),
         sl: (realEntry + slDist).toFixed(pricePrecision),
-        tp1: (realEntry - tpDist).toFixed(pricePrecision),
+        tp1: null as string | null,
         tp2: (realEntry - tpDist).toFixed(pricePrecision),
         tp3: (realEntry - tpDist).toFixed(pricePrecision),
+        hasDualTp: false,
+        pricePrecision,
         entryB: entryB.toFixed(pricePrecisionB),
         slB: slB.toFixed(pricePrecisionB),
       };
     }
-    return { entry: "—", sl: "—", tp1: "—", tp2: "—", tp3: "—", entryB: "—", slB: "—" };
+    return { entry: "—", sl: "—", tp1: null as string | null, tp2: "—", tp3: "—", hasDualTp: false, pricePrecision, entryB: "—", slB: "—" };
   };
 
-  const getTpPill = (tradesList: any[] = [], sig?: any) => {
+  const getSignalOutcomeMeta = (tradesList: any[] = [], sig?: any, details?: any) => {
+    const precision = details?.pricePrecision ?? 2;
+    const entryNum = Number(sig?.priceA ?? details?.entry ?? 0);
+    const tp2Num = sig?.tp != null ? Number(sig.tp) : null;
+    const closeNum = sig?.closePrice != null ? Number(sig.closePrice) : null;
+    const closeStr = closeNum != null ? closeNum.toFixed(precision) : null;
+    const tp1ProfitNum = sig?.tp1Profit != null ? Number(sig.tp1Profit) : null;
+    const tp2Dist = entryNum > 0 && tp2Num != null ? Math.abs(tp2Num - entryNum) : 0;
+    const isBeExitAfterTp1 =
+      String(sig?.signalStatus ?? "").toUpperCase() === "TP_HIT" &&
+      (String(sig?.exitReason ?? "").toLowerCase().includes("be exit") ||
+        (closeNum != null && tp2Num != null && tp2Dist > 0 && Math.abs(closeNum - entryNum) < tp2Dist * 0.25 && Math.abs(closeNum - tp2Num) > tp2Dist * 0.5));
+    const isTp1Booked = Boolean(sig?.tp1Hit) || isBeExitAfterTp1 || (String(sig?.signalStatus ?? "").toUpperCase() === "TP_HIT" && Boolean(details?.hasDualTp));
+
     if (!tradesList || tradesList.length === 0) {
       const sSt = String(sig?.signalStatus ?? "").toUpperCase();
       if (sSt === "TP_HIT") {
-        return <Badge variant="outline" className="bg-green-500/15 text-green-400 border-green-500/30 rounded-sm font-mono text-[9px] px-1 py-0 h-4">HIT 🎯</Badge>;
+        if (isBeExitAfterTp1) {
+          return {
+            isTp1Booked: true,
+            isTp2Hit: false,
+            badge: <Badge variant="outline" className="bg-emerald-500/15 text-emerald-300 border-emerald-500/40 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">TP1 + BE 🎯</Badge>,
+            subText: closeStr ? `50% TP1 ✓ · BE ${closeStr}` : "50% TP1 ✓ + BE Exit",
+          };
+        }
+        return {
+          isTp1Booked,
+          isTp2Hit: true,
+          badge: <Badge variant="outline" className="bg-green-500/15 text-green-400 border-green-500/30 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">{details?.hasDualTp ? "TP2 HIT 🎯" : "HIT 🎯"}</Badge>,
+          subText: closeStr ? `Closed @ ${closeStr}` : null,
+        };
       }
       if (sSt === "BE_HIT") {
-        return <Badge variant="outline" className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 rounded-sm font-mono text-[9px] px-1 py-0 h-4">BE 🛡️</Badge>;
+        return {
+          isTp1Booked: false,
+          isTp2Hit: false,
+          badge: <Badge variant="outline" className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">BE 🛡️</Badge>,
+          subText: closeStr ? `BE SL @ ${closeStr}` : null,
+        };
       }
       if (sSt === "SL_HIT") {
-        return <Badge variant="outline" className="bg-red-500/15 text-red-400 border-red-500/30 rounded-sm font-mono text-[9px] px-1 py-0 h-4">SL ⛔</Badge>;
+        return {
+          isTp1Booked: false,
+          isTp2Hit: false,
+          badge: <Badge variant="outline" className="bg-red-500/15 text-red-400 border-red-500/30 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">SL ⛔</Badge>,
+          subText: closeStr ? `SL @ ${closeStr}` : null,
+        };
       }
       if (sSt === "OPEN") {
-        return <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/25 rounded-sm font-mono text-[9px] px-1 py-0 h-4">SIGNAL OPEN</Badge>;
+        if (sig?.tp1Hit) {
+          return {
+            isTp1Booked: true,
+            isTp2Hit: false,
+            badge: <Badge variant="outline" className="bg-cyan-500/15 text-cyan-300 border-cyan-500/40 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">TP1 ✓ · BE RUN</Badge>,
+            subText: tp1ProfitNum != null ? `50% +$${tp1ProfitNum.toFixed(2)} · -> TP2` : "50% Booked · -> TP2",
+          };
+        }
+        return {
+          isTp1Booked: false,
+          isTp2Hit: false,
+          badge: <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/25 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">SIGNAL OPEN</Badge>,
+          subText: null,
+        };
       }
-      return <Badge variant="outline" className="bg-amber-500/10 text-amber-400 border-amber-500/20 rounded-sm font-mono text-[9px] px-1 py-0 h-4">SIGNAL ONLY</Badge>;
+      return {
+        isTp1Booked: false,
+        isTp2Hit: false,
+        badge: <Badge variant="outline" className="bg-amber-500/10 text-amber-400 border-amber-500/20 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">SIGNAL ONLY</Badge>,
+        subText: null,
+      };
     }
     const trade = tradesList[0];
     if (trade.status === "OPEN") {
-      return <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/20 rounded-sm font-mono text-[9px] px-1 py-0 h-4">OPEN</Badge>;
+      return {
+        isTp1Booked: Boolean(sig?.tp1Hit),
+        isTp2Hit: false,
+        badge: <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/20 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">OPEN</Badge>,
+        subText: null,
+      };
     }
     const profit = Number(trade.profit ?? 0);
     if (profit > 0) {
-      return <Badge variant="outline" className="bg-green-500/10 text-green-400 border-green-500/20 rounded-sm font-mono text-[9px] px-1 py-0 h-4">HIT 🎯</Badge>;
-    } else {
-      return <Badge variant="outline" className="bg-red-500/15 text-red-400 border-red-500/20 rounded-sm font-mono text-[9px] px-1 py-0 h-4">SL ⛔</Badge>;
+      return {
+        isTp1Booked: true,
+        isTp2Hit: true,
+        badge: <Badge variant="outline" className="bg-green-500/10 text-green-400 border-green-500/20 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">HIT 🎯</Badge>,
+        subText: null,
+      };
     }
+    return {
+      isTp1Booked: false,
+      isTp2Hit: false,
+      badge: <Badge variant="outline" className="bg-red-500/15 text-red-400 border-red-500/20 rounded-sm font-mono text-[9px] px-1.5 py-0 h-4">SL ⛔</Badge>,
+      subText: null,
+    };
   };
 
   const getHedgePill = (tradesList: any[] = []) => {
@@ -230,11 +307,17 @@ export default function Signals() {
       ? `🏁 *[ POSITION CLOSED ]* 🏁`
       : tradesList.length > 0
       ? `🚀 *[ NEW OPEN POSITION ]* 🚀`
+      : sig.tp1Hit
+      ? `🎯 *[ TP1 HIT — RUNNER BE PROTECTED ]* 🎯`
       : `📢 *[ NEW PURE SMC TRADING SIGNAL ]* 📢`;
     const pnlVal = isClosedReal ? Number(tradesList[0].profit ?? 0) : (isClosedSim && sig.simulatedProfit != null ? Number(sig.simulatedProfit) : null);
+    const tpLinesCopy = details.hasDualTp && details.tp1
+      ? `🎯 *TP1 (50% Partial):* \`${details.tp1}\`${sig.tp1Hit ? " ✅" : ""}\n🚀 *TP2 (50% Final Target):* \`${details.tp2}\`\n`
+      : `🎯 *TAKE PROFIT (TP):* \`${details.tp2}\` *(Opposing Liquidity Target)*\n`;
+    const exitNote = sig.exitReason ? ` · ${sig.exitReason}` : "";
     const closeExtra = pnlVal != null
-      ? `\n🏁 *RESULT:* \`${pnlVal >= 0 ? "+" : ""}$${pnlVal.toFixed(2)} USD\`${sig.closePrice != null ? ` (Exit: \`${Number(sig.closePrice).toFixed(isMetals || isIndices ? 2 : 5)}\`)` : ""}`
-      : "";
+      ? `\n🏁 *RESULT:* \`${pnlVal >= 0 ? "+" : ""}$${pnlVal.toFixed(2)} USD\`${sig.closePrice != null ? ` (Exit: \`${Number(sig.closePrice).toFixed(isMetals || isIndices ? 2 : 5)}\`${exitNote})` : ""}`
+      : (sig.tp1Hit && sig.tp1Profit != null ? `\n🎯 *TP1 BOOKED (50%):* \`+$${Number(sig.tp1Profit).toFixed(2)} USD\` *(Remaining 50% BE Protected -> TP2)*` : "");
 
     const acctTag = sig.accountLabel || activeAccount?.account_label || (selectedLogin === 649570 ? "BG-25K TITAN" : "BG-10K CORE");
     const text = `📢 *[ ${acctTag} | #${sig.mt5Login || selectedLogin} ]* 📢\n` +
@@ -245,7 +328,7 @@ export default function Signals() {
       `📊 *STRATEGY:* \`${stratLabel}\`\n\n` +
       `📥 *ENTRY PRICE:* \`${details.entry}\`\n` +
       `⛔ *STOP LOSS (SL):* \`${details.sl}\` *(${bufNote})*\n` +
-      `🎯 *TAKE PROFIT (TP):* \`${details.tp2}\` *(Opposing Liquidity Target)*\n` +
+      `${tpLinesCopy}` +
       `📦 *LOT SIZE:* \`${lotStr} Lots\`` +
       closeExtra;
 
@@ -303,7 +386,7 @@ export default function Signals() {
                   <TableHead className="font-mono text-xs">ASSET</TableHead>
                   <TableHead className="font-mono text-xs text-right font-medium">ENTRY</TableHead>
                   <TableHead className="font-mono text-xs text-right text-red-400 font-medium">SL</TableHead>
-                  <TableHead className="font-mono text-xs text-right text-green-400 font-medium">TP (Target)</TableHead>
+                  <TableHead className="font-mono text-xs text-right text-green-400 font-medium">TP1 / TP2</TableHead>
                   <TableHead className="font-mono text-xs text-center">STATUS</TableHead>
                   <TableHead className="font-mono text-xs text-right">LOTS</TableHead>
                   <TableHead className="font-mono text-xs text-right">P&L</TableHead>
@@ -338,7 +421,9 @@ export default function Signals() {
                   return normalizedSignals.map((sig: any) => {
                   const details = getSignalDetails(sig);
                   const tradesList = sig.trades ?? [];
+                  const outcome = getSignalOutcomeMeta(tradesList, sig, details);
                   const totalProfitVal = tradesList.length > 0 ? sig.totalProfit : (sig.simulatedProfit != null ? Number(sig.simulatedProfit) : null);
+                  const isOpenTp1Booked = totalProfitVal == null && String(sig.signalStatus ?? "").toUpperCase() === "OPEN" && Boolean(sig.tp1Hit) && sig.tp1Profit != null;
                   const displayLots = resolveSignalLots(sig, tradesList).toFixed(2);
                   const isM1Row = String(sig.executionMode ?? "").toUpperCase() === "M1_LTF";
                   return (
@@ -354,12 +439,28 @@ export default function Signals() {
                       </TableCell>
                       <TableCell className="font-mono text-right text-sm">{details.entry}</TableCell>
                       <TableCell className="font-mono text-right text-sm text-red-400">{details.sl}</TableCell>
-                      <TableCell className="font-mono text-right text-sm text-green-400">{details.tp2}</TableCell>
-                      <TableCell className="text-center">
-                        <div className="flex items-center justify-center gap-1">
-                          <div className="flex flex-col gap-0.5">
-                            {getTpPill(tradesList, sig)}
+                      <TableCell className="font-mono text-right text-sm">
+                        {details.hasDualTp && details.tp1 ? (
+                          <div className="flex flex-col items-end leading-tight gap-0.5">
+                            <span className={cn("text-[11px]", outcome.isTp1Booked ? "text-emerald-300 font-bold" : "text-green-400/90")}>
+                              TP1: {details.tp1}{outcome.isTp1Booked ? " ✓" : ""}
+                            </span>
+                            <span className={cn("text-xs", outcome.isTp2Hit ? "text-green-400 font-bold" : "text-muted-foreground")}>
+                              TP2: {details.tp2}{outcome.isTp2Hit ? " ✓" : ""}
+                            </span>
                           </div>
+                        ) : (
+                          <span className="text-green-400">{details.tp2}</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-center">
+                        <div className="flex flex-col items-center justify-center gap-0.5">
+                          {outcome.badge}
+                          {outcome.subText && (
+                            <span className="font-mono text-[9px] text-muted-foreground whitespace-nowrap">
+                              {outcome.subText}
+                            </span>
+                          )}
                         </div>
                       </TableCell>
                       <TableCell className="font-mono text-right text-sm font-semibold text-foreground">
@@ -367,9 +468,22 @@ export default function Signals() {
                       </TableCell>
                       <TableCell className={cn(
                         "font-mono text-right text-sm font-semibold",
-                        totalProfitVal != null ? (totalProfitVal >= 0 ? "text-green-500" : "text-red-500") : "text-muted-foreground"
+                        totalProfitVal != null
+                          ? (totalProfitVal >= 0 ? "text-green-500" : "text-red-500")
+                          : isOpenTp1Booked
+                          ? "text-cyan-400"
+                          : "text-muted-foreground"
                       )}>
-                        {totalProfitVal != null ? (totalProfitVal >= 0 ? "+" : "") + totalProfitVal.toFixed(2) : "—"}
+                        {totalProfitVal != null ? (
+                          (totalProfitVal >= 0 ? "+" : "") + totalProfitVal.toFixed(2)
+                        ) : isOpenTp1Booked ? (
+                          <div className="flex flex-col items-end leading-tight">
+                            <span>+{Number(sig.tp1Profit).toFixed(2)}</span>
+                            <span className="text-[9px] font-normal text-cyan-300/80">50% TP1</span>
+                          </div>
+                        ) : (
+                          "—"
+                        )}
                       </TableCell>
                       <TableCell className="font-mono text-right">
                         <Badge variant="outline" className={cn(
