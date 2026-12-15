@@ -276,6 +276,16 @@ def initialize_mt5(login_override=None, password_override=None, server_override=
         logger.error("Failed to retrieve account info. Ensure MT5 terminal is open and logged in.")
         sys.exit(1)
 
+    if login_int is not None and int(acc_info.login) != login_int and not password:
+        logger.info(
+            f"Terminal {terminal_path} currently holds #{acc_info.login}; attempting cached-profile switch to #{login_int} ({server or 'default'})..."
+        )
+        switched_ok = bool(mt5.login(login=login_int, server=server)) if server else bool(mt5.login(login=login_int))
+        if not switched_ok and server:
+            switched_ok = bool(mt5.login(login=login_int))
+        if switched_ok:
+            acc_info = mt5.account_info() or acc_info
+
     if login_int is not None and int(acc_info.login) != login_int:
         logger.error(
             f"❌ [TERMINAL ISOLATION MISMATCH] Worker requested MT5 #{login_int}, "
