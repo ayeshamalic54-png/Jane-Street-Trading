@@ -1050,7 +1050,7 @@ export default function Dashboard() {
             ) : (
               safeAccountsList.map((acc: any) => {
                 const isThisActive = Number(acc.login) === Number(selectedLogin);
-                const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
+                const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5060420966;
                 const acctLabel = acc.account_label || acc.account_name || `Account #${acc.login}`;
                 const canTerminalSwitch = !acc.is_bot_online;
                 return (

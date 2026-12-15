@@ -26,7 +26,7 @@ export function Layout({ children }: LayoutProps) {
   const { selectedLogin, accounts, selectAccount } = useAccount();
 
   const quickAccounts = accounts.length > 0
-    ? accounts.filter((a) => [530316, 649570, 5055596269, 5056986261, 5059973150].includes(Number(a.login)) || a.is_bot_online)
+    ? accounts.filter((a) => [530316, 649570, 117191147, 5060420966].includes(Number(a.login)) || a.is_bot_online)
     : [];
   const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 5);
 
@@ -61,7 +61,7 @@ export function Layout({ children }: LayoutProps) {
           <div className="flex items-center gap-1 overflow-x-auto">
             {switcherAccounts.map((acc) => {
               const isSel = Number(acc.login) === Number(selectedLogin);
-              const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
+              const isTitan = Number(acc.capital_usd || 0) >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5060420966;
               const isDemo = String(acc.account_type || "").toUpperCase() === "DEMO";
               return (
                 <button
@@ -165,7 +165,7 @@ export function Layout({ children }: LayoutProps) {
               {switcherAccounts.map((acc) => {
                 const isSel = Number(acc.login) === Number(selectedLogin);
                 const cap = Number(acc.capital_usd || 10000);
-                const isTitan = cap >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5059973150;
+                const isTitan = cap >= 20000 || Number(acc.login) === 649570 || Number(acc.login) === 5060420966;
                 const isDemo = String(acc.account_type || "").toUpperCase() === "DEMO";
                 return (
                   <button

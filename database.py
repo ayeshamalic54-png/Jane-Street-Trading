@@ -159,23 +159,21 @@ def get_account_branding(login_id=None):
                 conn.close()
 
     if not label:
-        if login_val == 530316:
-            label = "BG-10K CORE"
-        elif login_val == 649570:
-            label = "BG-25K TITAN"
-        elif login_val == 5059973150:
-            label = "DEMO-25K TITAN"
-        elif login_val == 5055596269:
-            label = "DEMO-10K CORE"
-        elif login_val == 5056986261:
-            label = "DEMO-10K ALT"
+        _default_labels = {
+            530316: "BG-10K CORE",
+            649570: "BG-25K TITAN",
+            117191147: "DEMO-10K CORE",
+            5060420966: "DEMO-25K TITAN",
+        }
+        if login_val in _default_labels:
+            label = _default_labels[login_val]
         elif login_val > 0:
             label = f"MT5 #{login_val}"
         else:
             label = "SMC QUANT"
 
     if capital <= 0:
-        capital = 25000.0 if ("25K" in label.upper() or login_val in (649570, 5059973150)) else 10000.0
+        capital = 25000.0 if ("25K" in label.upper() or login_val in (649570, 5060420966)) else 10000.0
 
     cap_k = f"${capital/1000.0:.0f}K" if capital >= 1000 and abs(capital % 1000) < 1 else f"${capital:,.0f}"
     icon = "💎" if capital >= 20000 else "🔷"
@@ -682,23 +680,14 @@ def ensure_bot_state_for_login(login_id, account_label=None, initial_balance=Non
             LIMIT 1
         """)
         tmpl = cur.fetchone()
-        init_bal = float(initial_balance or (25000.0 if login_val in (649570, 5059973150) else 10000.0))
-        lbl = str(
-            account_label
-            or (
-                "BG-25K TITAN"
-                if login_val == 649570
-                else (
-                    "DEMO-25K TITAN"
-                    if login_val == 5059973150
-                    else (
-                        "BG-10K CORE"
-                        if login_val == 530316
-                        else ("DEMO-10K CORE" if login_val == 5055596269 else f"MT5 #{login_val}")
-                    )
-                )
-            )
-        )
+        _seed_labels = {
+            530316: "BG-10K CORE",
+            649570: "BG-25K TITAN",
+            117191147: "DEMO-10K CORE",
+            5060420966: "DEMO-25K TITAN",
+        }
+        init_bal = float(initial_balance or (25000.0 if login_val in (649570, 5060420966) else 10000.0))
+        lbl = str(account_label or _seed_labels.get(login_val, f"MT5 #{login_val}"))
         if tmpl:
             cur.execute("""
                 INSERT INTO bot_state (

@@ -1,7 +1,7 @@
 # Launch Multiple MT5 Accounts Simultaneously (Isolated Terminals + Isolated Workers)
 # Modes:
 #   -Real : Default dual real accounts (#530316 + #649570)
-#   -Demo : Dual demo accounts (#5056986261 + #5059973150, or custom overrides)
+#   -Demo : Dual demo accounts (#117191147 + #5060420966, or custom overrides)
 #   -All  : Dual real accounts (#530316 + #649570) + all enabled entries in extra_accounts.json
 #   -Add  : Launch ONE additional account (-ExtraLogin) without stopping running bots
 param(
@@ -111,8 +111,8 @@ if ($Mode -eq "Add") {
 }
 
 if ($Mode -eq "Demo") {
-    $EffLogin10K = if ($Login10K) { $Login10K } else { "5056986261" }
-    $EffLogin25K = if ($Login25K) { $Login25K } else { "5059973150" }
+    $EffLogin10K = if ($Login10K) { $Login10K } else { "117191147" }
+    $EffLogin25K = if ($Login25K) { $Login25K } else { "5060420966" }
     $EffLabel10K = if ($Label10K) { $Label10K } else { "DEMO-10K CORE" }
     $EffLabel25K = if ($Label25K) { $Label25K } else { "DEMO-25K TITAN" }
 } else {

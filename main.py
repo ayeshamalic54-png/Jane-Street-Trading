@@ -3449,8 +3449,8 @@ def main():
                     target_login_int = int(target_login_req)
                     _, cur_lbl, cur_cap, _ = get_account_branding(current_login)
                     _, tgt_lbl, tgt_cap, _ = get_account_branding(target_login_int)
-                    is_25k_cur = (float(cur_cap or 10000.0) >= 20000.0) or (current_login in (649570, 5059973150))
-                    is_25k_tgt = (float(tgt_cap or 10000.0) >= 20000.0) or (target_login_int in (649570, 5059973150))
+                    is_25k_cur = (float(cur_cap or 10000.0) >= 20000.0) or (current_login in (649570, 5060420966))
+                    is_25k_tgt = (float(tgt_cap or 10000.0) >= 20000.0) or (target_login_int in (649570, 5060420966))
 
                     if is_25k_cur != is_25k_tgt:
                         logger.warning(

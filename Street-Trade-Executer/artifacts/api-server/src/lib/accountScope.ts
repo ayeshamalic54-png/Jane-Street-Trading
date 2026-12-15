@@ -38,18 +38,14 @@ export async function resolveScopedBotState(requestedLogin?: number | null) {
       .where(eq(mt5AccountsTable.login, requestedLogin))
       .limit(1);
     if (accRows[0]) {
-      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? ([649570, 5059973150].includes(requestedLogin) ? 25000 : 10000));
-      const lbl =
-        accRows[0].accountLabel ||
-        (requestedLogin === 649570
-          ? "BG-25K TITAN"
-          : requestedLogin === 5059973150
-          ? "DEMO-25K TITAN"
-          : requestedLogin === 530316
-          ? "BG-10K CORE"
-          : requestedLogin === 5055596269
-          ? "DEMO-10K CORE"
-          : `MT5 #${requestedLogin}`);
+      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? ([649570, 5060420966].includes(requestedLogin) ? 25000 : 10000));
+      const defaultLabels: Record<number, string> = {
+        649570: "BG-25K TITAN",
+        5060420966: "DEMO-25K TITAN",
+        530316: "BG-10K CORE",
+        117191147: "DEMO-10K CORE",
+      };
+      const lbl = accRows[0].accountLabel || defaultLabels[requestedLogin] || `MT5 #${requestedLogin}`;
       await db.execute(sql`
         INSERT INTO bot_state (
           mt5_login, account_label, active_pair, system_status,
@@ -109,20 +105,20 @@ export async function getAccountBrandingMeta(effectiveLogin: number, botState?: 
       }).from(mt5AccountsTable).where(eq(mt5AccountsTable.login, effectiveLogin)).limit(1)
     : [];
   const acc = accRows[0];
+  const defaultLabels: Record<number, string> = {
+    649570: "BG-25K TITAN",
+    5060420966: "DEMO-25K TITAN",
+    530316: "BG-10K CORE",
+    117191147: "DEMO-10K CORE",
+  };
   const label =
     acc?.accountLabel ||
     botState?.accountLabel ||
-    (effectiveLogin === 649570
-      ? "BG-25K TITAN"
-      : effectiveLogin === 5059973150
-      ? "DEMO-25K TITAN"
-      : effectiveLogin === 530316
-      ? "BG-10K CORE"
-      : effectiveLogin === 5055596269
-      ? "DEMO-10K CORE"
-      : acc?.accountName || `MT5 #${effectiveLogin}`);
+    defaultLabels[effectiveLogin] ||
+    acc?.accountName ||
+    `MT5 #${effectiveLogin}`;
   const capitalUsd = Number(
-    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? ([649570, 5059973150].includes(effectiveLogin) ? 25000 : 10000)
+    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? ([649570, 5060420966].includes(effectiveLogin) ? 25000 : 10000)
   ) || 10000;
   const scale = Number((capitalUsd / 10000).toFixed(4));
   return {
@@ -161,10 +157,9 @@ export async function listManagedAccountsSummary() {
       CASE
         WHEN ma.login = 530316 THEN 0
         WHEN ma.login = 649570 THEN 1
-        WHEN ma.login = 5055596269 THEN 2
-        WHEN ma.login = 5059973150 THEN 3
-        WHEN ma.login = 5056986261 THEN 4
-        ELSE 5
+        WHEN ma.login = 117191147 THEN 2
+        WHEN ma.login = 5060420966 THEN 3
+        ELSE 4
       END,
       ma.is_active DESC,
       ma.updated_at DESC

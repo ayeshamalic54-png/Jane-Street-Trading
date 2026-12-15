@@ -444,7 +444,7 @@ router.post("/mt5/accounts", async (req, res) => {
     }
     const loginNum = Number(login);
     const labelStr = String(accountLabel || accountName || `MT5 #${loginNum}`);
-    const capNum = Number(capitalUsd || ([649570, 5059973150].includes(loginNum) ? 25000 : 10000));
+    const capNum = Number(capitalUsd || ([649570, 5060420966].includes(loginNum) ? 25000 : 10000));
     await db.execute(sql`
       INSERT INTO mt5_accounts (login, server, password, account_name, account_type, account_label, capital_usd, is_active, updated_at)
       VALUES (${loginNum}, ${String(server)}, ${String(password || "")}, ${String(accountName || labelStr)}, ${String(accountType || "REAL")}, ${labelStr}, ${capNum}, TRUE, NOW())
@@ -476,14 +476,14 @@ router.post("/mt5/switch", async (req, res) => {
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
 
     if (switchTerminal) {
-      const is25kTier = brandMeta.capitalUsd >= 20000 || targetLogin === 649570 || targetLogin === 5059973150;
+      const is25kTier = brandMeta.capitalUsd >= 20000 || targetLogin === 649570 || targetLogin === 5060420966;
       const tierRows = is25kTier
         ? await db.execute(sql`
             SELECT bs.mt5_login
             FROM bot_state bs
             LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
             WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) >= 20000
-               OR bs.mt5_login IN (649570, 5059973150)
+               OR bs.mt5_login IN (649570, 5060420966)
             ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
             LIMIT 1
           `)
@@ -492,7 +492,7 @@ router.post("/mt5/switch", async (req, res) => {
             FROM bot_state bs
             LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
             WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) < 20000
-              AND bs.mt5_login NOT IN (649570, 5059973150)
+              AND bs.mt5_login NOT IN (649570, 5060420966)
             ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
             LIMIT 1
           `);
