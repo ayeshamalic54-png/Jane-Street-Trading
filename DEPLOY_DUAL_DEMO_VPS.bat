@@ -9,8 +9,8 @@ echo   Demo 2: #5060420966 (DEMO-25K TITAN) - $25K / $130 MaxRisk
 echo ========================================================
 echo.
 
-echo [1/3] Stopping previous Python bot processes...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*main.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+echo [1/3] Stopping previous Python bot processes gracefully...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop_bots_gracefully.ps1"
 
 echo [2/3] Pulling latest code from GitHub (origin/main)...
 git checkout -- shared_config.json >nul 2>nul
@@ -26,5 +26,27 @@ echo.
 echo ========================================================
 echo   DONE! BOTH 10K Demo and 25K Demo windows launched!
 echo   - Make sure "Algo Trading" button is GREEN (ON) in both MT5 windows!
+echo.
+echo   [BOT CONTROL] Keep this window open while bots are running.
+echo   Press any key to GRACEFULLY STOP bots and open terminal for git pull!
 echo ========================================================
 pause
+
+echo.
+echo Gracefully stopping running bots...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop_bots_gracefully.ps1" -CheckStayOpen
+if "%ERRORLEVEL%"=="42" (
+    echo.
+    echo ========================================================
+    echo   BOTS STOPPED GRACEFULLY! Terminal ready for commands:
+    echo     git pull origin main
+    echo     DEPLOY_DUAL_DEMO_VPS.bat
+    echo ========================================================
+    endlocal
+    cmd /k cd /d "%~dp0"
+) else (
+    echo.
+    echo ========================================================
+    echo   BOTS STOPPED GRACEFULLY! Ready for: git pull origin main
+    echo ========================================================
+)

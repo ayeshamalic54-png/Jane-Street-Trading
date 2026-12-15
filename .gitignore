@@ -4,3 +4,4 @@ __pycache__/
 .env
 extra_accounts.json
 shared_config_*.json
+.stop_all_bots

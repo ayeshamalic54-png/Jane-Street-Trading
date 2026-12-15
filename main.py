@@ -226,6 +226,45 @@ def _apply_account_switch_logging_and_title(old_login: int, new_login: int, new_
         except Exception:
             pass
 
+
+_STOP_SIGNAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".stop_all_bots")
+
+
+def _check_graceful_stop_signal() -> None:
+    """Raise KeyboardInterrupt when VPS launcher writes the graceful-stop sentinel."""
+    if os.path.exists(_STOP_SIGNAL_FILE):
+        logger.info("🛑 [GRACEFUL STOP SIGNAL] Stop requested by VPS launcher.")
+        raise KeyboardInterrupt()
+
+
+def _interruptible_sleep(seconds: float) -> None:
+    """Sleep in short slices so the worker stops within ~0.5s on graceful shutdown."""
+    remaining = max(0.0, float(seconds))
+    while remaining > 0.0:
+        _check_graceful_stop_signal()
+        step = min(0.5, remaining)
+        time.sleep(step)
+        remaining -= step
+
+
+def _mark_worker_stopped_in_db() -> None:
+    """Best-effort DB offline update so Dashboard reflects graceful stop immediately."""
+    try:
+        active_login = resolve_active_login()
+        conn_stop = get_connection()
+        cur_stop = conn_stop.cursor()
+        if active_login > 0:
+            cur_stop.execute(
+                "UPDATE bot_state SET system_status = 'BOT STOPPED (Graceful)', "
+                "last_heartbeat = NULL, updated_at = CURRENT_TIMESTAMP WHERE mt5_login = %s",
+                (active_login,),
+            )
+        conn_stop.commit()
+        cur_stop.close()
+        conn_stop.close()
+    except Exception:
+        pass
+
 # ==============================================================================
 # GLOBAL STATE & PERSISTENCE
 # ==============================================================================
@@ -3337,6 +3376,9 @@ def main():
     def heartbeat_worker():
         import threading
         while True:
+            if os.path.exists(_STOP_SIGNAL_FILE):
+                time.sleep(0.5)
+                continue
             try:
                 hb_login = resolve_active_login()
                 conn = get_connection()
@@ -3445,6 +3487,7 @@ def main():
 
     peak_floating_profit = 0.0
     while True:
+        _check_graceful_stop_signal()
         try:
             if not ensure_mt5_connected():
                 time.sleep(5)
@@ -3836,7 +3879,7 @@ def main():
                     trades_today=get_trades_count_today(),
                     sl_pips=SL_PIPS,
                 )
-                time.sleep(10)
+                _interruptible_sleep(10)
                 continue
 
             # ── 2-STAGE NEWS GUARD EVALUATION ──
@@ -3861,7 +3904,7 @@ def main():
                     pass
                 if win_rate_loop_counter % 20 == 0:
                     logger.info(f"⏸️ [ENGINE STOPPED #{current_login}] Trading bot is in Standby mode via Dashboard Toggle. No market scans or trades will be executed.")
-                time.sleep(3)
+                _interruptible_sleep(3)
                 continue
             else:
                 try:
@@ -4074,6 +4117,7 @@ def main():
 
 
             for s_a, s_b in pairs_to_scan:
+                _check_graceful_stop_signal()
                 pk = f"{s_a}/{s_b}"
                 cat_a = get_symbol_category(s_a)
                 cat_b = get_symbol_category(s_b)
@@ -5145,7 +5189,7 @@ def main():
                 last_disk_clean_ts = time.monotonic()
                 cleanup_vps_disk_bloat(retention_days=2)
 
-        time.sleep(LOOP_INTERVAL)
+        _interruptible_sleep(LOOP_INTERVAL)
 
 
 if __name__ == "__main__":
@@ -5153,6 +5197,7 @@ if __name__ == "__main__":
         main()
     except (KeyboardInterrupt, SystemExit):
         logger.info("Stopping bot gracefully...")
+        _mark_worker_stopped_in_db()
     finally:
         try:
             shutdown_mt5()

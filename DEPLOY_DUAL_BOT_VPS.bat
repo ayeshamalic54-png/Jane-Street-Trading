@@ -11,8 +11,8 @@ echo   Account 2: #649570 (BG-25K TITAN) - $25K / $130 MaxRisk
 echo ========================================================
 echo.
 
-echo [1/4] Stopping old single-account Python bot processes...
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*main.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+echo [1/4] Stopping old Python bot processes gracefully...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop_bots_gracefully.ps1"
 
 echo [2/4] Pulling latest code from GitHub (origin/main)...
 git checkout -- shared_config.json >nul 2>nul
@@ -27,7 +27,7 @@ if %errorlevel%==0 (
     call pm2 restart all
 ) else (
     echo Checking local Node server processes...
-    powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*index.mjs*' } | Select-Object ProcessId"
+    powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\" | Where-Object { $_.CommandLine -like '*index.mjs*' } | Select-Object ProcessId"
 )
 
 echo [4/4] Setting up portable MT5 terminals and starting bots (Mode: %LAUNCH_MODE%)...
@@ -38,5 +38,27 @@ echo ========================================================
 echo   DONE! Check BOTH PowerShell windows + BOTH MT5 windows:
 echo   - Make sure "Algo Trading" button is GREEN (ON) in both MT5 windows!
 echo   - Dashboard: Switch freely between BG-10K CORE and BG-25K TITAN!
+echo.
+echo   [BOT CONTROL] Keep this window open while bots are running.
+echo   Press any key to GRACEFULLY STOP bots and open terminal for git pull!
 echo ========================================================
 pause
+
+echo.
+echo Gracefully stopping running bots...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop_bots_gracefully.ps1" -CheckStayOpen
+if "%ERRORLEVEL%"=="42" (
+    echo.
+    echo ========================================================
+    echo   BOTS STOPPED GRACEFULLY! Terminal ready for commands:
+    echo     git pull origin main
+    echo     DEPLOY_DUAL_BOT_VPS.bat
+    echo ========================================================
+    endlocal
+    cmd /k cd /d "%~dp0"
+) else (
+    echo.
+    echo ========================================================
+    echo   BOTS STOPPED GRACEFULLY! Ready for: git pull origin main
+    echo ========================================================
+)
