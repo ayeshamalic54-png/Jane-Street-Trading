@@ -43,6 +43,33 @@ def _get_raw_mt5_initialize():
     return cur
 
 
+def _is_portable_terminal_path(terminal_path: str) -> bool:
+    """Dedicated per-account MT5 directories run with /portable and require portable=True in Python IPC."""
+    if not terminal_path:
+        return False
+    env_flag = os.getenv("BOT_MT5_PORTABLE", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
+        return False
+    default_terminal = os.path.normcase(os.path.abspath(r"C:\Program Files\MetaTrader 5\terminal64.exe"))
+    return os.path.normcase(os.path.abspath(terminal_path)) != default_terminal
+
+
+def _call_mt5_init(raw_init, terminal_path, login=None, password=None, server=None, timeout=60000):
+    """Calls MetaTrader5.initialize with portable=True automatically when using a custom MT5 directory."""
+    if not terminal_path:
+        return bool(raw_init())
+    kwargs = {"path": terminal_path, "timeout": timeout}
+    if _is_portable_terminal_path(terminal_path):
+        kwargs["portable"] = True
+    if login and password and server:
+        kwargs["login"] = int(login)
+        kwargs["password"] = password
+        kwargs["server"] = server
+    return bool(raw_init(**kwargs))
+
+
 def _install_mt5_initialize_pin():
     """Ensures any bare mt5.initialize() call stays bound to this worker's pinned terminal."""
     cur = mt5.initialize
@@ -97,18 +124,14 @@ def ensure_mt5_connected():
 
     ok = False
     try:
-        if pinned_path and pinned_login and pinned_password and pinned_server:
-            ok = bool(raw_init(
-                path=pinned_path,
-                login=pinned_login,
-                password=pinned_password,
-                server=pinned_server,
-                timeout=60000,
-            ))
-        elif pinned_path:
-            ok = bool(raw_init(path=pinned_path, timeout=60000))
-        else:
-            ok = bool(raw_init())
+        ok = _call_mt5_init(
+            raw_init,
+            pinned_path,
+            login=pinned_login if (pinned_path and pinned_login and pinned_password and pinned_server) else None,
+            password=pinned_password,
+            server=pinned_server,
+            timeout=60000,
+        )
     except Exception as e:
         logger.error(f"ensure_mt5_connected() exception: {e}")
         return False
@@ -235,15 +258,16 @@ def initialize_mt5(login_override=None, password_override=None, server_override=
     _install_mt5_initialize_pin()
 
     raw_init = _get_raw_mt5_initialize()
+    is_portable = _is_portable_terminal_path(terminal_path)
     if login_int and password and server:
-        logger.info(f"Attempting programmatic login to Server: {server} Account: {login_int}...")
-        if not raw_init(path=terminal_path, login=login_int, password=password, server=server, timeout=60000):
+        logger.info(f"Attempting programmatic login to Server: {server} Account: {login_int} (portable={is_portable})...")
+        if not _call_mt5_init(raw_init, terminal_path, login=login_int, password=password, server=server, timeout=60000):
             logger.error(f"MT5 initialization and login failed for {login_int}. Error code: {mt5.last_error()}")
             sys.exit(1)
         logger.info(f"Programmatic login successful for MT5 #{login_int}!")
     else:
-        logger.info(f"Initializing MT5 using running terminal instance at {terminal_path}")
-        if not raw_init(path=terminal_path, timeout=60000):
+        logger.info(f"Initializing MT5 using running terminal instance at {terminal_path} (portable={is_portable})")
+        if not _call_mt5_init(raw_init, terminal_path, timeout=60000):
             logger.error(f"MT5 initialization failed. Error code: {mt5.last_error()}")
             sys.exit(1)
 

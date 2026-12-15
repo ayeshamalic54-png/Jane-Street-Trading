@@ -47,16 +47,20 @@ function Ensure-PortableTerminal {
 
     $portCfgDir = Join-Path $TargetDir "config"
     $dstServers = Join-Path $portCfgDir "servers.dat"
-    if ((Test-Path $targetExe) -and (-not (Test-Path $dstServers))) {
-        $srcServers = Get-ChildItem (Join-Path $env:APPDATA "MetaQuotes\Terminal") -Recurse -Filter "servers.dat" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $srcServers) {
-            $baseServers = Join-Path $srcDir "Config\servers.dat"
-            if (Test-Path $baseServers) { $srcServers = Get-Item $baseServers }
-        }
-        if ($srcServers) {
-            New-Item -ItemType Directory -Force -Path $portCfgDir | Out-Null
-            Copy-Item $srcServers.FullName $dstServers -Force
-            Write-Host "Copied broker servers.dat into $portCfgDir" -ForegroundColor DarkGray
+    if (Test-Path $targetExe) {
+        $candidates = @()
+        $candidates += Get-ChildItem (Join-Path $env:APPDATA "MetaQuotes\Terminal") -Recurse -Filter "servers.dat" -ErrorAction SilentlyContinue
+        $baseServers = Join-Path $srcDir "Config\servers.dat"
+        if (Test-Path $baseServers) { $candidates += Get-Item $baseServers }
+        $bestServers = $candidates | Sort-Object Length, LastWriteTimeUtc -Descending | Select-Object -First 1
+        if ($bestServers) {
+            $dstInfo = if (Test-Path $dstServers) { Get-Item $dstServers } else { $null }
+            $needsCopy = (-not $dstInfo) -or ($bestServers.Length -gt $dstInfo.Length) -or ($bestServers.LastWriteTimeUtc -gt $dstInfo.LastWriteTimeUtc)
+            if ($needsCopy) {
+                New-Item -ItemType Directory -Force -Path $portCfgDir | Out-Null
+                Copy-Item $bestServers.FullName $dstServers -Force
+                Write-Host "Synced broker servers.dat ($($bestServers.Length) bytes) into $portCfgDir" -ForegroundColor DarkGray
+            }
         }
     }
     return $targetExe
