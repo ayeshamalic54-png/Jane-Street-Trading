@@ -177,6 +177,55 @@ if not logger.handlers:
     fh.setFormatter(formatter)
     logger.addHandler(fh)
 
+
+def _apply_account_switch_logging_and_title(old_login: int, new_login: int, new_label: str, new_server: str, equity_val: float, capital_val: float) -> None:
+    """Update VPS console window title, RotatingFileHandler log target, and CONFIG_PATH on terminal switch."""
+    global CONFIG_PATH
+    banner_line = "=" * 72
+    logger.info(banner_line)
+    logger.info(
+        f"🔄 [ACCOUNT SWITCH SUCCESS] #{old_login} -> #{new_login} "
+        f"({new_label} | {new_server} | Equity: ${equity_val:,.2f} | Capital: ${capital_val:,.0f})"
+    )
+    logger.info(banner_line)
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    CONFIG_PATH = os.path.join(base_dir, f"shared_config_{new_login}.json")
+    new_log_path = os.path.join(base_dir, f"trading_system_{new_login}.log")
+
+    try:
+        fmt = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+        for h in list(logger.handlers):
+            if isinstance(h, RotatingFileHandler):
+                if os.path.normcase(os.path.abspath(getattr(h, "baseFilename", ""))) != os.path.normcase(os.path.abspath(new_log_path)):
+                    logger.removeHandler(h)
+                    h.close()
+        has_new_fh = any(
+            isinstance(h, RotatingFileHandler)
+            and os.path.normcase(os.path.abspath(getattr(h, "baseFilename", ""))) == os.path.normcase(os.path.abspath(new_log_path))
+            for h in logger.handlers
+        )
+        if not has_new_fh:
+            _trim_oversized_log(new_log_path)
+            new_fh = RotatingFileHandler(new_log_path, maxBytes=10 * 1024 * 1024, backupCount=2, encoding='utf-8')
+            new_fh.setLevel(logging.INFO)
+            new_fh.setFormatter(fmt)
+            logger.addHandler(new_fh)
+            logger.info(banner_line)
+            logger.info(
+                f"✅ [ACTIVE ACCOUNT SWITCHED] Now scanning #{new_login} ({new_label} | {new_server} | Equity: ${equity_val:,.2f})"
+            )
+            logger.info(banner_line)
+    except Exception as ex_log:
+        logger.warning(f"Could not rotate log file handler on switch: {ex_log}")
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(f"{new_label} (#{new_login})")
+        except Exception:
+            pass
+
 # ==============================================================================
 # GLOBAL STATE & PERSISTENCE
 # ==============================================================================
@@ -3489,13 +3538,50 @@ def main():
                                 login_ok = mt5.login(login=target_login_int)
 
                             acc_chk = mt5.account_info() if login_ok else None
+                            if not (login_ok and acc_chk and int(acc_chk.login) == target_login_int):
+                                logger.warning(
+                                    f"⚠️ Direct mt5.login() returned {mt5.last_error()} for #{target_login_int}; "
+                                    f"retrying with portable-aware MT5 terminal re-init..."
+                                )
+                                import data_ingestion
+                                shutdown_mt5()
+                                pinned_path = data_ingestion._PINNED_MT5_CFG.get("path") or os.getenv("BOT_MT5_TERMINAL_PATH")
+                                raw_init = data_ingestion._get_raw_mt5_initialize()
+                                login_ok = data_ingestion._call_mt5_init(
+                                    raw_init,
+                                    pinned_path,
+                                    login=target_login_int if (t_pwd and t_server) else None,
+                                    password=t_pwd or None,
+                                    server=t_server or None,
+                                    timeout=60000,
+                                )
+                                acc_chk = mt5.account_info() if login_ok else None
+
                             if login_ok and acc_chk and int(acc_chk.login) == target_login_int:
+                                # Immediately mark previous login offline in DB so dashboard & Switch button update at once
+                                try:
+                                    conn_off = get_connection()
+                                    cur_off = conn_off.cursor()
+                                    cur_off.execute(
+                                        "UPDATE bot_state SET system_status = 'SWITCHED OUT (Offline)', last_heartbeat = NULL, target_login = NULL WHERE mt5_login = %s",
+                                        (current_login,),
+                                    )
+                                    conn_off.commit()
+                                    cur_off.close()
+                                    conn_off.close()
+                                except Exception:
+                                    pass
+
                                 rebind_pinned_login(target_login_int, new_password=t_pwd or None, new_server=t_server or None, new_label=t_label)
                                 set_active_bot_context(target_login_int, t_label)
                                 ensure_bot_state_for_login(target_login_int, account_label=t_label, initial_balance=t_cap)
                                 clear_target_mt5_login(current_login)
                                 clear_target_mt5_login(target_login_int)
-                                logger.info(f"✅ [ACCOUNT SWITCH SUCCESS] Switched this terminal cleanly to MT5 #{target_login_int} ({t_server})!")
+                                _apply_account_switch_logging_and_title(
+                                    current_login, target_login_int, t_label, t_server, float(acc_chk.equity), t_cap
+                                )
+                                db_config_counter = 0
+                                last_processed_pair = ""
                                 time.sleep(2)
                                 continue
                             else:
@@ -5014,8 +5100,9 @@ def main():
             indices_log_str = "ENABLED 🟢" if INDICES_ENABLED else "DISABLED 🔴"
             scanned_pool_str = ", ".join(f"{a}/{b}" for a, b in pairs_to_scan)
             filter_log_str = f"[{', '.join(sorted(ENABLED_SYMBOLS_FILTER))}]" if ENABLED_SYMBOLS_FILTER is not None else "ALL CATEGORY ASSETS"
+            _scan_banner = get_account_branding(current_login)[3]
             logger.info(
-                f"📊 [LIVE SCAN DETAIL] Focus: {S_A}/{S_B} | Pool: [{scanned_pool_str}] | Filter: {filter_log_str} | Engine: Pure SMC/ICT Active 🟢 "
+                f"📊 [LIVE SCAN DETAIL] {_scan_banner} | Focus: {S_A}/{S_B} | Pool: [{scanned_pool_str}] | Filter: {filter_log_str} | Engine: Pure SMC/ICT Active 🟢 "
                 f"| Forex: {forex_log_str} | Metals: {metals_log_str} | Indices: {indices_log_str} | Auto-Exec: {auto_exec_str} | Session Guard: {sess_log_str} | M15 Structural Target: 1:1.85+ Target "
             )
 

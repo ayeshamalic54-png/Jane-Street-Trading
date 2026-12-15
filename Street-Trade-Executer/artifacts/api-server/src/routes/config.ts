@@ -477,30 +477,33 @@ router.post("/mt5/switch", async (req, res) => {
 
     if (switchTerminal) {
       const is25kTier = brandMeta.capitalUsd >= 20000 || targetLogin === 649570 || targetLogin === 5060420966;
-      const tierRows = is25kTier
-        ? await db.execute(sql`
-            SELECT bs.mt5_login
-            FROM bot_state bs
-            LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
-            WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) >= 20000
-               OR bs.mt5_login IN (649570, 5060420966)
-            ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
-            LIMIT 1
-          `)
-        : await db.execute(sql`
-            SELECT bs.mt5_login
-            FROM bot_state bs
-            LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
-            WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) < 20000
-              AND bs.mt5_login NOT IN (649570, 5060420966)
-            ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
-            LIMIT 1
-          `);
-      const ownerLogin = Number((tierRows as any).rows?.[0]?.mt5_login ?? effectiveLogin);
-      await db.execute(sql`
-        UPDATE bot_state SET target_login = ${targetLogin}, updated_at = NOW()
-        WHERE mt5_login = ${ownerLogin}
-      `);
+      // Set target_login across every bot_state row in this capital tier so whichever login currently holds
+      // this tier's MT5 terminal picks up the switch within seconds (race-free Real <-> Demo switching).
+      await db.execute(
+        is25kTier
+          ? sql`
+              UPDATE bot_state bs
+              SET target_login = ${targetLogin}, updated_at = NOW()
+              WHERE bs.mt5_login IN (
+                SELECT bs2.mt5_login
+                FROM bot_state bs2
+                LEFT JOIN mt5_accounts ma ON ma.login = bs2.mt5_login
+                WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs2.initial_balance, 0), 10000) >= 20000
+                   OR bs2.mt5_login IN (649570, 5060420966)
+              )
+            `
+          : sql`
+              UPDATE bot_state bs
+              SET target_login = ${targetLogin}, updated_at = NOW()
+              WHERE bs.mt5_login IN (
+                SELECT bs2.mt5_login
+                FROM bot_state bs2
+                LEFT JOIN mt5_accounts ma ON ma.login = bs2.mt5_login
+                WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs2.initial_balance, 0), 10000) < 20000
+                  AND bs2.mt5_login NOT IN (649570, 5060420966)
+              )
+            `
+      );
     }
 
     void broadcastDashboardNow(effectiveLogin);

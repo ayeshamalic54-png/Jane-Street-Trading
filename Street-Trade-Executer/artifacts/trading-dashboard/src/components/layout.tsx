@@ -30,6 +30,20 @@ export function Layout({ children }: LayoutProps) {
     : [];
   const switcherAccounts = quickAccounts.length > 0 ? quickAccounts : accounts.slice(0, 5);
 
+  const isTitanAccount = (acc: any) =>
+    Number(acc.capital_usd || 0) >= 20000 || [649570, 5060420966].includes(Number(acc.login));
+
+  const handleAccountSelect = (acc: any) => {
+    const loginNum = Number(acc.login);
+    const tierIsTitan = isTitanAccount(acc);
+    const hasLiveSameTierPeer = accounts.some(
+      (other) => Number(other.login) !== loginNum && other.is_bot_online && isTitanAccount(other) === tierIsTitan,
+    );
+    // If clicking an offline account (e.g. Demo) while its matching tier Real/Demo bot is LIVE, switch MT5 + view together.
+    const shouldSwitchMt5 = !acc.is_bot_online && hasLiveSameTierPeer;
+    void selectAccount(loginNum, shouldSwitchMt5);
+  };
+
   const navItems = [
     { href: "/", label: "Dashboard", icon: LayoutDashboard },
     { href: "/markets", label: "Markets", icon: TrendingUp },
@@ -66,7 +80,7 @@ export function Layout({ children }: LayoutProps) {
               return (
                 <button
                   key={acc.login}
-                  onClick={() => void selectAccount(Number(acc.login))}
+                  onClick={() => handleAccountSelect(acc)}
                   className={cn(
                     "px-2 py-1 rounded text-[10px] font-mono font-bold border whitespace-nowrap transition-all flex items-center gap-1",
                     isSel
@@ -170,7 +184,8 @@ export function Layout({ children }: LayoutProps) {
                 return (
                   <button
                     key={acc.login}
-                    onClick={() => void selectAccount(Number(acc.login))}
+                    onClick={() => handleAccountSelect(acc)}
+                    title={acc.is_bot_online ? `View #${acc.login}` : `Switch MT5 & View to #${acc.login}`}
                     className={cn(
                       "w-full text-left px-2.5 py-2 rounded-md border transition-all font-mono",
                       isSel
