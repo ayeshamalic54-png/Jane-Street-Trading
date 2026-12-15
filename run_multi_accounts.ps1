@@ -1,12 +1,19 @@
-# Launch Both 10K & 25K Accounts Simultaneously (No Cross-Contamination)
-# Supports -Mode Real (default: #530316 + #649570) or -Mode Demo (#5056986261 + #5059973150) plus custom overrides.
+# Launch Multiple MT5 Accounts Simultaneously (Isolated Terminals + Isolated Workers)
+# Modes:
+#   -Real : Default dual real accounts (#530316 + #649570)
+#   -Demo : Dual demo accounts (#5056986261 + #5059973150, or custom overrides)
+#   -All  : Dual real accounts (#530316 + #649570) + all enabled entries in extra_accounts.json
+#   -Add  : Launch ONE additional account (-ExtraLogin) without stopping running bots
 param(
-    [ValidateSet("Real", "Demo")]
+    [ValidateSet("Real", "Demo", "All", "Add")]
     [string]$Mode = "Real",
     [string]$Login10K = "",
     [string]$Login25K = "",
     [string]$Label10K = "",
-    [string]$Label25K = ""
+    [string]$Label25K = "",
+    [string]$ExtraLogin = "",
+    [string]$ExtraLabel = "",
+    [string]$ExtraTerminalDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +23,88 @@ Set-Location $RepoDir
 $VenvPy = Join-Path $RepoDir ".venv\Scripts\python.exe"
 $VenvAlt = Join-Path $RepoDir "venv\Scripts\python.exe"
 $PyExe = if (Test-Path $VenvPy) { $VenvPy } elseif (Test-Path $VenvAlt) { $VenvAlt } else { "python" }
+$BaseTerm = if ($env:MT5_TERMINAL_10K) { $env:MT5_TERMINAL_10K } elseif ($env:MT5_TERMINAL_530316) { $env:MT5_TERMINAL_530316 } else { "C:\Program Files\MetaTrader 5\terminal64.exe" }
+
+function Ensure-PortableTerminal {
+    param(
+        [string]$SourceExe,
+        [string]$TargetDir
+    )
+    $targetExe = Join-Path $TargetDir "terminal64.exe"
+    $srcDir = Split-Path -Parent $SourceExe
+    if (-not (Test-Path $targetExe)) {
+        if (-not (Test-Path $SourceExe)) {
+            Write-Warning "Base MetaTrader 5 terminal not found at '$SourceExe'."
+            return $null
+        }
+        Write-Host "Creating portable MT5 terminal at $TargetDir ..." -ForegroundColor Yellow
+        New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        robocopy $srcDir $TargetDir /E /XD Logs logs Tester Sounds /XF uninstall.exe MetaEditor64.exe metatester64.exe /NFL /NDL /NJH /NJS | Out-Null
+        $ErrorActionPreference = $prevEap
+    }
+
+    $portCfgDir = Join-Path $TargetDir "config"
+    $dstServers = Join-Path $portCfgDir "servers.dat"
+    if ((Test-Path $targetExe) -and (-not (Test-Path $dstServers))) {
+        $srcServers = Get-ChildItem (Join-Path $env:APPDATA "MetaQuotes\Terminal") -Recurse -Filter "servers.dat" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $srcServers) {
+            $baseServers = Join-Path $srcDir "Config\servers.dat"
+            if (Test-Path $baseServers) { $srcServers = Get-Item $baseServers }
+        }
+        if ($srcServers) {
+            New-Item -ItemType Directory -Force -Path $portCfgDir | Out-Null
+            Copy-Item $srcServers.FullName $dstServers -Force
+            Write-Host "Copied broker servers.dat into $portCfgDir" -ForegroundColor DarkGray
+        }
+    }
+    return $targetExe
+}
+
+function Start-Mt5BotWorker {
+    param(
+        [string]$Login,
+        [string]$TerminalExe,
+        [string]$Label,
+        [bool]$UsePortable,
+        [string]$PythonExe,
+        [string]$WorkDir
+    )
+    if (-not $Login -or -not (Test-Path $TerminalExe)) {
+        Write-Warning "Skipping worker #$Login ($Label): terminal not found at '$TerminalExe'."
+        return
+    }
+    $termDir = Split-Path -Parent $TerminalExe
+    $running = Get-Process terminal64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $TerminalExe }
+    if (-not $running) {
+        if ($UsePortable) {
+            Write-Host "Opening portable MT5 terminal ($TerminalExe /portable)..." -ForegroundColor Green
+            Start-Process -FilePath $TerminalExe -ArgumentList "/portable" -WorkingDirectory $termDir
+            Start-Sleep -Seconds 6
+        } else {
+            Write-Host "Opening base MT5 terminal ($TerminalExe)..." -ForegroundColor Cyan
+            Start-Process -FilePath $TerminalExe -WorkingDirectory $termDir
+            Start-Sleep -Seconds 4
+        }
+    }
+    Write-Host "Starting Worker: $Label (#$Login) -> $TerminalExe" -ForegroundColor Cyan
+    $cmd = "`$host.UI.RawUI.WindowTitle = '$Label (#$Login)'; Set-Location '$WorkDir'; & '$PythonExe' main.py --login $Login --terminal '$TerminalExe' --label '$Label'"
+    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-NoExit", "-Command", $cmd) -WorkingDirectory $WorkDir
+}
+
+Write-Host "Using Python: $PyExe | Mode: $Mode" -ForegroundColor DarkGray
+
+if ($Mode -eq "Add") {
+    if (-not $ExtraLogin) { throw "Provide -ExtraLogin when running in Add mode." }
+    $effLabel = if ($ExtraLabel) { $ExtraLabel } else { "MT5 #$ExtraLogin" }
+    $effDir = if ($ExtraTerminalDir) { $ExtraTerminalDir } else { "C:\MT5_Accounts\MT5_$ExtraLogin" }
+    $extraExe = Ensure-PortableTerminal -SourceExe $BaseTerm -TargetDir $effDir
+    if ($extraExe) {
+        Start-Mt5BotWorker -Login $ExtraLogin -TerminalExe $extraExe -Label $effLabel -UsePortable $true -PythonExe $PyExe -WorkDir $RepoDir
+    }
+    exit 0
+}
 
 if ($Mode -eq "Demo") {
     $EffLogin10K = if ($Login10K) { $Login10K } else { "5056986261" }
@@ -29,67 +118,34 @@ if ($Mode -eq "Demo") {
     $EffLabel25K = if ($Label25K) { $Label25K } else { "BG-25K TITAN" }
 }
 
-$Term10K = if ($env:MT5_TERMINAL_10K) { $env:MT5_TERMINAL_10K } elseif ($env:MT5_TERMINAL_530316) { $env:MT5_TERMINAL_530316 } else { "C:\Program Files\MetaTrader 5\terminal64.exe" }
 $Term25KDir = "C:\MT5_25K_Guardian"
-$Term25K = if ($env:MT5_TERMINAL_25K) { $env:MT5_TERMINAL_25K } elseif ($env:MT5_TERMINAL_649570) { $env:MT5_TERMINAL_649570 } else { Join-Path $Term25KDir "terminal64.exe" }
+$Term25K = if ($env:MT5_TERMINAL_25K) { $env:MT5_TERMINAL_25K } elseif ($env:MT5_TERMINAL_649570) { $env:MT5_TERMINAL_649570 } else { Ensure-PortableTerminal -SourceExe $BaseTerm -TargetDir $Term25KDir }
 
-Write-Host "Using Python: $PyExe | Mode: $Mode" -ForegroundColor DarkGray
-
-# Auto-create 2nd portable MT5 copy if missing
-if (-not (Test-Path $Term25K)) {
-    $SrcDir = Split-Path -Parent $Term10K
-    if (Test-Path $Term10K) {
-        Write-Host "Creating 2nd portable MT5 terminal at $Term25KDir ..." -ForegroundColor Yellow
-        New-Item -ItemType Directory -Force -Path $Term25KDir | Out-Null
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        robocopy $SrcDir $Term25KDir /E /XD Logs logs Tester /NFL /NDL /NJH /NJS | Out-Null
-        $ErrorActionPreference = $prevEap
-    }
-}
-
-# Ensure broker server config (servers.dat) exists inside C:\MT5_25K_Guardian\config
-$PortCfgDir = Join-Path $Term25KDir "config"
-if ((Test-Path $Term25K) -and (-not (Test-Path (Join-Path $PortCfgDir "servers.dat")))) {
-    $SrcServers = Get-ChildItem (Join-Path $env:APPDATA "MetaQuotes\Terminal") -Recurse -Filter "servers.dat" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($SrcServers) {
-        New-Item -ItemType Directory -Force -Path $PortCfgDir | Out-Null
-        Copy-Item $SrcServers.FullName (Join-Path $PortCfgDir "servers.dat") -Force
-        Write-Host "Copied broker servers.dat into $PortCfgDir" -ForegroundColor DarkGray
-    }
-}
-
-# Ensure 1st MT5 terminal is open
-if (Test-Path $Term10K) {
-    $running10 = Get-Process terminal64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Term10K }
-    if (-not $running10) {
-        Write-Host "Opening 1st MT5 terminal ($Term10K)..." -ForegroundColor Cyan
-        Start-Process -FilePath $Term10K -WorkingDirectory (Split-Path -Parent $Term10K)
-        Start-Sleep -Seconds 4
-    }
-}
-
-# Launch 2nd portable MT5 terminal if not running
-if (Test-Path $Term25K) {
-    $running25 = Get-Process terminal64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Term25K }
-    if (-not $running25) {
-        Write-Host "Opening 2nd portable MT5 terminal ($Term25K /portable)..." -ForegroundColor Green
-        Start-Process -FilePath $Term25K -ArgumentList "/portable" -WorkingDirectory $Term25KDir
-        Start-Sleep -Seconds 6
-    }
-}
-
-Write-Host "Starting Worker 1: $EffLabel10K (#$EffLogin10K) -> $Term10K" -ForegroundColor Cyan
-$Cmd10K = "`$host.UI.RawUI.WindowTitle = '$EffLabel10K (#$EffLogin10K)'; Set-Location '$RepoDir'; & '$PyExe' main.py --login $EffLogin10K --terminal '$Term10K' --label '$EffLabel10K'"
-Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-NoExit", "-Command", $Cmd10K) -WorkingDirectory $RepoDir
-
-# Stagger Worker 2 launch slightly to eliminate simultaneous Postgres startup DDL contention
+Start-Mt5BotWorker -Login $EffLogin10K -TerminalExe $BaseTerm -Label $EffLabel10K -UsePortable $false -PythonExe $PyExe -WorkDir $RepoDir
 Start-Sleep -Seconds 3
+if ($Term25K) {
+    Start-Mt5BotWorker -Login $EffLogin25K -TerminalExe $Term25K -Label $EffLabel25K -UsePortable $true -PythonExe $PyExe -WorkDir $RepoDir
+}
 
-if (Test-Path $Term25K) {
-    Write-Host "Starting Worker 2: $EffLabel25K (#$EffLogin25K) -> $Term25K" -ForegroundColor Green
-    $Cmd25K = "`$host.UI.RawUI.WindowTitle = '$EffLabel25K (#$EffLogin25K)'; Set-Location '$RepoDir'; & '$PyExe' main.py --login $EffLogin25K --terminal '$Term25K' --label '$EffLabel25K'"
-    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-NoExit", "-Command", $Cmd25K) -WorkingDirectory $RepoDir
-} else {
-    Write-Warning "2nd portable MT5 terminal not found at '$Term25K'."
+if ($Mode -eq "All") {
+    $rosterPath = Join-Path $RepoDir "extra_accounts.json"
+    if (Test-Path $rosterPath) {
+        $rawRoster = (Get-Content $rosterPath -Raw)
+        if ($rawRoster -and $rawRoster.Trim()) {
+            $extras = $rawRoster | ConvertFrom-Json
+            if ($extras -isnot [System.Array]) { $extras = @($extras) }
+            foreach ($acct in $extras) {
+                if ($null -eq $acct -or $acct.enabled -eq $false) { continue }
+                $xLogin = [string]$acct.login
+                if (-not $xLogin -or $xLogin -eq $EffLogin10K -or $xLogin -eq $EffLogin25K) { continue }
+                $xLabel = if ($acct.label) { [string]$acct.label } else { "MT5 #$xLogin" }
+                $xDir = if ($acct.terminal_dir) { [string]$acct.terminal_dir } else { "C:\MT5_Accounts\MT5_$xLogin" }
+                $xExe = Ensure-PortableTerminal -SourceExe $BaseTerm -TargetDir $xDir
+                if ($xExe) {
+                    Start-Sleep -Seconds 3
+                    Start-Mt5BotWorker -Login $xLogin -TerminalExe $xExe -Label $xLabel -UsePortable $true -PythonExe $PyExe -WorkDir $RepoDir
+                }
+            }
+        }
+    }
 }

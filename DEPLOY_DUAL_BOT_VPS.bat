@@ -1,9 +1,11 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "LAUNCH_MODE=%~1"
+if "%LAUNCH_MODE%"=="" set "LAUNCH_MODE=All"
 
 echo ========================================================
-echo   JANE STREET DUAL-ACCOUNT VPS DEPLOY + LAUNCHER
+echo   JANE STREET MULTI-ACCOUNT VPS DEPLOY + LAUNCHER (%LAUNCH_MODE%)
 echo   Account 1: #530316 (BG-10K CORE)  - $10K / $52 MaxRisk
 echo   Account 2: #649570 (BG-25K TITAN) - $25K / $130 MaxRisk
 echo ========================================================
@@ -28,8 +30,8 @@ if %errorlevel%==0 (
     powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*index.mjs*' } | Select-Object ProcessId"
 )
 
-echo [4/4] Setting up 2nd MT5 terminal (if needed) and starting BOTH LIVE REAL bots...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1" -Mode Real
+echo [4/4] Setting up portable MT5 terminals and starting bots (Mode: %LAUNCH_MODE%)...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run_multi_accounts.ps1" -Mode "%LAUNCH_MODE%"
 
 echo.
 echo ========================================================

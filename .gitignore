@@ -2,3 +2,5 @@
 __pycache__/
 *.log
 .env
+extra_accounts.json
+shared_config_*.json
