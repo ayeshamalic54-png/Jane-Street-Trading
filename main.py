@@ -37,7 +37,7 @@ import tempfile
 import requests
 
 from math_models import KalmanFilterRegression, calculate_obi, test_cointegration, is_turning_point_confirmed
-from data_ingestion import initialize_mt5, ensure_mt5_connected, rebind_pinned_login, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol
+from data_ingestion import initialize_mt5, ensure_mt5_connected, rebind_pinned_login, check_and_subscribe_symbol, get_live_ticks, get_market_book, shutdown_mt5, get_rates_df, resolve_broker_symbol, mt5_lifecycle_pause, mt5_ipc_guard, is_mt5_lifecycle_paused, install_mt5_thread_safety
 from risk_safeguards import (
     check_drawdown_limit, calculate_lots, is_spread_valid, get_trades_count_today,
     get_broker_today_date, MAX_DAILY_TRADES, invalidate_trades_cache, round_volume,
@@ -264,6 +264,135 @@ def _mark_worker_stopped_in_db() -> None:
         conn_stop.close()
     except Exception:
         pass
+
+
+_LIVE_TICK_TARGETS_LOCK = threading.Lock()
+_LIVE_TICK_TARGETS = {}  # {pair_key: (sym_a_resolved, sym_b_resolved, cat_a, cat_b)}
+
+
+def register_live_tick_target(pair_key: str, sym_a: str, sym_b: str, cat_a: str, cat_b: str) -> None:
+    """Register broker-resolved symbol pair for sub-second dashboard price streaming."""
+    if not pair_key or not sym_a or not sym_b:
+        return
+    with _LIVE_TICK_TARGETS_LOCK:
+        _LIVE_TICK_TARGETS[str(pair_key)] = (str(sym_a), str(sym_b), str(cat_a), str(cat_b))
+
+
+def prune_live_tick_targets(active_pairs) -> None:
+    """Drop pairs disabled by category or per-instrument filters from live tick streaming."""
+    allowed = {f"{a}/{b}" for a, b in (active_pairs or [])}
+    with _LIVE_TICK_TARGETS_LOCK:
+        stale = [pk for pk in _LIVE_TICK_TARGETS if pk not in allowed]
+        for pk in stale:
+            del _LIVE_TICK_TARGETS[pk]
+
+
+def collect_mt5_live_ticks(expected_login: int, targets: dict) -> dict:
+    """Fetch current MT5 mid prices for active non-crypto pairs under the IPC lock."""
+    if not expected_login or expected_login <= 0 or not targets or is_mt5_lifecycle_paused():
+        return {}
+
+    unique_syms = set()
+    for sym_a, sym_b, cat_a, cat_b in targets.values():
+        if sym_a and cat_a != "crypto":
+            unique_syms.add(sym_a)
+        if sym_b and cat_b != "crypto":
+            unique_syms.add(sym_b)
+    if not unique_syms:
+        return {}
+
+    raw_ticks = {}
+    with mt5_ipc_guard():
+        if is_mt5_lifecycle_paused():
+            return {}
+        try:
+            acc = mt5.account_info()
+            if acc is None or int(acc.login) != int(expected_login):
+                return {}
+        except Exception:
+            return {}
+        for sym in unique_syms:
+            try:
+                t = mt5.symbol_info_tick(sym)
+                if t is not None:
+                    raw_ticks[sym] = t
+            except Exception:
+                pass
+
+    prices = {}
+    for pk, (sym_a, sym_b, cat_a, cat_b) in targets.items():
+        if cat_a == "crypto" or cat_b == "crypto":
+            continue
+        ta = raw_ticks.get(sym_a)
+        tb = raw_ticks.get(sym_b)
+        if ta is None or tb is None:
+            continue
+        pa = (float(getattr(ta, "bid", 0.0) or 0.0) + float(getattr(ta, "ask", 0.0) or 0.0)) / 2.0
+        if pa <= 0.0:
+            pa = float(getattr(ta, "last", 0.0) or 0.0)
+        pb = (float(getattr(tb, "bid", 0.0) or 0.0) + float(getattr(tb, "ask", 0.0) or 0.0)) / 2.0
+        if pb <= 0.0:
+            pb = float(getattr(tb, "last", 0.0) or 0.0)
+        if pa > 0.0 and pb > 0.0:
+            prices[pk] = (round(pa, 5), round(pb, 5))
+    return prices
+
+
+def _flush_live_price_ticks(conn, login_id: int, price_rows: dict, last_sent: dict, retry_after: dict, now_ts: float = None) -> int:
+    """Batch-update changed scanned_assets live prices in one roundtrip sorted by symbol_pair."""
+    if conn is None or not login_id or login_id <= 0 or not price_rows:
+        return 0
+    if now_ts is None:
+        now_ts = time.monotonic()
+
+    changed = []
+    for pk in sorted(price_rows.keys()):
+        pa, pb = price_rows[pk]
+        key = (int(login_id), pk)
+        if last_sent.get(key) == (pa, pb):
+            continue
+        if now_ts < retry_after.get(key, 0.0):
+            continue
+        changed.append((pk, pa, pb))
+
+    if not changed:
+        return 0
+
+    values_sql = ", ".join(["(%s::bigint, %s::text, %s::numeric, %s::numeric)"] * len(changed))
+    params = []
+    for pk, pa, pb in changed:
+        params.extend([int(login_id), pk, pa, pb])
+
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            f"""
+            UPDATE scanned_assets AS sa
+            SET price_a = v.pa,
+                price_b = v.pb,
+                updated_at = CURRENT_TIMESTAMP
+            FROM (VALUES {values_sql}) AS v(login_id, pair_key, pa, pb)
+            WHERE sa.mt5_login = v.login_id
+              AND sa.symbol_pair = v.pair_key
+            RETURNING sa.symbol_pair
+            """,
+            params,
+        )
+        updated_pairs = {row[0] for row in (cur.fetchall() or [])}
+        if not getattr(conn, "autocommit", False):
+            conn.commit()
+    finally:
+        cur.close()
+
+    for pk, pa, pb in changed:
+        key = (int(login_id), pk)
+        if pk in updated_pairs:
+            last_sent[key] = (pa, pb)
+            retry_after.pop(key, None)
+        else:
+            retry_after[key] = now_ts + 2.0
+
+    return len(updated_pairs)
 
 # ==============================================================================
 # GLOBAL STATE & PERSISTENCE
@@ -3394,10 +3523,52 @@ def main():
                 pass
             time.sleep(3)
 
+    install_mt5_thread_safety()
     import threading
     h_thread = threading.Thread(target=heartbeat_worker, daemon=True)
     h_thread.start()
     logger.info(f"Background heartbeat thread started for {boot_prof['banner']}.")
+
+    def live_price_ticker_worker():
+        conn_tick = None
+        last_sent_prices = {}
+        retry_after_map = {}
+        while True:
+            if os.path.exists(_STOP_SIGNAL_FILE) or is_mt5_lifecycle_paused():
+                time.sleep(0.25)
+                continue
+            pushed_count = 0
+            try:
+                active_login_now = resolve_active_login()
+                with _LIVE_TICK_TARGETS_LOCK:
+                    targets_snapshot = dict(_LIVE_TICK_TARGETS)
+                if active_login_now > 0 and targets_snapshot:
+                    price_rows = collect_mt5_live_ticks(active_login_now, targets_snapshot)
+                    if price_rows:
+                        if conn_tick is None or getattr(conn_tick, "closed", 0):
+                            conn_tick = get_connection()
+                            conn_tick.autocommit = True
+                        pushed_count = _flush_live_price_ticks(
+                            conn_tick,
+                            active_login_now,
+                            price_rows,
+                            last_sent_prices,
+                            retry_after_map,
+                        )
+            except Exception:
+                if conn_tick is not None:
+                    try:
+                        conn_tick.close()
+                    except Exception:
+                        pass
+                    conn_tick = None
+                time.sleep(1.0)
+                continue
+            time.sleep(0.15 if pushed_count > 0 else 0.25)
+
+    tick_thread = threading.Thread(target=live_price_ticker_worker, daemon=True)
+    tick_thread.start()
+    logger.info(f"Background live price ticker started for {boot_prof['banner']}.")
     
     db_cfg = fetch_db_config(boot_login)
     if db_cfg:
@@ -3571,34 +3742,35 @@ def main():
                             t_label = str(acc_cred[2] or tgt_lbl or f"MT5 #{target_login_int}").strip()
                             t_cap = float(acc_cred[3] or tgt_cap or (25000.0 if is_25k_tgt else 10000.0))
 
-                            if t_pwd:
-                                login_ok = mt5.login(login=target_login_int, password=t_pwd, server=t_server)
-                            elif t_server:
-                                login_ok = mt5.login(login=target_login_int, server=t_server)
-                                if not login_ok:
+                            with mt5_lifecycle_pause():
+                                if t_pwd:
+                                    login_ok = mt5.login(login=target_login_int, password=t_pwd, server=t_server)
+                                elif t_server:
+                                    login_ok = mt5.login(login=target_login_int, server=t_server)
+                                    if not login_ok:
+                                        login_ok = mt5.login(login=target_login_int)
+                                else:
                                     login_ok = mt5.login(login=target_login_int)
-                            else:
-                                login_ok = mt5.login(login=target_login_int)
 
-                            acc_chk = mt5.account_info() if login_ok else None
-                            if not (login_ok and acc_chk and int(acc_chk.login) == target_login_int):
-                                logger.warning(
-                                    f"⚠️ Direct mt5.login() returned {mt5.last_error()} for #{target_login_int}; "
-                                    f"retrying with portable-aware MT5 terminal re-init..."
-                                )
-                                import data_ingestion
-                                shutdown_mt5()
-                                pinned_path = data_ingestion._PINNED_MT5_CFG.get("path") or os.getenv("BOT_MT5_TERMINAL_PATH")
-                                raw_init = data_ingestion._get_raw_mt5_initialize()
-                                login_ok = data_ingestion._call_mt5_init(
-                                    raw_init,
-                                    pinned_path,
-                                    login=target_login_int if (t_pwd and t_server) else None,
-                                    password=t_pwd or None,
-                                    server=t_server or None,
-                                    timeout=60000,
-                                )
                                 acc_chk = mt5.account_info() if login_ok else None
+                                if not (login_ok and acc_chk and int(acc_chk.login) == target_login_int):
+                                    logger.warning(
+                                        f"⚠️ Direct mt5.login() returned {mt5.last_error()} for #{target_login_int}; "
+                                        f"retrying with portable-aware MT5 terminal re-init..."
+                                    )
+                                    import data_ingestion
+                                    shutdown_mt5()
+                                    pinned_path = data_ingestion._PINNED_MT5_CFG.get("path") or os.getenv("BOT_MT5_TERMINAL_PATH")
+                                    raw_init = data_ingestion._get_raw_mt5_initialize()
+                                    login_ok = data_ingestion._call_mt5_init(
+                                        raw_init,
+                                        pinned_path,
+                                        login=target_login_int if (t_pwd and t_server) else None,
+                                        password=t_pwd or None,
+                                        server=t_server or None,
+                                        timeout=60000,
+                                    )
+                                    acc_chk = mt5.account_info() if login_ok else None
 
                             if login_ok and acc_chk and int(acc_chk.login) == target_login_int:
                                 # Immediately mark previous login offline in DB so dashboard & Switch button update at once
@@ -3625,6 +3797,8 @@ def main():
                                 )
                                 db_config_counter = 0
                                 last_processed_pair = ""
+                                with _LIVE_TICK_TARGETS_LOCK:
+                                    _LIVE_TICK_TARGETS.clear()
                                 time.sleep(2)
                                 continue
                             else:
@@ -3937,6 +4111,7 @@ def main():
                 if len(parts) == 2 and parts[0] != parts[1] and _is_pair_allowed_by_filters(parts[0]):
                     pairs_to_scan.append((parts[0], parts[1]))
 
+            prune_live_tick_targets(pairs_to_scan)
             candidate_signals = []
 
             # Periodically update win rates asynchronously in background thread (never blocking main scan loop)
@@ -4473,6 +4648,7 @@ def main():
                 win_rate = WIN_RATE_CACHE.get(pk, 50.0)
                 try:
                     update_scanned_asset(pk, p_a, p_b, win_rate, z, action, login_id=current_login)
+                    register_live_tick_target(pk, s_a_resolved, s_b_resolved, cat_a, cat_b)
                 except Exception:
                     pass
 

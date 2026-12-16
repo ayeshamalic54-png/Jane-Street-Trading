@@ -1005,6 +1005,75 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(any("tp1_hit = TRUE" in q and "COALESCE(tp1_hit, FALSE) = FALSE" in q for q, _ in queries))
 
+    def test_live_price_ticker_batch_dedup_and_pause(self):
+        import main
+        import data_ingestion
+
+        # 1. Verify nested mt5_lifecycle_pause pauses and cleanly unpauses
+        self.assertFalse(data_ingestion.is_mt5_lifecycle_paused())
+        with data_ingestion.mt5_lifecycle_pause():
+            self.assertTrue(data_ingestion.is_mt5_lifecycle_paused())
+            with data_ingestion.mt5_lifecycle_pause():
+                self.assertTrue(data_ingestion.is_mt5_lifecycle_paused())
+            self.assertTrue(data_ingestion.is_mt5_lifecycle_paused())
+        self.assertFalse(data_ingestion.is_mt5_lifecycle_paused())
+
+        # 2. Verify collect_mt5_live_ticks ignores paused/mismatched login & crypto, deduplicates symbols
+        targets = {
+            "XAUUSD/XAUUSD": ("XAUUSD.x", "XAUUSD.x", "metals", "metals"),
+            "GER40/GER40": ("GER40", "GER40", "indices", "indices"),
+            "BTCUSD/ETHUSD": ("BTCUSD", "ETHUSD", "crypto", "crypto"),
+        }
+        tick_calls = []
+
+        def fake_tick(sym):
+            tick_calls.append(sym)
+            if sym == "XAUUSD.x":
+                return types.SimpleNamespace(bid=2650.10, ask=2650.30, last=0.0)
+            if sym == "GER40":
+                return types.SimpleNamespace(bid=26750.0, ask=26752.0, last=0.0)
+            return None
+
+        with patch.object(main.mt5, "account_info", return_value=types.SimpleNamespace(login=530316)), \
+             patch.object(main.mt5, "symbol_info_tick", side_effect=fake_tick):
+            with data_ingestion.mt5_lifecycle_pause():
+                self.assertEqual(main.collect_mt5_live_ticks(530316, targets), {})
+            self.assertEqual(main.collect_mt5_live_ticks(649570, targets), {})
+            tick_calls.clear()
+            got = main.collect_mt5_live_ticks(530316, targets)
+        self.assertEqual(sorted(tick_calls), ["GER40", "XAUUSD.x"])
+        self.assertEqual(got, {"GER40/GER40": (26751.0, 26751.0), "XAUUSD/XAUUSD": (2650.2, 2650.2)})
+
+        # 3. Verify _flush_live_price_ticks sends 1 ordered batch, skips unchanged, throttles missing rows
+        executed = []
+
+        class TickCur:
+            def execute(self, q, params=()):
+                executed.append((q, list(params)))
+            def fetchall(self):
+                return [("XAUUSD/XAUUSD",)]  # Simulate GER40/GER40 row not yet inserted
+            def close(self):
+                pass
+
+        class TickConn:
+            autocommit = True
+            def cursor(self):
+                return TickCur()
+
+        last_sent = {}
+        retry_after = {}
+        count1 = main._flush_live_price_ticks(TickConn(), 530316, got, last_sent, retry_after, now_ts=100.0)
+        self.assertEqual(count1, 1)
+        self.assertEqual(len(executed), 1)
+        self.assertIn("RETURNING sa.symbol_pair", executed[0][0])
+        self.assertEqual(last_sent[(530316, "XAUUSD/XAUUSD")], (2650.2, 2650.2))
+        self.assertEqual(retry_after[(530316, "GER40/GER40")], 102.0)
+
+        # Unchanged prices & throttled missing row -> 0 DB queries!
+        count2 = main._flush_live_price_ticks(TickConn(), 530316, got, last_sent, retry_after, now_ts=100.5)
+        self.assertEqual(count2, 0)
+        self.assertEqual(len(executed), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -45628,7 +45628,8 @@ function buildEnrichedScannedAssets(scannedRows, telemetryRows, isSymbolEnabled)
       conditionsCount: m.conditionsCount,
       m1Active: m.m1Active,
       m15Bias: m.biasTag,
-      telemetryUpdatedAt: tel?.updatedAt ? new Date(tel.updatedAt).toISOString() : null
+      telemetryUpdatedAt: tel?.updatedAt ? new Date(tel.updatedAt).toISOString() : null,
+      updatedAt: s.updatedAt ? new Date(s.updatedAt).toISOString() : null
     });
   }
   for (const t of telemetryRows || []) {
@@ -45835,8 +45836,14 @@ async function resolveScopedBotState(requestedLogin) {
     }
     const accRows = await db.select().from(mt5AccountsTable).where(eq(mt5AccountsTable.login, requestedLogin)).limit(1);
     if (accRows[0]) {
-      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? ([649570, 5059973150].includes(requestedLogin) ? 25e3 : 1e4));
-      const lbl = accRows[0].accountLabel || (requestedLogin === 649570 ? "BG-25K TITAN" : requestedLogin === 5059973150 ? "DEMO-25K TITAN" : requestedLogin === 530316 ? "BG-10K CORE" : requestedLogin === 5055596269 ? "DEMO-10K CORE" : `MT5 #${requestedLogin}`);
+      const cap = Number(accRows[0].capitalUsd ?? accRows[0].balance ?? ([649570, 5060420966].includes(requestedLogin) ? 25e3 : 1e4));
+      const defaultLabels = {
+        649570: "BG-25K TITAN",
+        5060420966: "DEMO-25K TITAN",
+        530316: "BG-10K CORE",
+        117191147: "DEMO-10K CORE"
+      };
+      const lbl = accRows[0].accountLabel || defaultLabels[requestedLogin] || `MT5 #${requestedLogin}`;
       await db.execute(sql`
         INSERT INTO bot_state (
           mt5_login, account_label, active_pair, system_status,
@@ -45881,9 +45888,15 @@ async function getAccountBrandingMeta(effectiveLogin, botState) {
     balance: mt5AccountsTable.balance
   }).from(mt5AccountsTable).where(eq(mt5AccountsTable.login, effectiveLogin)).limit(1) : [];
   const acc = accRows[0];
-  const label = acc?.accountLabel || botState?.accountLabel || (effectiveLogin === 649570 ? "BG-25K TITAN" : effectiveLogin === 5059973150 ? "DEMO-25K TITAN" : effectiveLogin === 530316 ? "BG-10K CORE" : effectiveLogin === 5055596269 ? "DEMO-10K CORE" : acc?.accountName || `MT5 #${effectiveLogin}`);
+  const defaultLabels = {
+    649570: "BG-25K TITAN",
+    5060420966: "DEMO-25K TITAN",
+    530316: "BG-10K CORE",
+    117191147: "DEMO-10K CORE"
+  };
+  const label = acc?.accountLabel || botState?.accountLabel || defaultLabels[effectiveLogin] || acc?.accountName || `MT5 #${effectiveLogin}`;
   const capitalUsd = Number(
-    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? ([649570, 5059973150].includes(effectiveLogin) ? 25e3 : 1e4)
+    acc?.capitalUsd ?? botState?.initialBalance ?? acc?.balance ?? ([649570, 5060420966].includes(effectiveLogin) ? 25e3 : 1e4)
   ) || 1e4;
   const scale = Number((capitalUsd / 1e4).toFixed(4));
   return {
@@ -45921,10 +45934,9 @@ async function listManagedAccountsSummary() {
       CASE
         WHEN ma.login = 530316 THEN 0
         WHEN ma.login = 649570 THEN 1
-        WHEN ma.login = 5055596269 THEN 2
-        WHEN ma.login = 5059973150 THEN 3
-        WHEN ma.login = 5056986261 THEN 4
-        ELSE 5
+        WHEN ma.login = 117191147 THEN 2
+        WHEN ma.login = 5060420966 THEN 3
+        ELSE 4
       END,
       ma.is_active DESC,
       ma.updated_at DESC
@@ -45976,6 +45988,8 @@ var logger = (0, import_pino.default)({
 // src/lib/ws.ts
 var wss = null;
 var isBroadcasting = false;
+var isTickPolling = false;
+var lastSentTickSigByLogin = /* @__PURE__ */ new Map();
 var ZONE_META = {
   bullish_ob: { label: "OB", bullish: true },
   bearish_ob: { label: "OB", bullish: false },
@@ -46001,6 +46015,7 @@ function initWsServer(server2) {
         const msg = JSON.parse(String(raw));
         if (msg?.type === "select_account") {
           ws.selectedLogin = parseLoginParam(msg.login);
+          ws.effectiveLogin = ws.selectedLogin ?? null;
           void sendSnapshot(ws);
         }
       } catch {
@@ -46016,7 +46031,12 @@ function initWsServer(server2) {
       void broadcastAll();
     }
   }, 2e3);
-  logger.info("WebSocket server active on /api/ws \u2014 broadcasting per-account snapshots every 2s");
+  setInterval(() => {
+    if (!isTickPolling) {
+      void pollAndBroadcastPriceTicks();
+    }
+  }, 250);
+  logger.info("WebSocket server active on /api/ws \u2014 broadcasting snapshots every 2s & price ticks every 250ms");
 }
 var cachedRecentTradesByLogin = /* @__PURE__ */ new Map();
 var cachedZoneRowsByLogin = /* @__PURE__ */ new Map();
@@ -46138,10 +46158,64 @@ async function buildDashboardPayload(requestedLogin) {
     smcTelemetryAll
   };
 }
+async function pollAndBroadcastPriceTicks() {
+  if (!wss || isTickPolling) return;
+  const clients = [...wss.clients].filter((c) => {
+    if (c.readyState !== import_websocket.default.OPEN) return false;
+    const loginVal = Number(c.effectiveLogin ?? c.selectedLogin ?? 0);
+    return Number.isInteger(loginVal) && loginVal > 0;
+  });
+  if (!clients.length) return;
+  isTickPolling = true;
+  try {
+    const logins = [...new Set(clients.map((c) => Number(c.effectiveLogin ?? c.selectedLogin)))];
+    const rows = await db.select({
+      mt5Login: scannedAssetsTable.mt5Login,
+      symbolPair: scannedAssetsTable.symbolPair,
+      priceA: scannedAssetsTable.priceA,
+      priceB: scannedAssetsTable.priceB,
+      updatedAt: scannedAssetsTable.updatedAt
+    }).from(scannedAssetsTable).where(inArray(scannedAssetsTable.mt5Login, logins));
+    const byLogin = /* @__PURE__ */ new Map();
+    for (const r of rows) {
+      const lg = Number(r.mt5Login);
+      let list = byLogin.get(lg);
+      if (!list) {
+        list = [];
+        byLogin.set(lg, list);
+      }
+      list.push({
+        symbolPair: r.symbolPair,
+        priceA: Number(r.priceA ?? 0),
+        priceB: Number(r.priceB ?? 0),
+        updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
+    for (const [login, ticks] of byLogin.entries()) {
+      ticks.sort((a, b) => a.symbolPair.localeCompare(b.symbolPair));
+      const sig = ticks.map((t) => `${t.symbolPair}:${t.priceA}:${t.priceB}`).join("|");
+      if (lastSentTickSigByLogin.get(login) === sig) {
+        continue;
+      }
+      lastSentTickSigByLogin.set(login, sig);
+      const frame = JSON.stringify({ type: "price_ticks", mt5Login: login, ticks });
+      for (const c of clients) {
+        if (c.readyState === import_websocket.default.OPEN && Number(c.effectiveLogin ?? c.selectedLogin) === login) {
+          c.send(frame);
+        }
+      }
+    }
+  } catch (err) {
+    logger.debug({ err }, "WS price tick poll skip");
+  } finally {
+    isTickPolling = false;
+  }
+}
 async function sendSnapshot(ws) {
   if (ws.readyState !== import_websocket.default.OPEN) return;
   try {
     const data = await buildDashboardPayload(ws.selectedLogin);
+    ws.effectiveLogin = data.mt5Login;
     ws.send(JSON.stringify({ type: "dashboard", data }));
   } catch (err) {
     logger.warn({ err }, "WS snapshot error");
@@ -46163,14 +46237,15 @@ async function broadcastAll(onlyLogin) {
       if (onlyLogin != null && c.selectedLogin != null && Number(c.selectedLogin) !== Number(onlyLogin)) {
         continue;
       }
-      let encoded = payloadCache.get(key);
-      if (!encoded) {
+      let cached = payloadCache.get(key);
+      if (!cached) {
         const data = await buildDashboardPayload(c.selectedLogin);
-        encoded = JSON.stringify({ type: "dashboard", data });
-        payloadCache.set(key, encoded);
+        cached = { encoded: JSON.stringify({ type: "dashboard", data }), mt5Login: data.mt5Login };
+        payloadCache.set(key, cached);
       }
+      c.effectiveLogin = cached.mt5Login;
       if (c.readyState === import_websocket.default.OPEN) {
-        c.send(encoded);
+        c.send(cached.encoded);
       }
     }
   } catch (err) {
@@ -50930,7 +51005,7 @@ router2.post("/mt5/accounts", async (req, res) => {
     }
     const loginNum = Number(login);
     const labelStr = String(accountLabel || accountName || `MT5 #${loginNum}`);
-    const capNum = Number(capitalUsd || ([649570, 5059973150].includes(loginNum) ? 25e3 : 1e4));
+    const capNum = Number(capitalUsd || ([649570, 5060420966].includes(loginNum) ? 25e3 : 1e4));
     await db.execute(sql`
       INSERT INTO mt5_accounts (login, server, password, account_name, account_type, account_label, capital_usd, is_active, updated_at)
       VALUES (${loginNum}, ${String(server2)}, ${String(password || "")}, ${String(accountName || labelStr)}, ${String(accountType || "REAL")}, ${labelStr}, ${capNum}, TRUE, NOW())
@@ -50960,29 +51035,30 @@ router2.post("/mt5/switch", async (req, res) => {
     const { botState, effectiveLogin } = await resolveScopedBotState(targetLogin);
     const brandMeta = await getAccountBrandingMeta(effectiveLogin, botState);
     if (switchTerminal) {
-      const is25kTier = brandMeta.capitalUsd >= 2e4 || targetLogin === 649570 || targetLogin === 5059973150;
-      const tierRows = is25kTier ? await db.execute(sql`
-            SELECT bs.mt5_login
-            FROM bot_state bs
-            LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
-            WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) >= 20000
-               OR bs.mt5_login IN (649570, 5059973150)
-            ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
-            LIMIT 1
-          `) : await db.execute(sql`
-            SELECT bs.mt5_login
-            FROM bot_state bs
-            LEFT JOIN mt5_accounts ma ON ma.login = bs.mt5_login
-            WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs.initial_balance, 0), 10000) < 20000
-              AND bs.mt5_login NOT IN (649570, 5059973150)
-            ORDER BY bs.last_heartbeat DESC NULLS LAST, bs.id ASC
-            LIMIT 1
-          `);
-      const ownerLogin = Number(tierRows.rows?.[0]?.mt5_login ?? effectiveLogin);
-      await db.execute(sql`
-        UPDATE bot_state SET target_login = ${targetLogin}, updated_at = NOW()
-        WHERE mt5_login = ${ownerLogin}
-      `);
+      const is25kTier = brandMeta.capitalUsd >= 2e4 || targetLogin === 649570 || targetLogin === 5060420966;
+      await db.execute(
+        is25kTier ? sql`
+              UPDATE bot_state bs
+              SET target_login = ${targetLogin}, updated_at = NOW()
+              WHERE bs.mt5_login IN (
+                SELECT bs2.mt5_login
+                FROM bot_state bs2
+                LEFT JOIN mt5_accounts ma ON ma.login = bs2.mt5_login
+                WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs2.initial_balance, 0), 10000) >= 20000
+                   OR bs2.mt5_login IN (649570, 5060420966)
+              )
+            ` : sql`
+              UPDATE bot_state bs
+              SET target_login = ${targetLogin}, updated_at = NOW()
+              WHERE bs.mt5_login IN (
+                SELECT bs2.mt5_login
+                FROM bot_state bs2
+                LEFT JOIN mt5_accounts ma ON ma.login = bs2.mt5_login
+                WHERE COALESCE(NULLIF(ma.capital_usd, 0), NULLIF(bs2.initial_balance, 0), 10000) < 20000
+                  AND bs2.mt5_login NOT IN (649570, 5060420966)
+              )
+            `
+      );
     }
     void broadcastDashboardNow(effectiveLogin);
     return res.json({

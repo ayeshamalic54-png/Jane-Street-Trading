@@ -2,7 +2,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import type http from "http";
 import { db } from "@workspace/db";
 import { botStateTable, tradesTable, fvgZonesTable, scannedAssetsTable, smcTelemetryTable } from "@workspace/db";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import { logger } from "./logger";
 import { extractSessionGuardFields } from "./sessionGuard";
 import { buildEnrichedScannedAssets, formatSmcTelemetryPayload } from "./smcTelemetrySummary";
@@ -16,8 +16,11 @@ import {
 
 let wss: WebSocketServer | null = null;
 let isBroadcasting = false;
+let isTickPolling = false;
 
-type ScopedWs = WebSocket & { selectedLogin?: number | null };
+type ScopedWs = WebSocket & { selectedLogin?: number | null; effectiveLogin?: number | null };
+
+const lastSentTickSigByLogin = new Map<number, string>();
 
 const ZONE_META: Record<string, { label: string; bullish: boolean }> = {
   bullish_ob:      { label: "OB",      bullish: true },
@@ -46,6 +49,7 @@ export function initWsServer(server: http.Server) {
         const msg = JSON.parse(String(raw));
         if (msg?.type === "select_account") {
           ws.selectedLogin = parseLoginParam(msg.login);
+          ws.effectiveLogin = ws.selectedLogin ?? null;
           void sendSnapshot(ws);
         }
       } catch {
@@ -64,7 +68,12 @@ export function initWsServer(server: http.Server) {
       void broadcastAll();
     }
   }, 2000);
-  logger.info("WebSocket server active on /api/ws — broadcasting per-account snapshots every 2s");
+  setInterval(() => {
+    if (!isTickPolling) {
+      void pollAndBroadcastPriceTicks();
+    }
+  }, 250);
+  logger.info("WebSocket server active on /api/ws — broadcasting snapshots every 2s & price ticks every 250ms");
 }
 
 const cachedRecentTradesByLogin = new Map<number, { ts: number; rows: any[] }>();
@@ -219,10 +228,74 @@ async function buildDashboardPayload(requestedLogin?: number | null) {
   };
 }
 
+async function pollAndBroadcastPriceTicks() {
+  if (!wss || isTickPolling) return;
+  const clients = ([...wss.clients] as ScopedWs[]).filter((c) => {
+    if (c.readyState !== WebSocket.OPEN) return false;
+    const loginVal = Number(c.effectiveLogin ?? c.selectedLogin ?? 0);
+    return Number.isInteger(loginVal) && loginVal > 0;
+  });
+  if (!clients.length) return;
+
+  isTickPolling = true;
+  try {
+    const logins = [...new Set(clients.map((c) => Number(c.effectiveLogin ?? c.selectedLogin)))];
+    const rows = await db
+      .select({
+        mt5Login: scannedAssetsTable.mt5Login,
+        symbolPair: scannedAssetsTable.symbolPair,
+        priceA: scannedAssetsTable.priceA,
+        priceB: scannedAssetsTable.priceB,
+        updatedAt: scannedAssetsTable.updatedAt,
+      })
+      .from(scannedAssetsTable)
+      .where(inArray(scannedAssetsTable.mt5Login, logins));
+
+    const byLogin = new Map<
+      number,
+      Array<{ symbolPair: string; priceA: number; priceB: number; updatedAt: string }>
+    >();
+    for (const r of rows) {
+      const lg = Number(r.mt5Login);
+      let list = byLogin.get(lg);
+      if (!list) {
+        list = [];
+        byLogin.set(lg, list);
+      }
+      list.push({
+        symbolPair: r.symbolPair,
+        priceA: Number(r.priceA ?? 0),
+        priceB: Number(r.priceB ?? 0),
+        updatedAt: r.updatedAt ? new Date(r.updatedAt).toISOString() : new Date().toISOString(),
+      });
+    }
+
+    for (const [login, ticks] of byLogin.entries()) {
+      ticks.sort((a, b) => a.symbolPair.localeCompare(b.symbolPair));
+      const sig = ticks.map((t) => `${t.symbolPair}:${t.priceA}:${t.priceB}`).join("|");
+      if (lastSentTickSigByLogin.get(login) === sig) {
+        continue;
+      }
+      lastSentTickSigByLogin.set(login, sig);
+      const frame = JSON.stringify({ type: "price_ticks", mt5Login: login, ticks });
+      for (const c of clients) {
+        if (c.readyState === WebSocket.OPEN && Number(c.effectiveLogin ?? c.selectedLogin) === login) {
+          c.send(frame);
+        }
+      }
+    }
+  } catch (err) {
+    logger.debug({ err }, "WS price tick poll skip");
+  } finally {
+    isTickPolling = false;
+  }
+}
+
 async function sendSnapshot(ws: ScopedWs) {
   if (ws.readyState !== WebSocket.OPEN) return;
   try {
     const data = await buildDashboardPayload(ws.selectedLogin);
+    ws.effectiveLogin = data.mt5Login;
     ws.send(JSON.stringify({ type: "dashboard", data }));
   } catch (err) {
     logger.warn({ err }, "WS snapshot error");
@@ -240,20 +313,21 @@ async function broadcastAll(onlyLogin?: number | null) {
   if (!clients.length) return;
   isBroadcasting = true;
   try {
-    const payloadCache = new Map<string, string>();
+    const payloadCache = new Map<string, { encoded: string; mt5Login: number }>();
     for (const c of clients) {
       const key = String(c.selectedLogin ?? "default");
       if (onlyLogin != null && c.selectedLogin != null && Number(c.selectedLogin) !== Number(onlyLogin)) {
         continue;
       }
-      let encoded = payloadCache.get(key);
-      if (!encoded) {
+      let cached = payloadCache.get(key);
+      if (!cached) {
         const data = await buildDashboardPayload(c.selectedLogin);
-        encoded = JSON.stringify({ type: "dashboard", data });
-        payloadCache.set(key, encoded);
+        cached = { encoded: JSON.stringify({ type: "dashboard", data }), mt5Login: data.mt5Login };
+        payloadCache.set(key, cached);
       }
+      c.effectiveLogin = cached.mt5Login;
       if (c.readyState === WebSocket.OPEN) {
-        c.send(encoded);
+        c.send(cached.encoded);
       }
     }
   } catch (err) {

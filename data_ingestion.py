@@ -5,6 +5,8 @@ import sys
 import os
 import re
 import time
+import threading
+from contextlib import contextmanager
 
 logger = logging.getLogger("SMC_Forex_Bot")
 
@@ -70,8 +72,99 @@ def _call_mt5_init(raw_init, terminal_path, login=None, password=None, server=No
     return bool(raw_init(**kwargs))
 
 
+_MT5_IPC_LOCK = threading.RLock()
+_MT5_IPC_PAUSED = threading.Event()
+_MT5_PAUSE_LOCK = threading.Lock()
+_MT5_PAUSE_DEPTH = 0
+
+_MT5_IPC_METHOD_NAMES = (
+    "account_info",
+    "terminal_info",
+    "symbol_info",
+    "symbol_info_tick",
+    "symbol_select",
+    "symbols_get",
+    "copy_rates_from_pos",
+    "copy_rates_from",
+    "copy_rates_range",
+    "copy_ticks_from",
+    "copy_ticks_range",
+    "positions_get",
+    "positions_total",
+    "orders_get",
+    "orders_total",
+    "history_deals_get",
+    "history_orders_get",
+    "market_book_add",
+    "market_book_get",
+    "market_book_release",
+    "order_send",
+    "order_check",
+    "order_calc_margin",
+    "order_calc_profit",
+    "login",
+    "shutdown",
+    "last_error",
+)
+
+
+def is_mt5_lifecycle_paused() -> bool:
+    """True while MT5 is initializing, reconnecting, switching accounts, or shutting down."""
+    return _MT5_IPC_PAUSED.is_set()
+
+
+@contextmanager
+def mt5_ipc_guard():
+    """Serializes all C-level MetaTrader5 IPC calls across worker threads."""
+    with _MT5_IPC_LOCK:
+        yield
+
+
+@contextmanager
+def mt5_lifecycle_pause():
+    """Pauses background MT5 tick polling while acquiring the IPC lock for lifecycle ops."""
+    global _MT5_PAUSE_DEPTH
+    with _MT5_PAUSE_LOCK:
+        _MT5_PAUSE_DEPTH += 1
+        _MT5_IPC_PAUSED.set()
+    try:
+        with _MT5_IPC_LOCK:
+            yield
+    finally:
+        with _MT5_PAUSE_LOCK:
+            _MT5_PAUSE_DEPTH = max(0, _MT5_PAUSE_DEPTH - 1)
+            if _MT5_PAUSE_DEPTH == 0:
+                _MT5_IPC_PAUSED.clear()
+
+
+def install_mt5_thread_safety() -> None:
+    """Wraps MetaTrader5 IPC methods with _MT5_IPC_LOCK (no-op on mocked unit tests)."""
+    for attr_name in _MT5_IPC_METHOD_NAMES:
+        fn = getattr(mt5, attr_name, None)
+        if (
+            fn is None
+            or not callable(fn)
+            or isinstance(fn, type)
+            or hasattr(fn, "assert_called")
+            or getattr(fn, "_is_mt5_locked_wrapper", False)
+        ):
+            continue
+
+        def _make_locked_wrapper(orig):
+            def _wrapped(*args, **kwargs):
+                with _MT5_IPC_LOCK:
+                    return orig(*args, **kwargs)
+
+            _wrapped._is_mt5_locked_wrapper = True
+            _wrapped._orig_mt5_fn = orig
+            return _wrapped
+
+        setattr(mt5, attr_name, _make_locked_wrapper(fn))
+
+
 def _install_mt5_initialize_pin():
     """Ensures any bare mt5.initialize() call stays bound to this worker's pinned terminal."""
+    install_mt5_thread_safety()
     cur = mt5.initialize
     if hasattr(cur, "assert_called") or getattr(cur, "_is_pinned_wrapper", None) is True:
         return
@@ -81,7 +174,8 @@ def _install_mt5_initialize_pin():
         orig_fn = getattr(mt5, "_orig_initialize", _REAL_MT5_INIT)
         if not args and not kwargs and _PINNED_MT5_CFG.get("path"):
             return ensure_mt5_connected()
-        return orig_fn(*args, **kwargs)
+        with mt5_lifecycle_pause():
+            return orig_fn(*args, **kwargs)
 
     _pinned_mt5_initialize._is_pinned_wrapper = True
     mt5.initialize = _pinned_mt5_initialize
@@ -102,61 +196,72 @@ def ensure_mt5_connected():
             pinned_login = None
 
     try:
-        acc = mt5.account_info()
+        with mt5_ipc_guard():
+            acc = mt5.account_info()
     except Exception:
         acc = None
 
     if acc is not None:
         if pinned_login is None or int(acc.login) == pinned_login:
             return True
-        logger.warning(
-            f"⚠️ [MT5 IPC DRIFT] Connected to #{acc.login} instead of pinned #{pinned_login}. "
-            f"Resetting IPC to {pinned_path}..."
-        )
+
+    with mt5_lifecycle_pause():
         try:
-            mt5.shutdown()
+            acc = mt5.account_info()
         except Exception:
-            pass
+            acc = None
 
-    raw_init = _get_raw_mt5_initialize()
-    pinned_password = _PINNED_MT5_CFG.get("password") or os.getenv("BOT_MT5_PASSWORD")
-    pinned_server = _PINNED_MT5_CFG.get("server") or os.getenv("BOT_MT5_SERVER")
+        if acc is not None:
+            if pinned_login is None or int(acc.login) == pinned_login:
+                return True
+            logger.warning(
+                f"⚠️ [MT5 IPC DRIFT] Connected to #{acc.login} instead of pinned #{pinned_login}. "
+                f"Resetting IPC to {pinned_path}..."
+            )
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
 
-    ok = False
-    try:
-        ok = _call_mt5_init(
-            raw_init,
-            pinned_path,
-            login=pinned_login if (pinned_path and pinned_login and pinned_password and pinned_server) else None,
-            password=pinned_password,
-            server=pinned_server,
-            timeout=60000,
-        )
-    except Exception as e:
-        logger.error(f"ensure_mt5_connected() exception: {e}")
-        return False
+        raw_init = _get_raw_mt5_initialize()
+        pinned_password = _PINNED_MT5_CFG.get("password") or os.getenv("BOT_MT5_PASSWORD")
+        pinned_server = _PINNED_MT5_CFG.get("server") or os.getenv("BOT_MT5_SERVER")
 
-    if not ok:
-        return False
-
-    if pinned_login is not None:
+        ok = False
         try:
-            acc_after = mt5.account_info()
-            if acc_after is None or int(acc_after.login) != pinned_login:
-                actual_l = getattr(acc_after, "login", None)
-                logger.error(
-                    f"🛑 [TERMINAL ISOLATION BLOCK] Expected MT5 #{pinned_login} via {pinned_path}, "
-                    f"got #{actual_l}. Shutting down mismatched IPC handle."
-                )
-                try:
-                    mt5.shutdown()
-                except Exception:
-                    pass
-                return False
-        except Exception:
+            ok = _call_mt5_init(
+                raw_init,
+                pinned_path,
+                login=pinned_login if (pinned_path and pinned_login and pinned_password and pinned_server) else None,
+                password=pinned_password,
+                server=pinned_server,
+                timeout=60000,
+            )
+        except Exception as e:
+            logger.error(f"ensure_mt5_connected() exception: {e}")
             return False
 
-    return True
+        if not ok:
+            return False
+
+        if pinned_login is not None:
+            try:
+                acc_after = mt5.account_info()
+                if acc_after is None or int(acc_after.login) != pinned_login:
+                    actual_l = getattr(acc_after, "login", None)
+                    logger.error(
+                        f"🛑 [TERMINAL ISOLATION BLOCK] Expected MT5 #{pinned_login} via {pinned_path}, "
+                        f"got #{actual_l}. Shutting down mismatched IPC handle."
+                    )
+                    try:
+                        mt5.shutdown()
+                    except Exception:
+                        pass
+                    return False
+            except Exception:
+                return False
+
+        return True
 
 
 def rebind_pinned_login(new_login, new_password=None, new_server=None, new_label=None):
@@ -468,12 +573,13 @@ def get_market_book(symbol):
 
 def shutdown_mt5(symbol=None):
     """Cleans up subscriptions and shuts down MT5 connection."""
-    if symbol:
-        try:
-            mt5.market_book_release(symbol)
-        except Exception:
-            pass
-    mt5.shutdown()
+    with mt5_lifecycle_pause():
+        if symbol:
+            try:
+                mt5.market_book_release(symbol)
+            except Exception:
+                pass
+        mt5.shutdown()
     logger.info("MT5 connection closed.")
 
 SYMBOL_ALIASES = {

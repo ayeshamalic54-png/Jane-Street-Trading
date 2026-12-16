@@ -189,6 +189,7 @@ export function buildEnrichedScannedAssets(
       m1Active: m.m1Active,
       m15Bias: m.biasTag,
       telemetryUpdatedAt: tel?.updatedAt ? new Date(tel.updatedAt).toISOString() : null,
+      updatedAt: s.updatedAt ? new Date(s.updatedAt).toISOString() : null,
     });
   }
 
