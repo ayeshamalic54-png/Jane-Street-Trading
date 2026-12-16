@@ -1074,6 +1074,29 @@ class SignalParityAndGuardTests(unittest.TestCase):
         self.assertEqual(count2, 0)
         self.assertEqual(len(executed), 1)
 
+        # 4. Verify _open_autocommit_tick_connection commits open setup tx before enabling autocommit
+        class InTxConn:
+            def __init__(self):
+                self.in_tx = True
+                self._autocommit = False
+
+            def commit(self):
+                self.in_tx = False
+
+            @property
+            def autocommit(self):
+                return self._autocommit
+
+            @autocommit.setter
+            def autocommit(self, val):
+                if self.in_tx:
+                    raise RuntimeError("set_session cannot be used inside a transaction")
+                self._autocommit = val
+
+        opened = main._open_autocommit_tick_connection(InTxConn)
+        self.assertFalse(opened.in_tx)
+        self.assertTrue(opened.autocommit)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

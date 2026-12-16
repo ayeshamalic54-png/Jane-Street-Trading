@@ -338,6 +338,17 @@ def collect_mt5_live_ticks(expected_login: int, targets: dict) -> dict:
     return prices
 
 
+def _open_autocommit_tick_connection(get_conn_fn):
+    """Open a persistent tick-streamer DB connection after closing setup transaction."""
+    conn = get_conn_fn()
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    conn.autocommit = True
+    return conn
+
+
 def _flush_live_price_ticks(conn, login_id: int, price_rows: dict, last_sent: dict, retry_after: dict, now_ts: float = None) -> int:
     """Batch-update changed scanned_assets live prices in one roundtrip sorted by symbol_pair."""
     if conn is None or not login_id or login_id <= 0 or not price_rows:
@@ -3533,6 +3544,7 @@ def main():
         conn_tick = None
         last_sent_prices = {}
         retry_after_map = {}
+        last_err_log_ts = 0.0
         while True:
             if os.path.exists(_STOP_SIGNAL_FILE) or is_mt5_lifecycle_paused():
                 time.sleep(0.25)
@@ -3546,8 +3558,7 @@ def main():
                     price_rows = collect_mt5_live_ticks(active_login_now, targets_snapshot)
                     if price_rows:
                         if conn_tick is None or getattr(conn_tick, "closed", 0):
-                            conn_tick = get_connection()
-                            conn_tick.autocommit = True
+                            conn_tick = _open_autocommit_tick_connection(get_connection)
                         pushed_count = _flush_live_price_ticks(
                             conn_tick,
                             active_login_now,
@@ -3555,7 +3566,11 @@ def main():
                             last_sent_prices,
                             retry_after_map,
                         )
-            except Exception:
+            except Exception as ex_tk:
+                now_err = time.monotonic()
+                if now_err - last_err_log_ts >= 30.0:
+                    last_err_log_ts = now_err
+                    logger.warning(f"⚠️ [LIVE TICKER ERROR] {ex_tk}")
                 if conn_tick is not None:
                     try:
                         conn_tick.close()
