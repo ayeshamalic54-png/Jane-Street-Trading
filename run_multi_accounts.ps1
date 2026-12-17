@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RepoDir
+Remove-Item -Path (Join-Path $RepoDir ".bots_paused_manual") -Force -ErrorAction SilentlyContinue
 
 $VenvPy = Join-Path $RepoDir ".venv\Scripts\python.exe"
 $VenvAlt = Join-Path $RepoDir "venv\Scripts\python.exe"
@@ -66,6 +67,29 @@ function Ensure-PortableTerminal {
     return $targetExe
 }
 
+function Optimize-Mt5Ini {
+    param([string]$CommonIniPath)
+    if (-not $CommonIniPath) { return }
+    try {
+        $iniDir = Split-Path -Parent $CommonIniPath
+        if (-not (Test-Path $iniDir)) { New-Item -ItemType Directory -Force -Path $iniDir | Out-Null }
+        $lines = if (Test-Path $CommonIniPath) { @(Get-Content $CommonIniPath -ErrorAction SilentlyContinue) } else { @("[Common]") }
+        if ($lines.Count -eq 0) { $lines = @("[Common]") }
+        $hasMaxBars = $false
+        $hasNews = $false
+        $updated = foreach ($ln in $lines) {
+            if ($ln -match '^\s*MaxBars\s*=') { $hasMaxBars = $true; "MaxBars=5000" }
+            elseif ($ln -match '^\s*NewsEnable\s*=') { $hasNews = $true; "NewsEnable=0" }
+            else { $ln }
+        }
+        $out = [System.Collections.Generic.List[string]]::new()
+        $out.AddRange([string[]]$updated)
+        if (-not $hasMaxBars) { $out.Add("MaxBars=5000") }
+        if (-not $hasNews) { $out.Add("NewsEnable=0") }
+        Set-Content -Path $CommonIniPath -Value $out -Encoding Unicode
+    } catch { }
+}
+
 function Start-Mt5BotWorker {
     param(
         [string]$Login,
@@ -83,10 +107,26 @@ function Start-Mt5BotWorker {
     $running = Get-Process terminal64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $TerminalExe }
     if (-not $running) {
         if ($UsePortable) {
+            foreach ($bloat in @("MetaEditor64.exe", "metatester64.exe", "uninstall.exe")) {
+                $bp = Join-Path $termDir $bloat
+                if (Test-Path $bp) { Remove-Item $bp -Force -ErrorAction SilentlyContinue }
+            }
+            $soundsDir = Join-Path $termDir "Sounds"
+            if (Test-Path $soundsDir) { Remove-Item $soundsDir -Recurse -Force -ErrorAction SilentlyContinue }
+            Optimize-Mt5Ini -CommonIniPath (Join-Path $termDir "Config\common.ini")
             Write-Host "Opening portable MT5 terminal ($TerminalExe /portable)..." -ForegroundColor Green
             Start-Process -FilePath $TerminalExe -ArgumentList "/portable" -WorkingDirectory $termDir
             Start-Sleep -Seconds 6
         } else {
+            Get-ChildItem (Join-Path $env:APPDATA "MetaQuotes\Terminal") -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $orig = Join-Path $_.FullName "origin.txt"
+                if (Test-Path $orig) {
+                    $origVal = (Get-Content $orig -Raw -ErrorAction SilentlyContinue)
+                    if ($origVal -and $origVal.Trim().ToLower().StartsWith($termDir.Trim().ToLower())) {
+                        Optimize-Mt5Ini -CommonIniPath (Join-Path $_.FullName "config\common.ini")
+                    }
+                }
+            }
             Write-Host "Opening base MT5 terminal ($TerminalExe)..." -ForegroundColor Cyan
             Start-Process -FilePath $TerminalExe -WorkingDirectory $termDir
             Start-Sleep -Seconds 4

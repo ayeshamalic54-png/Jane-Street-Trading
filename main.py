@@ -120,7 +120,7 @@ def _prune_files_older_than(paths, cutoff_ts: float):
 
 
 def cleanup_vps_disk_bloat(retention_days: int = 2) -> None:
-    """Prune old MT5 logs, stale temp files, and legacy log backups so VPS C: drive stays healthy."""
+    """Prune old MT5 logs, stale temp/update files, and legacy backups so VPS C: drive stays healthy."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
     cutoff_ts = time.time() - (max(1, retention_days) * 86400)
     appdata = os.getenv("APPDATA", "")
@@ -131,9 +131,21 @@ def cleanup_vps_disk_bloat(retention_days: int = 2) -> None:
         candidates.extend(glob.glob(os.path.join(mq_root, "*", "logs", "*.log")))
         candidates.extend(glob.glob(os.path.join(mq_root, "*", "MQL5", "Logs", "*.log")))
         candidates.extend(glob.glob(os.path.join(mq_root, "*", "Tester", "logs", "*.log")))
+        candidates.extend(glob.glob(os.path.join(mq_root, "*", "temp", "*")))
+
+    # Portable MT5 terminal logs/temp + Edge/Windows Update download caches
+    for extra_glob in (
+        r"C:\MT5_25K_Guardian\Logs\*.log",
+        r"C:\MT5_25K_Guardian\MQL5\Logs\*.log",
+        r"C:\MT5_25K_Guardian\Tester\logs\*.log",
+        r"C:\MT5_Accounts\*\Logs\*.log",
+        r"C:\Program Files (x86)\Microsoft\EdgeUpdate\Download\*",
+        r"C:\Windows\SoftwareDistribution\Download\*",
+    ):
+        candidates.extend(glob.glob(extra_glob))
 
     # Excess legacy log backups beyond RotatingFileHandler backupCount=2
-    candidates.extend(glob.glob(os.path.join(base_dir, "trading_system.log.[3-9]*")))
+    candidates.extend(glob.glob(os.path.join(base_dir, "trading_system*.log.[3-9]*")))
 
     tmp_dir = tempfile.gettempdir()
     if tmp_dir and os.path.isdir(tmp_dir):

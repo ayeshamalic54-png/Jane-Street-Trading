@@ -53,6 +53,8 @@ foreach ($sh in $workerShells) {
 }
 
 if ($CheckStayOpen) {
+    $PauseMarker = Join-Path $RepoDir ".bots_paused_manual"
+    Set-Content -Path $PauseMarker -Value "PAUSED" -Encoding Ascii -ErrorAction SilentlyContinue
     $myProc = Get-CimInstance Win32_Process -Filter "ProcessId = $PID"
     $cmdProc = if ($myProc) { Get-CimInstance Win32_Process -Filter "ProcessId = $($myProc.ParentProcessId)" } else { $null }
     $callerProc = if ($cmdProc) { Get-CimInstance Win32_Process -Filter "ProcessId = $($cmdProc.ParentProcessId)" } else { $null }
