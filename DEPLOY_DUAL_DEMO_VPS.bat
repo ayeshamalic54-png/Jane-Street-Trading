@@ -2,6 +2,22 @@
 setlocal
 cd /d "%~dp0"
 
+if /i "%~1"=="--yes" goto :CONFIRMED
+echo ========================================================
+echo   WARNING: THIS LAUNCHES DEMO ACCOUNTS (#117191147 / #5060420966)
+echo   Real accounts (#530316 / #649570) will be STOPPED!
+echo   For REAL accounts, close this window and run:
+echo     1 - DEPLOY ALL BOTS (REAL) / DEPLOY_DUAL_BOT_VPS.bat
+echo ========================================================
+set "CONFIRM_DEMO="
+set /p "CONFIRM_DEMO=Type DEMO to confirm Demo launch (or press Enter to cancel): "
+if /i not "%CONFIRM_DEMO%"=="DEMO" (
+    echo Cancelled. Real accounts untouched.
+    pause
+    exit /b 1
+)
+:CONFIRMED
+
 echo ========================================================
 echo   JANE STREET DUAL-ACCOUNT DEMO VPS DEPLOY + LAUNCHER
 echo   Demo 1: #117191147  (DEMO-10K CORE)  - $10K / $52 MaxRisk

@@ -133,16 +133,33 @@ def cleanup_vps_disk_bloat(retention_days: int = 2) -> None:
         candidates.extend(glob.glob(os.path.join(mq_root, "*", "Tester", "logs", "*.log")))
         candidates.extend(glob.glob(os.path.join(mq_root, "*", "temp", "*")))
 
-    # Portable MT5 terminal logs/temp + Edge/Windows Update download caches
-    for extra_glob in (
-        r"C:\MT5_25K_Guardian\Logs\*.log",
-        r"C:\MT5_25K_Guardian\MQL5\Logs\*.log",
-        r"C:\MT5_25K_Guardian\Tester\logs\*.log",
-        r"C:\MT5_Accounts\*\Logs\*.log",
-        r"C:\Program Files (x86)\Microsoft\EdgeUpdate\Download\*",
-        r"C:\Windows\SoftwareDistribution\Download\*",
+    # Portable MT5 terminal logs/temp + Edge/Windows Update download/install caches (recursive!)
+    for extra_glob, is_rec in (
+        (r"C:\MT5_25K_Guardian\Logs\*.log", False),
+        (r"C:\MT5_25K_Guardian\MQL5\Logs\*.log", False),
+        (r"C:\MT5_25K_Guardian\Tester\logs\*.log", False),
+        (r"C:\MT5_Accounts\*\Logs\*.log", False),
+        (r"C:\Program Files (x86)\Microsoft\EdgeUpdate\Download\**\*", True),
+        (r"C:\Program Files (x86)\Microsoft\EdgeUpdate\Install\**\*", True),
+        (r"C:\Windows\SoftwareDistribution\Download\**\*", True),
+        (r"C:\Windows\Logs\CBS\CbsPersist_*.log", False),
+        (r"C:\Windows\MEMORY.DMP", False),
+        (r"C:\Windows\Minidump\*", False),
     ):
-        candidates.extend(glob.glob(extra_glob))
+        candidates.extend(glob.glob(extra_glob, recursive=is_rec))
+
+    # Reclaim ~900+ MB of stale MetaQuotes-Demo bar/tick history when running Real accounts
+    _active_login = os.getenv("BOT_MT5_LOGIN", "").strip()
+    if _active_login not in ("117191147", "5060420966"):
+        if appdata:
+            mq_root = os.path.join(appdata, "MetaQuotes", "Terminal")
+            candidates.extend(glob.glob(os.path.join(mq_root, "*", "Bases", "MetaQuotes-Demo", "history", "**", "*"), recursive=True))
+            candidates.extend(glob.glob(os.path.join(mq_root, "*", "Bases", "MetaQuotes-Demo", "ticks", "**", "*"), recursive=True))
+        for demo_base in (
+            r"C:\MT5_25K_Guardian\Bases\MetaQuotes-Demo\history\**\*",
+            r"C:\MT5_25K_Guardian\Bases\MetaQuotes-Demo\ticks\**\*",
+        ):
+            candidates.extend(glob.glob(demo_base, recursive=True))
 
     # Excess legacy log backups beyond RotatingFileHandler backupCount=2
     candidates.extend(glob.glob(os.path.join(base_dir, "trading_system*.log.[3-9]*")))
